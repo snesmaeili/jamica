@@ -25,7 +25,7 @@ class AmicaConfig:
     max_iter : int
         Maximum number of iterations. Default is 2000.
     lrate : float
-        Initial learning rate. Default is 0.1.
+        Initial learning rate. Default is 0.01.
     minlrate : float
         Minimum learning rate before stopping. Default is 1e-8.
     lratefact : float
@@ -52,12 +52,9 @@ class AmicaConfig:
         Whether to whiten/sphere data. Default is True.
     sphere_type : str
         Type of sphering: "pca" or "zca". Default is "zca".
-    do_pca : bool
-        Whether to apply PCA dimensionality reduction. Default is True.
-    do_approx_sphere : bool
-        Use approximate sphering. Default is True.
     mineig : float
-        Minimum eigenvalue threshold for PCA. Default is 1e-12.
+        Relative minimum eigenvalue threshold (scaled by the largest channel
+        variance / eigenvalue) for PCA rank detection. Default is 1e-12.
     do_reject : bool
         Whether to reject outlier samples. Default is False.
     rejsig : float
@@ -67,7 +64,7 @@ class AmicaConfig:
     rejint : int
         Interval between rejection passes. Default is 3 (Klug et al. 2024).
     numrej : int
-        Number of rejection passes per interval. Default is 5.
+        Maximum total number of rejection passes. Default is 5.
     min_dll : float
         Minimum log-likelihood change for convergence. Default is 1e-9.
     max_decs : int
@@ -85,7 +82,7 @@ class AmicaConfig:
     invsigmax : float
         Maximum inverse sigma for numerical stability. Default is 100.0.
     invsigmin : float
-        Minimum inverse sigma for numerical stability. Default is 0.0.
+        Minimum inverse sigma for numerical stability. Default is 1e-8.
     doscaling : bool
         Whether to rescale A/mu/sbeta each iteration. Default is True.
     writestep : int
@@ -148,8 +145,6 @@ class AmicaConfig:
     do_mean: bool = True
     do_sphere: bool = True
     sphere_type: str = "zca"
-    do_pca: bool = True
-    do_approx_sphere: bool = True
     mineig: float = 1e-12
 
     # Likelihood-based sample rejection (Fortran 1.7 do_reject). Each round drops

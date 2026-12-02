@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 import warnings
@@ -26,7 +27,7 @@ from ._schedule import (
     rejection_due,
     select_schedule,
 )
-from .backend import jax, jnp
+from .backend import HAS_JAX, jax, jnp
 from .config import AmicaConfig
 from .exceptions import JamicaConvergenceWarning
 from .likelihood import (
@@ -441,19 +442,13 @@ def _m_step_from_stats_single(
 
     alpha_new = apply_alpha_update_from_stats(totals.resp_sum, n_total) if update_alpha else alpha
     mu_new = (
-        apply_mu_update_from_stats(
-            mu, totals.mu_numer, totals.mu_denom_le2, totals.mu_denom_gt2, rho
-        )
-        if update_mu
-        else mu
+        apply_mu_update_from_stats(mu, totals.mu_numer, totals.mu_denom_le2) if update_mu else mu
     )
     beta_new = (
         apply_beta_update_from_stats(
             beta,
             totals.resp_sum,
             totals.beta_denom_le2,
-            totals.beta_denom_gt2,
-            rho,
             invsigmin,
             invsigmax,
         )
@@ -949,25 +944,30 @@ class AmicaResult:
 
     The relationship is::
 
-        sources = unmixing_matrix_white_ @ whitener_ @ (data - mean_)
-        data = mixing_matrix_sensor_ @ sources + mean_
+        x_white = whitener_ @ (data * data_scale - mean_)
+        sources = unmixing_matrix_white_ @ (x_white - c_)
+        data = (mixing_matrix_sensor_ @ sources + dewhitener_ @ c_ + mean_) / data_scale
 
     Attributes
     ----------
-    unmixing_matrix_white_ : np.ndarray, shape (n_components, n_components)
-        Unmixing matrix W in whitened space: ``sources = W @ x_white``.
-    mixing_matrix_white_ : np.ndarray, shape (n_components, n_components)
+    unmixing_matrix_white_ : np.ndarray
+        Unmixing matrix W in whitened space: ``sources = W @ (x_white - c)``.
+        Shape ``(n_components, n_components)`` or ``(n_models, n_components, n_components)``.
+    mixing_matrix_white_ : np.ndarray
         Mixing matrix A in whitened space: ``x_white = A @ sources + c``.
-    unmixing_matrix_sensor_ : np.ndarray, shape (n_components, n_channels)
+        Shape ``(n_components, n_components)`` or ``(n_models, n_components, n_components)``.
+    unmixing_matrix_sensor_ : np.ndarray
         Full unmixing in sensor space: ``W @ sphere``.
-    mixing_matrix_sensor_ : np.ndarray, shape (n_channels, n_components)
+        Shape ``(n_components, n_channels)`` or ``(n_models, n_components, n_channels)``.
+    mixing_matrix_sensor_ : np.ndarray
         Full mixing in sensor space: ``desphere @ A``.
+        Shape ``(n_channels, n_components)`` or ``(n_models, n_channels, n_components)``.
     whitener_ : np.ndarray, shape (n_components, n_channels)
         Sphering/whitening matrix S.
     dewhitener_ : np.ndarray, shape (n_channels, n_components)
         Dewhitening matrix (pseudo-inverse of sphere).
     mean_ : np.ndarray, shape (n_channels,)
-        Data mean removed during preprocessing.
+        Data mean removed during preprocessing (in scaled units).
     alpha_ : np.ndarray, shape (n_mix, n_components) or (n_models, n_mix, n_components)
         Mixture weights for each component.
     mu_ : np.ndarray, shape (n_mix, n_components) or (n_models, n_mix, n_components)
@@ -975,9 +975,9 @@ class AmicaResult:
     rho_ : np.ndarray, shape (n_mix, n_components) or (n_models, n_mix, n_components)
         Shape parameters.
     sbeta_ : np.ndarray, shape (n_mix, n_components) or (n_models, n_mix, n_components)
-        Scale parameters (inverse beta).
+        Inverse scale parameters (``beta = 1 / sigma``).
     c_ : np.ndarray, shape (n_components,) or (n_models, n_components)
-        Model centers.
+        Model centers in whitened space.
     gm_ : np.ndarray, shape (n_models,)
         Model weights (for multi-model).
     log_likelihood : np.ndarray, shape (n_accepted_iterations,)
@@ -991,11 +991,16 @@ class AmicaResult:
         ``len(log_likelihood)`` when a guarded update encounters NaN or Inf.
     converged : bool
         Whether the algorithm converged.
+    data_scale : float
+        Scalar multiplier applied to input data prior to preprocessing.
+    model_posteriors_ : np.ndarray or None, shape (n_models, n_samples)
+        Per-sample model posterior probabilities ``p(h | t)`` for multi-model
+        fits; ``None`` for single-model fits.
     sample_mask_ : np.ndarray of bool or None, shape (n_samples,)
         Likelihood-based sample-rejection mask over the fit-input samples
         (True = kept). ``None`` when ``do_reject`` was off or never fired.
-        Single-model only; indexes the data passed to ``fit`` (post-decim /
-        post-epoch-reject), not the original recording times.
+        Indexes the data passed to ``fit`` (post-decim / post-epoch-reject),
+        not the original recording times.
     n_rejected_ : int
         Number of samples rejected (``(~sample_mask_).sum()``); 0 if no rejection.
     """
@@ -1427,6 +1432,14 @@ class Amica:
         # step path selected below; the single-model path is left untouched so
         # M=1 results stay bit-for-bit identical.
 
+        # Guard against silently running a float64 fit in float32 when JAX x64
+        # has been explicitly disabled in the environment (e.g. JAX_ENABLE_X64=0).
+        if self.config.dtype == "float64" and HAS_JAX and not jax.config.x64_enabled:
+            raise RuntimeError(
+                "AmicaConfig(dtype='float64') requested, but JAX 64-bit precision is disabled "
+                "(JAX_ENABLE_X64=0). Enable x64 or set AmicaConfig(dtype='float32')."
+            )
+
         # Determine target JAX dtype
         dtype = jnp.float32 if self.config.dtype == "float32" else jnp.float64
 
@@ -1477,14 +1490,16 @@ class Amica:
             do_sphere=self.config.do_sphere,
             pcakeep=self.config.pcakeep,
             mineig=self.config.mineig,
-            do_approx=self.config.do_approx_sphere,
             sphere_type=self.config.sphere_type,
             init_mean=init_mean,
             init_sphere=init_sphere,
         )
 
-        # Compute (log, det)(S)| from kept eigenvalues (Fortran sldet)
-        safe_eigs = np.maximum(np.asarray(eigenvalues[:n_components]), self.config.mineig)
+        # Compute log |det(S)| from kept eigenvalues with a scale-aware floor
+        eig_arr = np.asarray(eigenvalues[:n_components], dtype=np.float64)
+        max_eig = float(np.max(eig_arr)) if eig_arr.size > 0 else 0.0
+        eff_mineig = max(self.config.mineig * max_eig, np.finfo(np.float64).tiny)
+        safe_eigs = np.maximum(eig_arr, eff_mineig)
         self.log_det_sphere = float(-0.5 * np.sum(np.log(safe_eigs)))
 
         log_det_sphere = self.log_det_sphere
@@ -2050,56 +2065,86 @@ class Amica:
 
         return W, A, alpha, mu, beta, rho, c, gm
 
-    def transform(self, data: np.ndarray) -> np.ndarray:
+    def transform(self, data: np.ndarray, model_idx: int | None = None) -> np.ndarray:
         """Apply fitted unmixing to new data.
 
         Parameters
         ----------
         data : np.ndarray, shape (n_channels, n_samples)
             New data to transform.
+        model_idx : int, optional
+            Model index to use for multi-model fits. When ``None`` (default),
+            returns shape ``(n_components, n_samples)`` for single-model fits
+            and ``(n_models, n_components, n_samples)`` for multi-model fits.
 
         Returns
         -------
-        sources : np.ndarray, shape (n_components, n_samples)
-            Source activations.
+        sources : np.ndarray
+            Source activations, shape ``(n_components, n_samples)`` or
+            ``(n_models, n_components, n_samples)``.
         """
         if self.result_ is None:
             raise RuntimeError("Model not fitted. Call fit() first.")
 
-        data = np.asarray(data, dtype=np.float64) * self.result_.data_scale
+        return _compute_sources(self.result_, data, model_idx=model_idx)
 
-        # Apply full unmixing: W @ sphere @ (x - mean)
-        centered = data - self.result_.mean_[:, None]
-        whitened = self.result_.whitener_ @ centered
-        sources = self.result_.unmixing_matrix_white_ @ whitened
-
-        return sources
-
-    def inverse_transform(self, sources: np.ndarray) -> np.ndarray:
-        """Reconstruct data from sources.
+    def inverse_transform(self, sources: np.ndarray, model_idx: int | None = None) -> np.ndarray:
+        """Reconstruct sensor-space data from sources.
 
         Parameters
         ----------
-        sources : np.ndarray, shape (n_components, n_samples)
-            Source activations.
+        sources : np.ndarray
+            Source activations, shape ``(n_components, n_samples)`` (for
+            single-model fits or when ``model_idx`` is given) or
+            ``(n_models, n_components, n_samples)`` (for multi-model fits when
+            ``model_idx is None``).
+        model_idx : int, optional
+            Model index to reconstruct from for multi-model fits.
 
         Returns
         -------
-        data : np.ndarray, shape (n_channels, n_samples)
-            Reconstructed data.
+        data : np.ndarray
+            Reconstructed sensor data, shape ``(n_channels, n_samples)`` or
+            ``(n_models, n_channels, n_samples)``.
         """
         if self.result_ is None:
             raise RuntimeError("Model not fitted. Call fit() first.")
 
         sources = np.asarray(sources, dtype=np.float64)
+        A_sensor = np.asarray(self.result_.mixing_matrix_sensor_, dtype=np.float64)
+        desphere = np.asarray(self.result_.dewhitener_, dtype=np.float64)
+        mean = np.asarray(self.result_.mean_, dtype=np.float64)
+        c = np.asarray(self.result_.c_, dtype=np.float64)
+        data_scale = float(self.result_.data_scale)
 
-        # data = A @ sources + mean = desphere @ A_white @ sources + mean
-        data = self.result_.mixing_matrix_sensor_ @ sources + self.result_.mean_[:, None]
+        if A_sensor.ndim == 2:
+            if model_idx is not None and model_idx != 0:
+                raise IndexError(f"model_idx={model_idx} out of range for single-model result")
+            offset = (desphere @ c + mean)[:, None]
+            return (A_sensor @ sources + offset) / data_scale
 
-        return data / self.result_.data_scale
+        n_models = A_sensor.shape[0]
+        if model_idx is not None:
+            if not -n_models <= model_idx < n_models:
+                raise IndexError(f"model_idx={model_idx} out of range for {n_models} models")
+            offset = (desphere @ c[model_idx] + mean)[:, None]
+            return (A_sensor[model_idx] @ sources + offset) / data_scale
+
+        if sources.ndim != 3 or sources.shape[0] != n_models:
+            raise ValueError(
+                "Multi-model inverse_transform requires model_idx or sources with shape "
+                f"({n_models}, n_components, n_samples); got shape {sources.shape}."
+            )
+        offsets = (c @ desphere.T + mean[None, :])[:, :, None]
+        return (A_sensor @ sources + offsets) / data_scale
 
     def save(self, outdir: str | Path) -> None:
-        """Save model to directory in AMICA-compatible format.
+        """Save model in jamica binary directory format.
+
+        Writes little-endian column-major float64 arrays plus a
+        ``jamica_meta.json`` sidecar storing ``data_scale`` and fit metadata
+        in jamica binary directory format; not readable by Fortran AMICA or
+        EEGLAB tools.
 
         Parameters
         ----------
@@ -2112,9 +2157,9 @@ class Amica:
         outdir = Path(outdir)
         outdir.mkdir(parents=True, exist_ok=True)
 
-        # Save in Fortran-compatible binary format (column-major)
+        # Save in jamica binary directory format (column-major float64)
         def save_binary(name: str, arr: np.ndarray):
-            arr.astype("<f8").T.tofile(outdir / name)
+            np.asarray(arr, dtype="<f8").ravel(order="F").tofile(outdir / name)
 
         save_binary("A", self.result_.mixing_matrix_sensor_)
         save_binary("W", self.result_.unmixing_matrix_white_)
@@ -2128,16 +2173,33 @@ class Amica:
         save_binary("gm", self.result_.gm_)
         save_binary("LL", self.result_.log_likelihood)
 
+        meta = {
+            "n_models": int(self.result_.gm_.size),
+            "n_components": int(self.result_.unmixing_matrix_white_.shape[-1]),
+            "n_channels": int(self.result_.whitener_.shape[1]),
+            "n_mix": int(self.result_.alpha_.shape[-2]),
+            "data_scale": float(self.result_.data_scale),
+            "converged": bool(self.result_.converged),
+            "n_iter": int(self.result_.n_iter),
+        }
+        (outdir / "jamica_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
         logger.info("Saved model to %s", outdir)
 
     @classmethod
     def load(cls, outdir: str | Path) -> Amica:
-        """Load model from AMICA-compatible directory.
+        """Load model from jamica binary directory format.
+
+        Reads checkpoints written by :meth:`Amica.save` in jamica binary
+        directory format; not readable by Fortran AMICA or EEGLAB tools.
+        Supports single-model and multi-model checkpoints, rectangular PCA
+        reduction (``pcakeep < n_channels``), and optional ``jamica_meta.json``
+        metadata (restoring ``data_scale``).
 
         Parameters
         ----------
         outdir : str or Path
-            Input directory containing AMICA binary files.
+            Input directory created by :meth:`Amica.save`.
 
         Returns
         -------
@@ -2148,72 +2210,120 @@ class Amica:
         if not outdir.exists():
             raise FileNotFoundError(f"Directory {outdir} does not exist")
 
-        # Helper to read binary double files
-        def read_bin(name, shape=None):
+        meta_path = outdir / "jamica_meta.json"
+        meta: dict[str, Any] = (
+            json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+        )
+
+        # Helper to read binary double files in column-major order
+        def read_bin(name: str, shape: tuple[int, ...] | None = None):
             p = outdir / name
             if not p.exists():
                 return None
-            # AMICA writes doubles (float64) in column-major order
-            data = np.fromfile(p, dtype=np.float64)
+            data = np.fromfile(p, dtype="<f8")
             if shape is not None:
                 data = data.reshape(shape, order="F")
             return data
 
-        # Load parameters
-        W = read_bin("W")
-        if W is None:
+        # Load W and infer n_models / n_components
+        W_raw = read_bin("W")
+        if W_raw is None:
             raise FileNotFoundError(f"Could not find W in {outdir}")
 
-        # W is n_components x n_components
-        n_components = int(np.sqrt(W.size))
-        W = W.reshape((n_components, n_components), order="F")
+        gm_raw = read_bin("gm")
+        if gm_raw is not None:
+            n_models = int(gm_raw.size)
+            gm = gm_raw
+        else:
+            n_models = int(meta.get("n_models", 1))
+            gm = np.ones(n_models, dtype=np.float64) / n_models
 
-        S = read_bin("S", (n_components, n_components))
-        if S is None:
-            S = np.eye(n_components)
+        n_comp_sq, rem = divmod(int(W_raw.size), n_models)
+        n_components = round(float(np.sqrt(n_comp_sq)))
+        if rem != 0 or n_components * n_components != n_comp_sq:
+            raise ValueError(f"W file size {W_raw.size} is incompatible with {n_models} models")
+        W_shape: tuple[int, ...] = (
+            (n_components, n_components)
+            if n_models == 1
+            else (n_models, n_components, n_components)
+        )
+        W = W_raw.reshape(W_shape, order="F")
 
-        A = read_bin("A", (n_components, n_components))
-        if A is None:
-            A = np.linalg.pinv(W)
+        # Infer n_channels from present sensor-space files (handles pcakeep < n_channels)
+        mean_raw = read_bin("mean")
+        S_raw = read_bin("S")
+        A_raw = read_bin("A")
+        if mean_raw is not None:
+            n_channels = int(mean_raw.size)
+        elif S_raw is not None and S_raw.size % n_components == 0:
+            n_channels = int(S_raw.size // n_components)
+        elif A_raw is not None and A_raw.size % (n_models * n_components) == 0:
+            n_channels = int(A_raw.size // (n_models * n_components))
+        else:
+            n_channels = n_components
 
-        mean = read_bin("mean", (n_components,))
-        if mean is None:
-            mean = np.zeros(n_components)
+        S = (
+            S_raw.reshape((n_components, n_channels), order="F")
+            if S_raw is not None
+            else np.eye(n_components, n_channels, dtype=np.float64)
+        )
+        desphere = np.linalg.pinv(S)
+        A_white = np.linalg.pinv(W)
+        A_shape: tuple[int, ...] = (
+            (n_channels, n_components) if n_models == 1 else (n_models, n_channels, n_components)
+        )
+        if A_raw is not None:
+            A = A_raw.reshape(A_shape, order="F")
+        else:
+            A = desphere @ A_white if n_models == 1 else desphere[None, :, :] @ A_white
 
-        c = read_bin("c", (n_components,))
+        mean = mean_raw if mean_raw is not None else np.zeros(n_channels, dtype=np.float64)
+
+        c_shape: tuple[int, ...] = (n_components,) if n_models == 1 else (n_models, n_components)
+        c = read_bin("c", c_shape)
         if c is None:
-            c = np.zeros(n_components)
+            c = np.zeros(c_shape, dtype=np.float64)
 
         # Check size of alpha to infer n_mix
         alpha_raw = read_bin("alpha")
         if alpha_raw is not None:
-            n_mix = alpha_raw.size // n_components
-            alpha = alpha_raw.reshape((n_mix, n_components), order="F")
-            mu = read_bin("mu", (n_mix, n_components))
-            sbeta = read_bin("sbeta", (n_mix, n_components))
-            rho = read_bin("rho", (n_mix, n_components))
+            n_mix = int(alpha_raw.size // (n_models * n_components))
+            mix_shape: tuple[int, ...] = (
+                (n_mix, n_components) if n_models == 1 else (n_models, n_mix, n_components)
+            )
+            alpha = alpha_raw.reshape(mix_shape, order="F")
+            mu = read_bin("mu", mix_shape)
+            if mu is None:
+                mu = np.zeros(mix_shape, dtype=np.float64)
+            sbeta = read_bin("sbeta", mix_shape)
+            if sbeta is None:
+                sbeta = np.ones(mix_shape, dtype=np.float64)
+            rho = read_bin("rho", mix_shape)
+            if rho is None:
+                rho = np.full(mix_shape, 1.5, dtype=np.float64)
         else:
             n_mix = 1
-            alpha = np.ones((n_mix, n_components))
-            mu = np.zeros((n_mix, n_components))
-            sbeta = np.ones((n_mix, n_components))
-            rho = np.ones((n_mix, n_components)) * 1.5
-
-        gm = read_bin("gm", (1,))
-        if gm is None:
-            gm = np.ones(1)
+            mix_shape = (1, n_components) if n_models == 1 else (n_models, 1, n_components)
+            alpha = np.ones(mix_shape, dtype=np.float64)
+            mu = np.zeros(mix_shape, dtype=np.float64)
+            sbeta = np.ones(mix_shape, dtype=np.float64)
+            rho = np.full(mix_shape, 1.5, dtype=np.float64)
 
         LL = read_bin("LL")
         if LL is None:
             LL = np.array([])
 
+        data_scale = float(meta.get("data_scale", 1.0))
+        converged = bool(meta.get("converged", True))
+        n_iter = int(meta["n_iter"]) if ("n_iter" in meta and LL.size > 0) else len(LL)
+
         result = AmicaResult(
             unmixing_matrix_white_=W,
-            mixing_matrix_white_=np.linalg.pinv(W),
+            mixing_matrix_white_=A_white,
             unmixing_matrix_sensor_=W @ S,
             mixing_matrix_sensor_=A,
             whitener_=S,
-            dewhitener_=np.linalg.pinv(S),
+            dewhitener_=desphere,
             mean_=mean,
             alpha_=alpha,
             mu_=mu,
@@ -2222,16 +2332,51 @@ class Amica:
             c_=c,
             gm_=gm,
             log_likelihood=LL,
-            n_iter=len(LL),
-            converged=True,
-            data_scale=1.0,
+            n_iter=n_iter,
+            converged=converged,
+            data_scale=data_scale,
         )
 
         # Reconstruct the Amica object
-        config = AmicaConfig(num_mix_comps=n_mix)
+        config = AmicaConfig(num_models=n_models, num_mix_comps=n_mix)
         model = cls(config=config)
         model.result_ = result
         return model
+
+
+def _compute_sources(result: Any, data: np.ndarray, model_idx: int | None = None) -> np.ndarray:
+    """Project sensor data to source activations using a fitted AMICA result.
+
+    Applies ``data_scale``, mean removal, whitening, optional model center
+    ``c_``, and unmixing ``W``. Returns shape ``(n_components, n_samples)`` for
+    single-model results or when ``model_idx`` is specified, and
+    ``(n_models, n_components, n_samples)`` for multi-model results when
+    ``model_idx is None``.
+    """
+    data_scale = float(getattr(result, "data_scale", 1.0))
+    data_scaled = np.asarray(data, dtype=np.float64) * data_scale
+    centered = data_scaled - np.asarray(result.mean_, dtype=np.float64)[:, None]
+    whitened = np.asarray(result.whitener_, dtype=np.float64) @ centered
+    W = np.asarray(result.unmixing_matrix_white_, dtype=np.float64)
+    c_raw = getattr(result, "c_", None)
+    c = None if c_raw is None else np.asarray(c_raw, dtype=np.float64)
+
+    if W.ndim == 2:
+        if model_idx is not None and model_idx != 0:
+            raise IndexError(f"model_idx={model_idx} out of range for single-model result")
+        w_centered = whitened if c is None else whitened - c[:, None]
+        return W @ w_centered
+
+    n_models = W.shape[0]
+    if model_idx is not None:
+        if not -n_models <= model_idx < n_models:
+            raise IndexError(f"model_idx={model_idx} out of range for {n_models} models")
+        w_centered = whitened if c is None else whitened - c[model_idx][:, None]
+        return W[model_idx] @ w_centered
+
+    if c is None:
+        return W @ whitened
+    return W @ (whitened[None, :, :] - c[:, :, None])
 
 
 def amica(
@@ -2360,7 +2505,6 @@ def amica(
         "dtype": "float64",
         "do_sphere": whiten,
         "do_mean": whiten,
-        "do_pca": whiten,
         "pcakeep": n_components if whiten else None,
         "update_c": whiten,
         "min_dll": min_dll,

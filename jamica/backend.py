@@ -10,56 +10,58 @@ from collections.abc import Callable
 
 import numpy as np
 
-# Allow forcing NumPy fallback via env var
-use_jax_env = os.environ.get("AMICA_NO_JAX", "0") != "1"
+# Allow forcing NumPy fallback via JAMICA_NO_JAX=1.
+use_jax_env = os.environ.get("JAMICA_NO_JAX", "0") != "1"
 HAS_JAX = False
 
-# Enable XLA's Triton GEMM emitter (GPU only; harmless/no-op on CPU). On a GPU
-# this can speed up the per-iteration matmuls (W @ data, g @ y.T) by ~5-15%.
-# Must be set BEFORE jax/XLA initialize. User-overridable: if XLA_FLAGS already
-# mentions triton_gemm we leave it alone.
-if use_jax_env:
+# Optional GPU XLA flags (must be set before JAX/XLA initialize). Skip when
+# running explicitly on CPU or when the caller opts out via JAMICA_NO_XLA_FLAGS=1,
+# and never override flags the user has already set in XLA_FLAGS.
+_allow_xla_flags = (
+    use_jax_env
+    and os.environ.get("JAMICA_NO_XLA_FLAGS", "0") != "1"
+    and os.environ.get("JAX_PLATFORMS", "").strip().lower() != "cpu"
+)
+if _allow_xla_flags:
     _xla_flags = os.environ.get("XLA_FLAGS", "")
     if "triton_gemm" not in _xla_flags:
-        os.environ["XLA_FLAGS"] = (_xla_flags + " --xla_gpu_triton_gemm_any=True").strip()
-
-# Optional GPU scheduling flag (Stage 3F, opt-in until benchmark-proven on the
-# target stack). Set AMICA_XLA_SCHED=1 to enable XLA's latency-hiding scheduler,
-# which overlaps compute with memory transfers on the per-iteration dense flows.
-# GPU-only (no-op on CPU), scheduling-only (does not change emitted arithmetic),
-# and override-safe (skipped if already present in XLA_FLAGS). Default OFF so the
-# reference behavior is unchanged; flip to default-on only after the H100 number.
-if use_jax_env and os.environ.get("AMICA_XLA_SCHED", "0") == "1":
-    _xla_flags = os.environ.get("XLA_FLAGS", "")
-    if "latency_hiding_scheduler" not in _xla_flags:
-        os.environ["XLA_FLAGS"] = (
-            _xla_flags + " --xla_gpu_enable_latency_hiding_scheduler=true"
-        ).strip()
+        _xla_flags = (_xla_flags + " --xla_gpu_triton_gemm_any=True").strip()
+    if (
+        os.environ.get("JAMICA_XLA_SCHED", "0") == "1"
+        and "latency_hiding_scheduler" not in _xla_flags
+    ):
+        _xla_flags = (_xla_flags + " --xla_gpu_enable_latency_hiding_scheduler=true").strip()
+    os.environ["XLA_FLAGS"] = _xla_flags
 
 if use_jax_env:
     try:
         import jax
 
-        # Enable 64-bit precision by default for scientific accuracy.
-        # WARNING: This sets the global JAX context. If `jamica` is used
-        # alongside other JAX packages expecting float32, this may cause conflicts.
-        jax.config.update("jax_enable_x64", True)
+        # Enable 64-bit precision by default for scientific accuracy, unless the
+        # caller explicitly configured JAX_ENABLE_X64 in the environment.
+        if "JAX_ENABLE_X64" not in os.environ:
+            jax.config.update("jax_enable_x64", True)
 
-        # Configure persistent compilation cache when the target is writable.
-        _cache_dir_env = os.environ.get("JAX_COMPILATION_CACHE_DIR")
-        _cache_dir: str | None = (
-            _cache_dir_env
-            if _cache_dir_env
-            else os.path.join(os.path.expanduser("~"), ".cache", "jamica", "jax_cache")
-        )
-        try:
-            assert _cache_dir is not None
-            os.makedirs(_cache_dir, exist_ok=True)
-        except OSError:
-            _cache_dir = None
-        if _cache_dir is not None:
-            jax.config.update("jax_compilation_cache_dir", _cache_dir)
-            jax.config.update("jax_persistent_cache_min_compile_time_secs", 1.0)
+        # Configure persistent compilation cache unless disabled or already set.
+        if os.environ.get("JAMICA_NO_CACHE", "0") != "1" and not jax.config.values.get(
+            "jax_compilation_cache_dir"
+        ):
+            _cache_dir_env = os.environ.get("JAX_COMPILATION_CACHE_DIR")
+            if _cache_dir_env:
+                _cache_dir: str | None = _cache_dir_env
+            else:
+                _xdg_cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(
+                    os.path.expanduser("~"), ".cache"
+                )
+                _cache_dir = os.path.join(_xdg_cache, "jamica", "jax_cache")
+            try:
+                assert _cache_dir is not None
+                os.makedirs(_cache_dir, exist_ok=True)
+            except OSError:
+                _cache_dir = None
+            if _cache_dir is not None:
+                jax.config.update("jax_compilation_cache_dir", _cache_dir)
+                jax.config.update("jax_persistent_cache_min_compile_time_secs", 1.0)
 
         import jax.numpy as jnp
 
@@ -210,8 +212,6 @@ def ensure_numpy(x):
     numpy_array : np.ndarray
         NumPy version of the input array.
     """
-    if HAS_JAX and hasattr(x, "device"):
-        return np.asarray(x)
     return np.asarray(x)
 
 

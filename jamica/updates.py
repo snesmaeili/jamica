@@ -183,17 +183,12 @@ def update_mu(
         # dmu_numer = sum(ufp)
         numer = jnp.sum(ufp)
 
-        # dmu_denom depends on rho
-        # For rho <= 2.0: sbeta * sum(u * |fp| / max(|y|, 1e-12))
-        #   (fp / y_scaled == |fp| / |y_scaled| >= 0; clamping |y_scaled| avoids
-        #   flipping sign for -1e-12 < y_scaled < 0).
-        # For rho > 2.0: sbeta * sum(ufp * fp)
+        # dmu_denom for rho <= 2.0 (enforced by AmicaConfig):
+        # sbeta * sum(u * |fp| / max(|y|, 1e-12))
+        # (fp / y_scaled == |fp| / |y_scaled| >= 0; clamping |y_scaled| avoids
+        # flipping sign for -1e-12 < y_scaled < 0).
         safe_abs_y = jnp.maximum(abs_y_scaled, 1e-12)
-        denom = jnp.where(
-            r <= 2.0,
-            b * jnp.sum(u * jnp.abs(fp) / safe_abs_y),
-            b * jnp.sum(ufp * fp),
-        )
+        denom = b * jnp.sum(u * jnp.abs(fp) / safe_abs_y)
         safe_denom = jnp.where(jnp.abs(denom) > 1e-12, denom, 1e-12)
         delta = numer / safe_denom
 
@@ -221,8 +216,7 @@ def update_beta(
     sbeta = sbeta * sqrt( dbeta_numer / dbeta_denom )
 
     - dbeta_numer = sum(u)
-    - dbeta_denom = sum(ufp * y) for rho <= 2.0
-    - dbeta_denom = sum(u * |y|^rho) for rho > 2.0
+    - dbeta_denom = sum(ufp * y) (valid for rho <= 2.0, enforced by AmicaConfig)
 
     Parameters
     ----------
@@ -265,15 +259,9 @@ def update_beta(
         # dbeta_numer = sum(u)
         numer = jnp.sum(u)
 
-        # dbeta_denom depends on rho
-        # For rho <= 2.0: sum(ufp * y)
-        # For rho > 2.0: sum(u * |y|^rho)
+        # dbeta_denom for rho <= 2.0 (enforced by AmicaConfig): sum(ufp * y)
         ufp = u * fp
-        denom = jnp.where(
-            r <= 2.0,
-            jnp.sum(ufp * y_scaled),
-            jnp.sum(u * jnp.power(abs_y_scaled, r)),
-        )
+        denom = jnp.sum(ufp * y_scaled)
 
         safe_denom = jnp.where(jnp.abs(denom) > 1e-12, denom, 1e-12)
         ratio = numer / safe_denom
@@ -680,34 +668,27 @@ def apply_mu_update_from_stats(
     mu_current: jnp.ndarray,  # (n_mix, n_comp)
     mu_numer: jnp.ndarray,  # sum(u*fp), shape (n_mix, n_comp)
     mu_denom_le2: jnp.ndarray,  # b*sum(u*fp/y_scaled), shape (n_mix, n_comp)
-    mu_denom_gt2: jnp.ndarray,  # b*sum(u*fp*fp), shape (n_mix, n_comp)
-    rho: jnp.ndarray,  # (n_mix, n_comp)
 ) -> jnp.ndarray:
-    """mu update from pre-accumulated (u*fp) statistics.
+    """Update mixture location parameters ``mu`` from accumulated statistics.
 
-    mu_new = mu + numer/denom where denom is selected by rho <= 2.0
-    (same branching as update_mu lines 196-200).
+    Computes ``mu_new = mu + mu_numer / mu_denom_le2`` (valid for ``rho <= 2``,
+    enforced by :class:`~jamica.config.AmicaConfig`).
 
     Parameters
     ----------
     mu_current : jnp.ndarray, shape (n_mix, n_components)
         Current location parameters.
     mu_numer : jnp.ndarray, shape (n_mix, n_components)
-        Numerator statistic: sum(u * fp).
+        Numerator statistic: ``sum(u * fp)``.
     mu_denom_le2 : jnp.ndarray, shape (n_mix, n_components)
-        Denominator statistic for rho <= 2.0: b * sum(u * fp / y_scaled).
-    mu_denom_gt2 : jnp.ndarray, shape (n_mix, n_components)
-        Denominator statistic for rho > 2.0: b * sum(u * fp * fp).
-    rho : jnp.ndarray, shape (n_mix, n_components)
-        Shape parameters.
+        Denominator statistic: ``b * sum(u * fp / y_scaled)``.
 
     Returns
     -------
     mu_new : jnp.ndarray, shape (n_mix, n_components)
         Updated location parameters.
     """
-    denom = jnp.where(rho <= 2.0, mu_denom_le2, mu_denom_gt2)
-    safe_denom = jnp.where(jnp.abs(denom) > 1e-12, denom, 1e-12)
+    safe_denom = jnp.where(jnp.abs(mu_denom_le2) > 1e-12, mu_denom_le2, 1e-12)
     return mu_current + mu_numer / safe_denom
 
 
@@ -716,28 +697,23 @@ def apply_beta_update_from_stats(
     beta_current: jnp.ndarray,  # (n_mix, n_comp)
     beta_numer: jnp.ndarray,  # sum(u), shape (n_mix, n_comp)
     beta_denom_le2: jnp.ndarray,  # sum(u*fp*y_scaled), shape (n_mix, n_comp)
-    beta_denom_gt2: jnp.ndarray,  # sum(u*|y_scaled|^rho), shape (n_mix, n_comp)
-    rho: jnp.ndarray,  # (n_mix, n_comp)
     invsigmin: float,
     invsigmax: float,
 ) -> jnp.ndarray:
-    """beta update from pre-accumulated statistics.
+    """Update inverse scale parameters ``beta`` from accumulated statistics.
 
-    beta_new = beta * sqrt(numer / denom) with branching by rho <= 2.0,
-    then clipped. Same as update_beta lines 278-295.
+    Computes ``beta_new = beta * sqrt(beta_numer / beta_denom_le2)`` (valid for
+    ``rho <= 2``, enforced by :class:`~jamica.config.AmicaConfig`), then clips
+    to ``[invsigmin, invsigmax]``.
 
     Parameters
     ----------
     beta_current : jnp.ndarray, shape (n_mix, n_components)
         Current inverse scale parameters.
     beta_numer : jnp.ndarray, shape (n_mix, n_components)
-        Numerator statistic: sum(u).
+        Numerator statistic: ``sum(u)``.
     beta_denom_le2 : jnp.ndarray, shape (n_mix, n_components)
-        Denominator statistic for rho <= 2.0: sum(u * fp * y_scaled).
-    beta_denom_gt2 : jnp.ndarray, shape (n_mix, n_components)
-        Denominator statistic for rho > 2.0: sum(u * |y_scaled|^rho).
-    rho : jnp.ndarray, shape (n_mix, n_components)
-        Shape parameters.
+        Denominator statistic: ``sum(u * fp * y_scaled)``.
     invsigmin : float
         Minimum beta value.
     invsigmax : float
@@ -748,8 +724,7 @@ def apply_beta_update_from_stats(
     beta_new : jnp.ndarray, shape (n_mix, n_components)
         Updated inverse scale parameters.
     """
-    denom = jnp.where(rho <= 2.0, beta_denom_le2, beta_denom_gt2)
-    safe_denom = jnp.where(jnp.abs(denom) > 1e-12, denom, 1e-12)
+    safe_denom = jnp.where(jnp.abs(beta_denom_le2) > 1e-12, beta_denom_le2, 1e-12)
     ratio = beta_numer / safe_denom
     safe_ratio = jnp.maximum(ratio, 1e-12)
     beta_new = beta_current * jnp.sqrt(safe_ratio)

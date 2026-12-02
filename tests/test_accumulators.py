@@ -152,7 +152,7 @@ def test_chunk_stats_additivity():
         np.asarray(stats_full.ll_sum), np.asarray(stats_sum.ll_sum), atol=1e-10
     )
     np.testing.assert_allclose(
-        np.asarray(stats_full.mu_denom_gt2), np.asarray(stats_sum.mu_denom_gt2), atol=1e-10
+        np.asarray(stats_full.mu_denom_le2), np.asarray(stats_sum.mu_denom_le2), atol=1e-10
     )
     assert float(stats_full.n_chunk) == float(stats_sum.n_chunk)
 
@@ -170,7 +170,7 @@ def test_finite_at_zero_activation_all_dtypes():
     from jamica.accumulators import compute_chunk_stats
 
     # Pass plain NumPy arrays (not jax.numpy): under the JAX backend the jitted function
-    # traces them fine, and under the AMICA_NO_JAX=1 fallback the stub vmap operates on NumPy
+    # traces them fine, and under the JAMICA_NO_JAX=1 fallback the stub vmap operates on NumPy
     # directly. Feeding real jax arrays here would break the fallback's np.take-based vmap.
     for dtype in (np.float32, np.float64):
         for rho_val in (1.0, 2.0):

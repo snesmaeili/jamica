@@ -86,7 +86,6 @@ class BinaryAmica:
                 do_sphere=self.config.do_sphere,
                 pcakeep=self.config.pcakeep,
                 mineig=self.config.mineig,
-                do_approx=self.config.do_approx_sphere,
                 sphere_type=self.config.sphere_type,
             )
 

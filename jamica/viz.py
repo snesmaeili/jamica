@@ -10,6 +10,10 @@ from __future__ import annotations
 
 import numpy as np
 
+from .backend import jnp
+from .multimodel import compute_model_posteriors
+from .solver import _compute_sources
+
 
 def _check_result(result):
     """Validate that result is an AmicaResult with required attributes."""
@@ -17,6 +21,42 @@ def _check_result(result):
     for attr in required:
         if not hasattr(result, attr):
             raise TypeError(f"Expected an AmicaResult object, missing attribute '{attr}'")
+
+
+def _select_model_density(result, model_idx: int = 0):
+    """Return 2D ``(alpha, mu, beta, rho)`` of shape ``(n_mix, n_comp)``."""
+    arrays = [
+        np.asarray(result.alpha_),
+        np.asarray(result.mu_),
+        np.asarray(result.sbeta_),
+        np.asarray(result.rho_),
+    ]
+    if arrays[0].ndim == 3:
+        return tuple(a[model_idx] for a in arrays)
+    if model_idx != 0:
+        raise IndexError(f"model_idx={model_idx} out of range for single-model result")
+    return tuple(arrays)
+
+
+def _ggd_mixture_pdfs(
+    x: np.ndarray,
+    alpha_c: np.ndarray,
+    mu_c: np.ndarray,
+    beta_c: np.ndarray,
+    rho_c: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate per-mixture weighted generalized-Gaussian PDFs and their sum."""
+    from scipy.special import gammaln
+
+    n_mix = alpha_c.shape[0]
+    comps = np.empty((n_mix, x.size), dtype=np.float64)
+    for j in range(n_mix):
+        y_scaled = beta_c[j] * (x - mu_c[j])
+        log_norm = (
+            np.log(max(float(beta_c[j]), 1e-300)) - gammaln(1.0 + 1.0 / rho_c[j]) - np.log(2.0)
+        )
+        comps[j] = alpha_c[j] * np.exp(log_norm - np.abs(y_scaled) ** rho_c[j])
+    return comps, np.sum(comps, axis=0)
 
 
 def plot_convergence(result, ax=None, show=True):
@@ -71,7 +111,9 @@ def plot_convergence(result, ax=None, show=True):
     return fig
 
 
-def plot_source_densities(result, picks=None, data=None, n_bins=100, n_cols=4, show=True):
+def plot_source_densities(
+    result, picks=None, data=None, n_bins=100, n_cols=4, show=True, model_idx: int = 0
+):
     """Plot fitted generalized Gaussian mixture densities for each IC.
 
     For each selected component, overlays the fitted mixture PDF on top of
@@ -93,6 +135,8 @@ def plot_source_densities(result, picks=None, data=None, n_bins=100, n_cols=4, s
         Number of columns in the subplot grid.
     show : bool
         Whether to call plt.show().
+    model_idx : int
+        Model index for multi-model results. Default is 0.
 
     Returns
     -------
@@ -100,27 +144,13 @@ def plot_source_densities(result, picks=None, data=None, n_bins=100, n_cols=4, s
         The figure.
     """
     import matplotlib.pyplot as plt
-    from scipy.special import gammaln
 
     _check_result(result)
-    alpha = np.asarray(result.alpha_)
-    mu = np.asarray(result.mu_)
-    beta = np.asarray(result.sbeta_)
-    rho = np.asarray(result.rho_)
-
+    alpha, mu, beta, rho = _select_model_density(result, model_idx=model_idx)
     n_mix, n_comp = alpha.shape
 
-    if picks is None:
-        picks = list(range(min(n_comp, 16)))
-    picks = list(picks)
-
-    # Compute sources if data provided
-    sources = None
-    if data is not None:
-        data = np.asarray(data, dtype=np.float64)
-        centered = data - result.mean_[:, None]
-        whitened = result.whitener_ @ centered
-        sources = result.unmixing_matrix_white_ @ whitened
+    picks = list(range(min(n_comp, 16))) if picks is None else list(picks)
+    sources = None if data is None else _compute_sources(result, data, model_idx=model_idx)
 
     n_plots = len(picks)
     n_rows = max(1, (n_plots + n_cols - 1) // n_cols)
@@ -131,12 +161,10 @@ def plot_source_densities(result, picks=None, data=None, n_bins=100, n_cols=4, s
         row, col = divmod(idx, n_cols)
         ax = axes[row, col]
 
-        # Determine x range from source data or from mu/beta
         if sources is not None:
             y_i = sources[comp_i]
             x_min, x_max = np.percentile(y_i, [0.5, 99.5])
         else:
-            # Estimate range from parameters
             centers = mu[:, comp_i]
             scales = 1.0 / np.maximum(beta[:, comp_i], 1e-6)
             x_min = np.min(centers - 4 * scales)
@@ -144,32 +172,17 @@ def plot_source_densities(result, picks=None, data=None, n_bins=100, n_cols=4, s
             y_i = None
 
         x = np.linspace(x_min, x_max, 500)
-
-        # Plot histogram if sources available
         if y_i is not None:
             ax.hist(y_i, bins=n_bins, density=True, alpha=0.3, color="C0", edgecolor="none")
 
-        # Plot each mixture component and the total
-        total_pdf = np.zeros_like(x)
-        for j in range(n_mix):
-            a_j = alpha[j, comp_i]
-            mu_j = mu[j, comp_i]
-            b_j = beta[j, comp_i]
-            r_j = rho[j, comp_i]
-
-            # Generalized Gaussian PDF
-            y_scaled = b_j * (x - mu_j)
-            log_norm = np.log(max(b_j, 1e-300)) - gammaln(1.0 + 1.0 / r_j) - np.log(2.0)
-            log_pdf = log_norm - np.abs(y_scaled) ** r_j
-            pdf_j = np.exp(log_pdf)
-
-            component_pdf = a_j * pdf_j
-            total_pdf += component_pdf
-
-            if n_mix > 1:
+        comp_pdfs, total_pdf = _ggd_mixture_pdfs(
+            x, alpha[:, comp_i], mu[:, comp_i], beta[:, comp_i], rho[:, comp_i]
+        )
+        if n_mix > 1:
+            for j in range(n_mix):
                 ax.plot(
                     x,
-                    component_pdf,
+                    comp_pdfs[j],
                     "--",
                     alpha=0.5,
                     linewidth=0.8,
@@ -177,11 +190,10 @@ def plot_source_densities(result, picks=None, data=None, n_bins=100, n_cols=4, s
                 )
 
         ax.plot(x, total_pdf, color="C1", linewidth=1.5)
-        dom_mix = np.argmax(alpha[:, comp_i])
+        dom_mix = int(np.argmax(alpha[:, comp_i]))
         ax.set_title(f"IC {comp_i} (rho={rho[dom_mix, comp_i]:.2f})", fontsize=9)
         ax.set_yticks([])
 
-    # Hide unused axes
     for idx in range(n_plots, n_rows * n_cols):
         row, col = divmod(idx, n_cols)
         axes[row, col].set_visible(False)
@@ -218,7 +230,7 @@ def plot_model_responsibilities(result, data, ax=None, show=True):
     import matplotlib.pyplot as plt
 
     _check_result(result)
-    gm = np.asarray(result.gm_)
+    gm = np.asarray(result.gm_, dtype=np.float64)
     n_models = gm.shape[0]
 
     if n_models < 2:
@@ -226,58 +238,29 @@ def plot_model_responsibilities(result, data, ax=None, show=True):
             "plot_model_responsibilities requires num_models >= 2. This result has a single model."
         )
 
-    # Compute source activations for each model and model log-likelihoods
-    # This is a simplified computation for visualization
-    data = np.asarray(data, dtype=np.float64)
-    centered = data - result.mean_[:, None]
-    whitened = result.whitener_ @ centered
-
-    # For multi-model, unmixing_matrix has shape (n_models, n_comp, n_comp)
-    W_all = np.asarray(result.unmixing_matrix_white_)
-    alpha_all = np.asarray(result.alpha_)
-    mu_all = np.asarray(result.mu_)
-    beta_all = np.asarray(result.sbeta_)
-    rho_all = np.asarray(result.rho_)
-    c_all = np.asarray(result.c_)
-
-    from scipy.special import gammaln, logsumexp
-
-    n_samples = whitened.shape[1]
-    model_lls = np.zeros((n_models, n_samples))
-
-    for h in range(n_models):
-        W_h = W_all[h]
-        y_h = W_h @ (whitened - c_all[h][:, None])
-
-        # log|det(W)|
-        _, logdet = np.linalg.slogdet(W_h)
-
-        # Vectorized log-likelihood computation
-        a_h = np.maximum(alpha_all[h], 1e-300)
-        m_h = mu_all[h]
-        b_h = np.maximum(beta_all[h], 1e-300)
-        r_h = rho_all[h]
-
-        y_sc = b_h[:, :, None] * (y_h[None, :, :] - m_h[:, :, None])
-        log_norm = np.log(b_h) - gammaln(1.0 + 1.0 / r_h) - np.log(2.0)
-
-        log_pdfs = np.log(a_h)[:, :, None] + log_norm[:, :, None] - np.abs(y_sc) ** r_h[:, :, None]
-        comp_ll = logsumexp(log_pdfs, axis=0)
-        source_ll = np.sum(comp_ll, axis=0)
-
-        model_lls[h] = source_ll + logdet
-
-    # Compute responsibilities via softmax
-    log_weighted = model_lls + np.log(gm)[:, None]
-    log_total = logsumexp(log_weighted, axis=0)
-    responsibilities = np.exp(log_weighted - log_total)
+    data_scaled = np.asarray(data, dtype=np.float64) * float(getattr(result, "data_scale", 1.0))
+    whitened = np.asarray(result.whitener_, dtype=np.float64) @ (
+        data_scaled - np.asarray(result.mean_, dtype=np.float64)[:, None]
+    )
+    responsibilities = np.asarray(
+        compute_model_posteriors(
+            jnp.asarray(whitened, dtype=jnp.float64),
+            jnp.asarray(result.unmixing_matrix_white_, dtype=jnp.float64),
+            jnp.asarray(result.c_, dtype=jnp.float64),
+            jnp.asarray(result.alpha_, dtype=jnp.float64),
+            jnp.asarray(result.mu_, dtype=jnp.float64),
+            jnp.asarray(result.sbeta_, dtype=jnp.float64),
+            jnp.asarray(result.rho_, dtype=jnp.float64),
+            jnp.asarray(gm, dtype=jnp.float64),
+        )
+    )
 
     if ax is None:
         fig, ax = plt.subplots(figsize=(12, 3))
     else:
         fig = ax.figure
 
-    times = np.arange(n_samples)
+    times = np.arange(whitened.shape[1])
     ax.stackplot(times, responsibilities, labels=[f"Model {h}" for h in range(n_models)], alpha=0.8)
     ax.set_xlabel("Sample")
     ax.set_ylabel("Responsibility")
@@ -291,7 +274,7 @@ def plot_model_responsibilities(result, data, ax=None, show=True):
     return fig
 
 
-def plot_mixture_weights(result, ax=None, show=True):
+def plot_mixture_weights(result, ax=None, show=True, model_idx: int = 0):
     """Plot mixture weights (alpha) per component as a bar chart.
 
     Shows how the generalized Gaussian mixture is distributed across
@@ -306,6 +289,8 @@ def plot_mixture_weights(result, ax=None, show=True):
         Axes to plot on. If None, creates a new figure.
     show : bool
         Whether to call plt.show().
+    model_idx : int
+        Model index for multi-model results. Default is 0.
 
     Returns
     -------
@@ -315,7 +300,7 @@ def plot_mixture_weights(result, ax=None, show=True):
     import matplotlib.pyplot as plt
 
     _check_result(result)
-    alpha = np.asarray(result.alpha_)
+    alpha, _, _, _ = _select_model_density(result, model_idx=model_idx)
     n_mix, n_comp = alpha.shape
 
     if ax is None:
@@ -353,7 +338,7 @@ def plot_mixture_weights(result, ax=None, show=True):
     return fig
 
 
-def plot_shape_parameters(result, ax=None, show=True):
+def plot_shape_parameters(result, ax=None, show=True, model_idx: int = 0):
     """Plot shape parameters (rho) per component.
 
     Rho indicates the source distribution shape:
@@ -368,6 +353,8 @@ def plot_shape_parameters(result, ax=None, show=True):
         Axes to plot on. If None, creates a new figure.
     show : bool
         Whether to call plt.show().
+    model_idx : int
+        Model index for multi-model results. Default is 0.
 
     Returns
     -------
@@ -377,7 +364,7 @@ def plot_shape_parameters(result, ax=None, show=True):
     import matplotlib.pyplot as plt
 
     _check_result(result)
-    rho = np.asarray(result.rho_)
+    _, _, _, rho = _select_model_density(result, model_idx=model_idx)
     n_mix, n_comp = rho.shape
 
     if ax is None:
@@ -387,7 +374,6 @@ def plot_shape_parameters(result, ax=None, show=True):
 
     x = np.arange(n_comp)
 
-    # Plot each mixture's rho as scatter points
     colors = plt.cm.Set1(np.linspace(0, 0.5, n_mix))
     for j in range(n_mix):
         offset = (j - (n_mix - 1) / 2) * 0.15
@@ -402,7 +388,6 @@ def plot_shape_parameters(result, ax=None, show=True):
             linewidth=0.5,
         )
 
-    # Reference lines
     ax.axhline(1.0, color="gray", linestyle="--", linewidth=0.8, alpha=0.7)
     ax.axhline(2.0, color="gray", linestyle="--", linewidth=0.8, alpha=0.7)
     ax.text(n_comp - 0.5, 1.02, "Laplacian", fontsize=8, color="gray", ha="right")
@@ -423,7 +408,7 @@ def plot_shape_parameters(result, ax=None, show=True):
     return fig
 
 
-def plot_parameter_summary(result, data=None, show=True):
+def plot_parameter_summary(result, data=None, show=True, model_idx: int = 0):
     """Dashboard combining convergence, shape parameters, and mixture weights.
 
     Creates a 2x2 figure with:
@@ -440,6 +425,8 @@ def plot_parameter_summary(result, data=None, show=True):
         Original data for source density histograms.
     show : bool
         Whether to call plt.show().
+    model_idx : int
+        Model index for multi-model results. Default is 0.
 
     Returns
     -------
@@ -447,41 +434,25 @@ def plot_parameter_summary(result, data=None, show=True):
         The figure.
     """
     import matplotlib.pyplot as plt
-    from scipy.special import gammaln
 
     _check_result(result)
-
     fig = plt.figure(figsize=(14, 10))
 
-    # Top-left: Convergence
     ax1 = fig.add_subplot(2, 2, 1)
     plot_convergence(result, ax=ax1, show=False)
 
-    # Top-right: Shape parameters
     ax2 = fig.add_subplot(2, 2, 2)
-    plot_shape_parameters(result, ax=ax2, show=False)
+    plot_shape_parameters(result, ax=ax2, show=False, model_idx=model_idx)
 
-    # Bottom-left: Mixture weights
     ax3 = fig.add_subplot(2, 2, 3)
-    plot_mixture_weights(result, ax=ax3, show=False)
+    plot_mixture_weights(result, ax=ax3, show=False, model_idx=model_idx)
 
-    # Bottom-right: Source densities for first 4 components
-    alpha = np.asarray(result.alpha_)
-    mu = np.asarray(result.mu_)
-    beta = np.asarray(result.sbeta_)
-    rho = np.asarray(result.rho_)
-    n_mix, n_comp = alpha.shape
+    alpha, mu, beta, rho = _select_model_density(result, model_idx=model_idx)
+    _n_mix, n_comp = alpha.shape
 
     ax4 = fig.add_subplot(2, 2, 4)
     n_show = min(4, n_comp)
-
-    # Compute sources if data provided
-    sources = None
-    if data is not None:
-        data = np.asarray(data, dtype=np.float64)
-        centered = data - result.mean_[:, None]
-        whitened = result.whitener_ @ centered
-        sources = result.unmixing_matrix_white_ @ whitened
+    sources = None if data is None else _compute_sources(result, data, model_idx=model_idx)
 
     colors_ic = plt.cm.tab10(np.linspace(0, 0.4, n_show))
     for comp_i in range(n_show):
@@ -494,16 +465,9 @@ def plot_parameter_summary(result, data=None, show=True):
             x_max = np.max(centers + 4 * scales)
 
         x = np.linspace(x_min, x_max, 300)
-        total_pdf = np.zeros_like(x)
-        for j in range(n_mix):
-            a_j = alpha[j, comp_i]
-            mu_j = mu[j, comp_i]
-            b_j = beta[j, comp_i]
-            r_j = rho[j, comp_i]
-            y_sc = b_j * (x - mu_j)
-            log_norm = np.log(max(b_j, 1e-300)) - gammaln(1.0 + 1.0 / r_j) - np.log(2.0)
-            total_pdf += a_j * np.exp(log_norm - np.abs(y_sc) ** r_j)
-
+        _, total_pdf = _ggd_mixture_pdfs(
+            x, alpha[:, comp_i], mu[:, comp_i], beta[:, comp_i], rho[:, comp_i]
+        )
         ax4.plot(x, total_pdf, color=colors_ic[comp_i], linewidth=1.2, label=f"IC {comp_i}")
 
     ax4.set_title("Source Density Models (first 4 ICs)")
@@ -518,7 +482,7 @@ def plot_parameter_summary(result, data=None, show=True):
     return fig
 
 
-def plot_component_metrics(result, data=None, picks=None, show=True):
+def plot_component_metrics(result, data=None, picks=None, show=True, model_idx: int = 0):
     """Summary bar chart of AMICA-specific per-component metrics.
 
     Parameters
@@ -531,6 +495,8 @@ def plot_component_metrics(result, data=None, picks=None, show=True):
         Component indices to plot. If None, plots all.
     show : bool
         Whether to display the figure.
+    model_idx : int
+        Model index for multi-model results. Default is 0.
 
     Returns
     -------
@@ -540,14 +506,12 @@ def plot_component_metrics(result, data=None, picks=None, show=True):
 
     from . import metrics as m
 
-    n_comp = result.unmixing_matrix_white_.shape[0]
-    if picks is None:
-        picks = np.arange(n_comp)
-    picks = np.asarray(picks)
+    n_comp = int(np.asarray(result.unmixing_matrix_white_).shape[-1])
+    picks = np.arange(n_comp) if picks is None else np.asarray(picks)
 
-    rho_m = m.rho_mean(result)[picks]
-    ent = m.mixture_entropy(result)[picks]
-    multimodal = m.multimodality_flag(result)[picks]
+    rho_m = m.rho_mean(result, model_idx=model_idx)[picks]
+    ent = m.mixture_entropy(result, model_idx=model_idx)[picks]
+    multimodal = m.multimodality_flag(result, model_idx=model_idx)[picks]
 
     n_rows = 3 if data is None else 4
     fig, axes = plt.subplots(
@@ -557,7 +521,6 @@ def plot_component_metrics(result, data=None, picks=None, show=True):
     x = np.arange(len(picks))
     labels = [f"IC{i}" for i in picks]
 
-    # Rho mean
     colors_rho = ["#d62728" if rho < 1.5 else "#1f77b4" for rho in rho_m]
     axes[0].bar(x, rho_m, color=colors_rho, edgecolor="k", linewidth=0.5)
     axes[0].axhline(1.0, color="grey", ls="--", lw=0.8, label="Laplacian")
@@ -566,12 +529,10 @@ def plot_component_metrics(result, data=None, picks=None, show=True):
     axes[0].set_title("Shape Parameter (rho)")
     axes[0].legend(fontsize=7)
 
-    # Mixture entropy
     axes[1].bar(x, ent, color="#2ca02c", edgecolor="k", linewidth=0.5)
     axes[1].set_ylabel("Entropy (nats)")
     axes[1].set_title("Mixture Weight Entropy")
 
-    # Multimodality
     axes[2].bar(x, multimodal.astype(float), color="#ff7f0e", edgecolor="k", linewidth=0.5)
     axes[2].set_ylabel("Multimodal")
     axes[2].set_yticks([0, 1])
@@ -579,7 +540,7 @@ def plot_component_metrics(result, data=None, picks=None, show=True):
     axes[2].set_title("Multimodality Flag")
 
     if data is not None:
-        kurt = m.source_kurtosis(result, data)[picks]
+        kurt = m.source_kurtosis(result, data, model_idx=model_idx)[picks]
         axes[3].bar(x, kurt, color="#9467bd", edgecolor="k", linewidth=0.5)
         axes[3].set_ylabel("Excess Kurtosis")
         axes[3].set_title("Source Kurtosis")
