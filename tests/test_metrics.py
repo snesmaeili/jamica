@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from jamica import metrics
 
@@ -123,3 +124,6 @@ def test_source_kurtosis():
     assert kurt_m0.shape == (4,)
     assert kurt_m1.shape == (4,)
     np.testing.assert_allclose(kurt_m1, np.roll(kurt_m0, 1))
+
+    with pytest.raises(IndexError):
+        metrics.rho_mean(res, model_idx=1)

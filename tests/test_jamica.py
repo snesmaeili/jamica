@@ -1600,6 +1600,32 @@ def test_transform_inverse_handles_center_multimodel_and_meg_scale():
         np.testing.assert_allclose(s_h, s_all[h], atol=1e-12)
         np.testing.assert_allclose(m2.inverse_transform(s_h, model_idx=h), X_shift, atol=1e-10)
 
+    # Validation errors on model_idx and multi-model source shapes
+    s1 = m1.transform(X_shift)
+    with pytest.raises(IndexError):
+        m1.transform(X_shift, model_idx=1)
+    with pytest.raises(IndexError):
+        m1.inverse_transform(s1, model_idx=1)
+    with pytest.raises(IndexError):
+        m2.transform(X_shift, model_idx=2)
+    with pytest.raises(IndexError):
+        m2.inverse_transform(s_all[0], model_idx=2)
+    with pytest.raises(ValueError, match="Multi-model inverse_transform"):
+        m2.inverse_transform(s_all[0])
+
+    # _compute_sources also supports multi-model results without a c_ attribute
+    from types import SimpleNamespace
+
+    from jamica.solver import _compute_sources
+
+    res_noc = SimpleNamespace(
+        mean_=m2.result_.mean_,
+        whitener_=m2.result_.whitener_,
+        unmixing_matrix_white_=m2.result_.unmixing_matrix_white_,
+        data_scale=m2.result_.data_scale,
+    )
+    assert _compute_sources(res_noc, X_shift).shape == (2, 4, 500)
+
     # Tesla MEG scale (1e-13 T) fits cleanly with exact log_det_sphere and round-trip
     X_meg = rng.laplace(size=(4, 500)) * 1e-13
     m_meg = Amica(AmicaConfig(max_iter=5, do_newton=False, chunk_size=None), random_state=2)
@@ -1609,8 +1635,11 @@ def test_transform_inverse_handles_center_multimodel_and_meg_scale():
     np.testing.assert_allclose(m_meg.inverse_transform(m_meg.transform(X_meg)), X_meg, rtol=1e-8)
 
 
-def test_save_load_pca_scaled_and_multimodel(tmp_path):
+def test_save_load_pca_scaled_and_multimodel(tmp_path, monkeypatch):
     """save/load preserves pcakeep < n_channels, data_scale != 1, and num_models > 1."""
+    import sys
+    from types import SimpleNamespace
+
     from jamica import Amica, AmicaConfig
     from jamica.benchmark._measure import peak_rss_gib
 
@@ -1651,6 +1680,47 @@ def test_save_load_pca_scaled_and_multimodel(tmp_path):
     assert m_mm_nometa.result_.whitener_.shape == (4, 6)
     assert m_mm_nometa.result_.data_scale == 1.0
 
-    # Shared benchmark peak_rss_gib helper returns finite positive GiB
+    # Partial checkpoints: infer n_channels from S, then A; default missing mu/sbeta/rho
+    (tmp_path / "mm" / "mean").unlink()
+    assert Amica.load(tmp_path / "mm").result_.whitener_.shape == (4, 6)
+    (tmp_path / "mm" / "S").unlink()
+    for fname in ("mu", "sbeta", "rho"):
+        (tmp_path / "mm" / fname).unlink()
+    res_partial = Amica.load(tmp_path / "mm").result_
+    assert res_partial.mixing_matrix_sensor_.shape == (2, 6, 4)
+    np.testing.assert_allclose(res_partial.mu_, 0.0)
+    np.testing.assert_allclose(res_partial.sbeta_, 1.0)
+    np.testing.assert_allclose(res_partial.rho_, 1.5)
+
+    # Corrupt W size fails loudly
+    np.zeros(5, dtype="<f8").tofile(tmp_path / "mm" / "W")
+    with pytest.raises(ValueError, match="W file size"):
+        Amica.load(tmp_path / "mm")
+
+    # Shared benchmark peak_rss_gib helper and Windows/psutil/unavailable fallbacks
     rss = peak_rss_gib()
     assert np.isfinite(rss) and rss > 0.0
+
+    monkeypatch.setitem(sys.modules, "resource", None)
+    monkeypatch.setitem(
+        sys.modules,
+        "psutil",
+        SimpleNamespace(
+            Process=lambda: SimpleNamespace(
+                memory_info=lambda: SimpleNamespace(peak_wset=2 * 1024**3)
+            )
+        ),
+    )
+    assert peak_rss_gib() == pytest.approx(2.0)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "psutil",
+        SimpleNamespace(
+            Process=lambda: SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=1024**3))
+        ),
+    )
+    assert peak_rss_gib() == pytest.approx(1.0)
+
+    monkeypatch.setitem(sys.modules, "psutil", None)
+    assert np.isnan(peak_rss_gib())

@@ -311,3 +311,18 @@ def test_backend_env_var_guards():
         assert out2["x64"] is False
         assert out2["f64_err"] is not None and "JAX_ENABLE_X64" in out2["f64_err"]
         assert out2["f32_ok"] is True
+
+
+def test_fit_float64_raises_when_x64_disabled_in_process(monkeypatch):
+    """In-process check that float64 fit raises RuntimeError when JAX x64 is off."""
+    import pytest
+
+    from jamica import Amica, AmicaConfig
+
+    if not backend.HAS_JAX:
+        pytest.skip("JAX backend not active")
+
+    monkeypatch.setattr(type(backend.jax.config), "x64_enabled", property(lambda self: False))
+    X = np.random.default_rng(0).standard_normal((3, 60))
+    with pytest.raises(RuntimeError, match="JAX_ENABLE_X64"):
+        Amica(AmicaConfig(dtype="float64", max_iter=1, chunk_size=None)).fit(X)

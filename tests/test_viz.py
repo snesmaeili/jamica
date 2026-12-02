@@ -191,3 +191,6 @@ def test_viz_multimodel_and_data_scale(monkeypatch):
     ):
         assert isinstance(fig, plt.Figure)
         plt.close(fig)
+
+    with pytest.raises(IndexError):
+        viz.plot_mixture_weights(MockAmicaResult(n_comp=2, n_mix=2), model_idx=1, show=False)
