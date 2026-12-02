@@ -11,7 +11,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from jamica import AmicaConfig
 from jamica import multimodel as mm
+from jamica._schedule import make_initial_schedule_state, make_schedule_config
 from jamica.accumulators import compute_chunk_stats
 from jamica.backend import jax, jnp
 from jamica.likelihood import compute_multimodel_loglikelihood
@@ -38,6 +40,24 @@ def _make_params(rng, n, J):
         jnp.asarray(beta, dtype=jnp.float64),
         jnp.asarray(rho, dtype=jnp.float64),
     )
+
+
+def _make_mm_state(rng, n, J, M, gm=None):
+    models = [_make_params(rng, n, J) for _ in range(M)]
+    W, alpha, mu, beta, rho = (jnp.stack(xs) for xs in zip(*models, strict=True))
+    A = jax.vmap(jnp.linalg.pinv)(W)
+    c = jnp.asarray(rng.standard_normal((M, n)) * 0.05, dtype=jnp.float64)
+    gm_arr = (
+        jnp.full((M,), 1.0 / M, dtype=jnp.float64)
+        if gm is None
+        else jnp.asarray(gm, dtype=jnp.float64)
+    )
+    return W, A, c, alpha, mu, beta, rho, gm_arr
+
+
+def _sched(**kw):
+    cfg = AmicaConfig(**kw)
+    return make_schedule_config(cfg), make_initial_schedule_state(cfg)
 
 
 def test_mm_chunk_stats_M1_equals_single():
@@ -70,9 +90,7 @@ def test_mm_chunk_stats_M1_equals_single():
     assert np.allclose(multi.resp_sum[0], single.resp_sum, atol=ATOL)
     assert np.allclose(multi.mu_numer[0], single.mu_numer, atol=ATOL)
     assert np.allclose(multi.mu_denom_le2[0], single.mu_denom_le2, atol=ATOL)
-    assert np.allclose(multi.mu_denom_gt2[0], single.mu_denom_gt2, atol=ATOL)
     assert np.allclose(multi.beta_denom_le2[0], single.beta_denom_le2, atol=ATOL)
-    assert np.allclose(multi.beta_denom_gt2[0], single.beta_denom_gt2, atol=ATOL)
     assert np.allclose(multi.rho_numer[0], single.rho_numer, atol=ATOL)
     assert np.allclose(multi.kappa_numer[0], single.kappa_numer, atol=ATOL)
     assert np.allclose(multi.lambda_numer[0], single.lambda_numer, atol=ATOL)
@@ -168,12 +186,11 @@ def test_M1_step_matches_fused(iteration, newt_start):
     c = jnp.zeros(n, dtype=jnp.float64)
     gm = jnp.asarray([1.0], dtype=jnp.float64)
     data = jnp.asarray(rng.standard_normal((n, T)), dtype=jnp.float64)
+    sched_cfg, sched_state = _sched(lrate=0.1, rholrate=0.05, newt_start=newt_start, do_newton=True)
 
     args_common = (
-        0.1,
-        0.05,
         data,
-        0.0,  # lrate_step, rholrate, data_white, log_det_sphere
+        0.0,  # data_white, log_det_sphere
         newt_start,
         iteration,
         1e-4,
@@ -195,9 +212,31 @@ def test_M1_step_matches_fused(iteration, newt_start):
     # params for the second (multimodel) call, so snapshot copies BEFORE the call.
     Wm, Am, cm = jnp.array(W), jnp.array(A), jnp.array(c)
     am, mm_, bm, rm = jnp.array(alpha), jnp.array(mu), jnp.array(beta), jnp.array(rho)
-    out_s = _amica_step_fused(W, A, c, alpha, mu, beta, rho, gm, *args_common)
+    out_s = _amica_step_fused(
+        W,
+        A,
+        c,
+        alpha,
+        mu,
+        beta,
+        rho,
+        gm,
+        *args_common,
+        sched_state=sched_state,
+        sched_cfg=sched_cfg,
+    )
     out_m = _amica_step_multimodel(
-        Wm[None], Am[None], cm[None], am[None], mm_[None], bm[None], rm[None], gm, *args_common
+        Wm[None],
+        Am[None],
+        cm[None],
+        am[None],
+        mm_[None],
+        bm[None],
+        rm[None],
+        gm,
+        *args_common,
+        sched_state=sched_state,
+        sched_cfg=sched_cfg,
     )
 
     for name, s, m in zip(_NAMES, out_s, out_m, strict=False):
@@ -211,6 +250,9 @@ def test_M1_step_matches_fused(iteration, newt_start):
             assert np.allclose(s, m[0], atol=1e-11), (
                 f"{name} mismatch, max abs diff {np.abs(s - m[0]).max():.2e}"
             )
+    for field, s_val, m_val in zip(out_s[11]._fields, out_s[11], out_m[11], strict=True):
+        assert np.allclose(np.asarray(s_val), np.asarray(m_val), atol=1e-11), f"sched.{field}"
+    assert bool(out_s[12]) == bool(out_m[12])
 
 
 # ---------------------------------------------------------------------------
@@ -224,19 +266,11 @@ def test_mm_chunked_matches_fullbatch_step():
     """One chunked multimodel step equals the full-batch step (summation order)."""
     rng = _rng(11)
     n, J, T, M = 4, 3, 900, 2
-    W = jnp.stack([_make_params(rng, n, J)[0] for _ in range(M)])
-    A = jax.vmap(jnp.linalg.pinv)(W)
-    c = jnp.asarray(rng.standard_normal((M, n)) * 0.05, dtype=jnp.float64)
-    alpha = jnp.stack([_make_params(rng, n, J)[1] for _ in range(M)])
-    muu = jnp.stack([_make_params(rng, n, J)[2] for _ in range(M)])
-    beta = jnp.stack([_make_params(rng, n, J)[3] for _ in range(M)])
-    rho = jnp.stack([_make_params(rng, n, J)[4] for _ in range(M)])
-    gm = jnp.asarray([0.55, 0.45], dtype=jnp.float64)
+    W, A, c, alpha, muu, beta, rho, gm = _make_mm_state(rng, n, J, M, gm=[0.55, 0.45])
     data = jnp.asarray(rng.standard_normal((n, T)), dtype=jnp.float64)
+    sched_cfg, sched_state = _sched(lrate=0.1, rholrate=0.05, newt_start=5, do_newton=True)
 
     common = (
-        0.1,
-        0.05,
         data,
         0.0,
         5,
@@ -254,14 +288,32 @@ def test_mm_chunked_matches_fullbatch_step():
         True,
         True,
     )
-    out_full = _amica_step_multimodel(W, A, c, alpha, muu, beta, rho, gm, *common)
+    out_full = _amica_step_multimodel(
+        W, A, c, alpha, muu, beta, rho, gm, *common, sched_state=sched_state, sched_cfg=sched_cfg
+    )
     out_chunk = _amica_step_multimodel_chunked(
-        W, A, c, alpha, muu, beta, rho, gm, *common, chunk_size=250
+        W,
+        A,
+        c,
+        alpha,
+        muu,
+        beta,
+        rho,
+        gm,
+        *common,
+        chunk_size=250,
+        sched_state=sched_state,
+        sched_cfg=sched_cfg,
     )
     for name, f, ch in zip(_NAMES, out_full, out_chunk, strict=False):
         assert np.allclose(np.asarray(f), np.asarray(ch), atol=1e-6, rtol=1e-5), (
             f"{name}: chunked != full (max {np.abs(np.asarray(f) - np.asarray(ch)).max():.2e})"
         )
+    for field, f_val, ch_val in zip(out_full[11]._fields, out_full[11], out_chunk[11], strict=True):
+        assert np.allclose(np.asarray(f_val), np.asarray(ch_val), atol=1e-6, rtol=1e-5), (
+            f"sched.{field}: chunked != full"
+        )
+    assert bool(out_full[12]) == bool(out_chunk[12])
 
 
 def test_add_stats_mm_additivity():
@@ -613,3 +665,88 @@ def test_single_model_center_tracks_data_mean_when_do_mean_true():
     res = Amica(cfg, random_state=0).fit(X)
 
     assert np.allclose(np.asarray(res.c_), 0.0, atol=1e-6)
+
+
+def test_m_step_mm_guards_nan_rollback():
+    """m_step_mm must return unchanged inputs and halve lrate on NaN/Inf."""
+    rng = _rng(21)
+    n, J, T, M = 4, 3, 300, 2
+    W, A, c, alpha, muu, beta, rho, gm = _make_mm_state(rng, n, J, M, gm=[0.6, 0.4])
+    data = jnp.asarray(rng.standard_normal((n, T)), dtype=jnp.float64)
+    sched_cfg, sched_state = _sched(lrate=0.01, rholrate=0.05, newt_start=5, do_newton=True)
+
+    totals = mm.compute_chunk_stats_mm(data, W, c, alpha, muu, beta, rho, gm, 0.0)
+    bad_gy = np.array(totals.gy_partial)
+    bad_gy[1, 0, 0] = np.nan
+    bad_totals = totals._replace(gy_partial=jnp.asarray(bad_gy))
+
+    out = mm.m_step_mm(
+        totals=bad_totals,
+        W_all=W,
+        A_all=A,
+        c_all=c,
+        alpha_all=alpha,
+        mu_all=muu,
+        beta_all=beta,
+        rho_all=rho,
+        gm=gm,
+        n_total=totals.n_chunk,
+        iteration=10,
+        newt_start_iter=5,
+        invsigmin=1e-8,
+        invsigmax=100.0,
+        minrho=1.0,
+        maxrho=2.0,
+        do_newton=True,
+        update_c=True,
+        doscaling=True,
+        sched_state=sched_state,
+        sched_cfg=sched_cfg,
+    )
+    W_new, A_new, c_new, a_new, m_new, b_new, r_new, gm_new, _ll, is_good, _newt, new_sched, _ = out
+    assert not bool(is_good)
+    assert float(new_sched.lrate) == pytest.approx(0.005, rel=1e-12)
+    for orig, new in [
+        (W, W_new),
+        (A, A_new),
+        (c, c_new),
+        (alpha, a_new),
+        (muu, m_new),
+        (beta, b_new),
+        (rho, r_new),
+        (gm, gm_new),
+    ]:
+        assert np.all(np.isfinite(np.asarray(new)))
+        assert np.array_equal(np.asarray(orig), np.asarray(new))
+
+
+def test_multimodel_honors_update_flags():
+    """Multi-model Amica.fit must freeze density params when update_* flags are False."""
+    from jamica import Amica, AmicaConfig
+
+    rng = _rng(22)
+    X = rng.laplace(size=(4, 400))
+    cfg = AmicaConfig(
+        num_models=2,
+        num_mix_comps=3,
+        max_iter=5,
+        fix_init=True,
+        do_newton=False,
+        doscaling=False,
+        update_alpha=False,
+        update_mu=False,
+        update_beta=False,
+        update_rho=False,
+        update_c=False,
+        chunk_size=None,
+    )
+    res = Amica(cfg, random_state=0).fit(X)
+    expected_mu = np.broadcast_to(
+        np.array([-1.0, 0.0, 1.0])[None, :, None],
+        (2, 3, 4),
+    )
+    assert np.allclose(res.alpha_, 1.0 / 3.0)
+    assert np.array_equal(res.mu_, expected_mu)
+    assert np.all(res.sbeta_ == 1.0)
+    assert np.all(res.rho_ == cfg.rho0)
+    assert np.all(res.c_ == 0.0)

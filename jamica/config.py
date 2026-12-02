@@ -25,7 +25,7 @@ class AmicaConfig:
     max_iter : int
         Maximum number of iterations. Default is 2000.
     lrate : float
-        Initial learning rate. Default is 0.1.
+        Initial learning rate. Default is 0.01.
     minlrate : float
         Minimum learning rate before stopping. Default is 1e-8.
     lratefact : float
@@ -41,7 +41,7 @@ class AmicaConfig:
     do_newton : bool
         Whether to use Newton updates for faster convergence. Default is True.
     newt_start : int
-        Iteration to start Newton updates. Default is 50.
+        1-based iteration to start Newton updates. Default is 50.
     newt_ramp : int
         Number of iterations to ramp up Newton. Default is 10.
     newtrate : float
@@ -52,22 +52,19 @@ class AmicaConfig:
         Whether to whiten/sphere data. Default is True.
     sphere_type : str
         Type of sphering: "pca" or "zca". Default is "zca".
-    do_pca : bool
-        Whether to apply PCA dimensionality reduction. Default is True.
-    do_approx_sphere : bool
-        Use approximate sphering. Default is True.
     mineig : float
-        Minimum eigenvalue threshold for PCA. Default is 1e-12.
+        Relative minimum eigenvalue threshold (scaled by the largest channel
+        variance / eigenvalue) for PCA rank detection. Default is 1e-12.
     do_reject : bool
         Whether to reject outlier samples. Default is False.
     rejsig : float
         Rejection threshold in standard deviations. Default is 3.0.
     rejstart : int
-        Iteration to start rejection. Default is 2 (Klug et al. 2024).
+        1-based iteration to start rejection. Default is 2 (Klug et al. 2024).
     rejint : int
         Interval between rejection passes. Default is 3 (Klug et al. 2024).
     numrej : int
-        Number of rejection passes per interval. Default is 5.
+        Maximum total number of rejection passes. Default is 5.
     min_dll : float
         Minimum log-likelihood change for convergence. Default is 1e-9.
     max_decs : int
@@ -76,10 +73,16 @@ class AmicaConfig:
         Number of small LL increases before stopping. Default is 10.
     use_min_dll : bool
         Whether to use min_dll for convergence. Default is True.
+    min_grad_norm : float
+        Minimum root-mean-square mixing-matrix gradient norm for convergence.
+        Default is 1e-7.
+    use_grad_norm : bool
+        Whether to stop when the mixing-matrix gradient norm falls below
+        ``min_grad_norm``. Default is True.
     invsigmax : float
         Maximum inverse sigma for numerical stability. Default is 100.0.
     invsigmin : float
-        Minimum inverse sigma for numerical stability. Default is 0.0.
+        Minimum inverse sigma for numerical stability. Default is 1e-8.
     doscaling : bool
         Whether to rescale A/mu/sbeta each iteration. Default is True.
     writestep : int
@@ -142,8 +145,6 @@ class AmicaConfig:
     do_mean: bool = True
     do_sphere: bool = True
     sphere_type: str = "zca"
-    do_pca: bool = True
-    do_approx_sphere: bool = True
     mineig: float = 1e-12
 
     # Likelihood-based sample rejection (Fortran 1.7 do_reject). Each round drops
@@ -161,6 +162,8 @@ class AmicaConfig:
     # Convergence
     min_dll: float = 1e-9
     use_min_dll: bool = True
+    min_grad_norm: float = 1e-7
+    use_grad_norm: bool = True
     max_decs: int = 3  # Match Fortran amicadefs.param (was 5; see AMICA_AUDIT.md F1/F4)
     max_incs: int = 10
 
@@ -259,6 +262,8 @@ class AmicaConfig:
             raise ValueError("max_decs must be >= 0")
         if self.max_incs < 0:
             raise ValueError("max_incs must be >= 0")
+        if self.min_grad_norm < 0:
+            raise ValueError("min_grad_norm must be >= 0")
         if (
             self.chunk_size is not None
             and self.chunk_size != "auto"

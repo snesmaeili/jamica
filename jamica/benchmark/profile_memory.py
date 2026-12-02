@@ -39,12 +39,13 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
-import platform
 import threading
 import time
 from typing import Literal
 
 import numpy as np
+
+from ._measure import peak_rss_gib
 
 
 class RssSampler:
@@ -90,31 +91,6 @@ class RssSampler:
         if not self.samples:
             return float("nan")
         return min(self.samples, key=lambda s: abs(s[0] - t))[1]
-
-
-def peak_rss_gib() -> float:
-    """The OS high-water mark for the process.
-
-    The sampled trace can only see memory that was held across a sample, so a
-    short-lived allocation between two samples is invisible to it. This cannot
-    attribute a peak to a phase, but it does not miss one -- so the two are
-    reported together and a large gap between them means a transient spike.
-    """
-    try:
-        import psutil
-
-        info = psutil.Process().memory_info()
-        if hasattr(info, "peak_wset"):  # Windows
-            return info.peak_wset / 1024**3
-        return info.rss / 1024**3
-    except Exception:
-        try:
-            import resource
-
-            ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            return ru / (1024**3 if platform.system() == "Darwin" else 1024**2)
-        except Exception:
-            return float("nan")
 
 
 def _settle(*arrays) -> None:

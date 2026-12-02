@@ -488,7 +488,7 @@ def test_accumulate_stats_blocked_is_exact(block_size):
 
 
 @pytest.mark.skipif(
-    os.environ.get("AMICA_NO_JAX") == "1",
+    os.environ.get("JAMICA_NO_JAX") == "1",
     reason="reads XLA's compiled memory analysis, which only the JAX backend has",
 )
 def test_choose_chunk_size_does_not_understate_estep_cost():
@@ -556,6 +556,7 @@ def test_n_iter_counts_guarded_attempts(monkeypatch, tiny_data):
     from jamica.backend import jnp
 
     def _guarded_bad_step(W, A, c, alpha, mu, beta, rho, gm, *args, **kwargs):
+        sched_state = kwargs["sched_state"]
         return (
             W,
             A,
@@ -567,6 +568,8 @@ def test_n_iter_counts_guarded_attempts(monkeypatch, tiny_data):
             gm,
             jnp.asarray(np.nan),
             jnp.asarray(False),
+            jnp.asarray(False),
+            sched_state._replace(lrate=sched_state.lrate * 0.5),
             jnp.asarray(False),
         )
 
@@ -1266,9 +1269,9 @@ data_path = sys.argv[2]
 out_path = sys.argv[3]
 
 if backend == "numpy":
-    os.environ["AMICA_NO_JAX"] = "1"
+    os.environ["JAMICA_NO_JAX"] = "1"
 else:
-    os.environ.pop("AMICA_NO_JAX", None)
+    os.environ.pop("JAMICA_NO_JAX", None)
     os.environ["JAX_PLATFORM_NAME"] = "cpu"
 
 from jamica import Amica, AmicaConfig
@@ -1283,7 +1286,7 @@ np.save(out_path, result.unmixing_matrix_white_)
 
 def _run_backend(backend, data_path, out_path):
     env = os.environ.copy()
-    env.pop("AMICA_NO_JAX", None)
+    env.pop("JAMICA_NO_JAX", None)
     subprocess.run(
         [sys.executable, "-c", _BACKEND_PARITY_SCRIPT, backend, str(data_path), str(out_path)],
         check=True,
@@ -1341,3 +1344,383 @@ def test_backend_parity_jax_vs_numpy(tmp_path):
     assert min_sim > 0.99, (
         f"Worst component cosine similarity between JAX-CPU and NumPy: {min_sim:.4f} < 0.99"
     )
+
+
+def test_newton_fallback_mixed_density_improves_ll():
+    """Mixed-density K=1 fit with non-PD Hessian fallbacks improves LL after newt_start."""
+    from jamica import Amica, AmicaConfig
+
+    rng = np.random.default_rng(42 + 20260716)
+    n_ch, n_samp = 6, 4000
+    sources = np.vstack(
+        [
+            rng.laplace(size=n_samp),
+            rng.standard_t(df=5, size=n_samp),
+            rng.normal(size=n_samp),
+            rng.logistic(size=n_samp),
+            rng.uniform(-np.sqrt(3), np.sqrt(3), size=n_samp),
+            rng.laplace(scale=0.6, size=n_samp),
+        ]
+    )
+    mixing = rng.normal(size=(n_ch, n_ch)) + 1.5 * np.eye(n_ch)
+    data = mixing @ sources
+    data -= data.mean(axis=1, keepdims=True)
+    data /= data.std(axis=1, keepdims=True)
+
+    cfg = AmicaConfig(
+        num_models=1,
+        num_mix_comps=1,
+        max_iter=100,
+        lrate=0.01,
+        newtrate=1.0,
+        newt_start=50,
+        newt_ramp=10,
+        do_newton=True,
+        use_min_dll=False,
+        use_grad_norm=False,
+        sphere_type="zca",
+        fix_init=True,
+        chunk_size=None,
+    )
+    res = Amica(cfg).fit(data)
+    assert res.n_iter == 100
+    assert np.all(np.isfinite(res.log_likelihood))
+    assert res.log_likelihood[-1] > res.log_likelihood[49]
+
+
+@pytest.mark.parametrize("criterion", ["grad_norm", "min_dll"])
+def test_early_stop_weights_match_final_log_likelihood(criterion):
+    """An early-stopped fit returns parameters whose LL equals log_likelihood[-1]."""
+    from jamica import Amica, AmicaConfig
+    from jamica.backend import jnp
+    from jamica.likelihood import compute_total_loglikelihood
+
+    rng = np.random.default_rng(7)
+    n_ch, n_samp = 4, 1000
+    data = (rng.normal(size=(n_ch, n_ch)) @ rng.laplace(size=(n_ch, n_samp))).astype(np.float64)
+
+    if criterion == "grad_norm":
+        cfg = AmicaConfig(
+            max_iter=50,
+            do_newton=False,
+            use_min_dll=False,
+            use_grad_norm=True,
+            min_grad_norm=1e-1,
+            chunk_size=None,
+        )
+    else:
+        cfg = AmicaConfig(
+            max_iter=50,
+            do_newton=False,
+            use_min_dll=True,
+            min_dll=1.0,
+            max_incs=2,
+            use_grad_norm=False,
+            chunk_size=None,
+        )
+
+    solver = Amica(cfg, random_state=42)
+    res = solver.fit(data)
+    assert res.converged is True
+    assert res.n_iter < cfg.max_iter
+
+    data_white = res.whitener_ @ (data * res.data_scale - res.mean_[:, None])
+    y = res.unmixing_matrix_white_ @ (data_white - res.c_[:, None])
+    recomputed_ll = float(
+        compute_total_loglikelihood(
+            jnp.asarray(y),
+            jnp.asarray(res.unmixing_matrix_white_),
+            jnp.asarray(res.alpha_),
+            jnp.asarray(res.mu_),
+            jnp.asarray(res.sbeta_),
+            jnp.asarray(res.rho_),
+            solver.log_det_sphere,
+        )
+    )
+    assert recomputed_ll == pytest.approx(float(res.log_likelihood[-1]), rel=1e-12, abs=1e-12)
+
+
+def _make_schedule(**kw):
+    """Build ``(ScheduleConfig, ScheduleState)`` from a single ``AmicaConfig``."""
+    from jamica import AmicaConfig
+    from jamica._schedule import make_initial_schedule_state, make_schedule_config
+
+    cfg = AmicaConfig(**kw)
+    return make_schedule_config(cfg), make_initial_schedule_state(cfg)
+
+
+def test_schedule_min_dll_oscillation_and_newton_fallback_cap():
+    """Schedule stops under ±1e-13 rounding oscillation and caps fallback lrate at lrate0."""
+    from jamica._schedule import advance_schedule
+    from jamica.backend import jnp
+
+    # Rounding-noise oscillation around convergence must trigger min_dll after max_incs + 1 steps
+    cfg_osc, st = _make_schedule(
+        max_incs=10,
+        min_dll=1e-9,
+        use_min_dll=True,
+        use_grad_norm=False,
+        do_newton=False,
+    )
+    stop_iter = None
+    for it in range(50):
+        ll = -1.0 + (1e-13 if it % 2 == 0 else -1e-13)
+        st, _, _, stop = advance_schedule(st, cfg_osc, jnp.asarray(ll), jnp.asarray(1.0), False, it)
+        if bool(stop):
+            stop_iter = it
+            break
+    assert stop_iter == 11
+    assert float(st.lrate) > cfg_osc.minlrate
+
+    # Non-PD Newton fallback caps lrate at lrate0 and resumes ramping from lrate0
+    cfg_newt, st_n = _make_schedule(
+        lrate=0.01,
+        newtrate=1.0,
+        newt_start=50,
+        newt_ramp=10,
+        do_newton=True,
+        use_min_dll=False,
+        use_grad_norm=False,
+    )
+    st_n = st_n._replace(lrate=jnp.asarray(0.5), ll_prev=jnp.asarray(-2.0))
+    st_fb, lr_fb, _, _ = advance_schedule(
+        st_n, cfg_newt, jnp.asarray(-1.9), jnp.asarray(1e-2), jnp.asarray(False), iteration=59
+    )
+    assert float(lr_fb) == pytest.approx(0.01, rel=1e-12)
+    _, lr_next, _, _ = advance_schedule(
+        st_fb, cfg_newt, jnp.asarray(-1.85), jnp.asarray(1e-2), jnp.asarray(True), iteration=60
+    )
+    assert float(lr_next) == pytest.approx(0.02, rel=1e-12)
+
+
+def test_schedule_numdecs_cumulative_and_resets_at_newt_start():
+    """numdecs is cumulative across LL increases and resets at 1-based newt_start."""
+    from jamica._schedule import advance_schedule
+    from jamica.backend import jnp
+
+    cfg, st = _make_schedule(
+        lrate=0.01,
+        lratefact=0.5,
+        max_decs=3,
+        newt_start=10,
+        do_newton=True,
+        use_min_dll=False,
+        use_grad_norm=False,
+    )
+    for it, ll, expected_decs in [
+        (0, -2.0, 0),
+        (1, -2.1, 1),  # 1st decrease
+        (2, -1.9, 1),  # increase keeps numdecs
+        (3, -1.95, 2),  # 2nd decrease
+        (4, -1.8, 2),  # increase keeps numdecs
+        (5, -1.85, 0),  # 3rd decrease hits max_decs -> ratchets lrate0 and resets numdecs
+        (6, -1.9, 1),  # decrease -> numdecs=1
+    ]:
+        st, _, _, _ = advance_schedule(st, cfg, jnp.asarray(ll), jnp.asarray(1.0), False, it)
+        assert int(st.numdecs) == expected_decs
+    assert float(st.lrate0) == pytest.approx(0.005)
+
+    # 1-based iteration 10 (index 9 == newt_start) resets numdecs to 0
+    st, _, _, _ = advance_schedule(st, cfg, jnp.asarray(-1.7), jnp.asarray(1.0), True, 9)
+    assert int(st.numdecs) == 0
+
+
+def test_schedule_ll_decrease_decays_same_iteration():
+    """An LL decrease decays lrate and rholrate on the same iteration."""
+    from jamica._schedule import advance_schedule
+    from jamica.backend import jnp
+
+    cfg, st = _make_schedule(
+        lrate=0.01,
+        lratefact=0.25,
+        rholrate=0.05,
+        rholratefact=0.5,
+        do_newton=False,
+        newt_ramp=10,
+        use_min_dll=False,
+        use_grad_norm=False,
+    )
+    st, lr0, rlr0, _ = advance_schedule(st, cfg, jnp.asarray(-2.0), jnp.asarray(1.0), False, 0)
+    assert float(lr0) == pytest.approx(0.01)
+    assert float(rlr0) == pytest.approx(0.05)
+
+    # Decrease on iter 2 (index 1): rholrate halves to 0.025 and lrate drops to
+    # 0.0025 then ramps by min(1/newt_ramp, 0.0025) to 0.005 on the same step.
+    st2, lr1, rlr1, _ = advance_schedule(st, cfg, jnp.asarray(-2.1), jnp.asarray(1.0), False, 1)
+    assert float(rlr1) == pytest.approx(0.025)
+    assert float(lr1) == pytest.approx(0.005)
+    assert float(st2.rholrate) == pytest.approx(0.025)
+
+
+def test_schedule_one_based_gates():
+    """newt_start and rejstart use 1-based iteration counts."""
+    from jamica._schedule import newton_active, rejection_due
+
+    assert not bool(newton_active(True, 48, 50))
+    assert bool(newton_active(True, 49, 50))
+    assert not bool(newton_active(False, 60, 50))
+
+    fired = [
+        idx
+        for idx in range(10)
+        if rejection_due(True, idx, rejstart=2, rejint=3, rej_count=0, numrej=5)
+    ]
+    assert fired == [1, 4, 7]
+
+
+def test_transform_inverse_handles_center_multimodel_and_meg_scale():
+    """transform/inverse_transform round-trip with nonzero c_, M>1, and Tesla MEG scale."""
+    from jamica import Amica, AmicaConfig
+
+    rng = np.random.default_rng(13)
+    X_shift = rng.laplace(size=(4, 500)) + np.array([3.0, -2.0, 1.5, -0.5])[:, None]
+
+    # Single model with do_mean=False, update_c=True -> nonzero c_
+    m1 = Amica(
+        AmicaConfig(max_iter=5, do_mean=False, update_c=True, do_newton=False, chunk_size=None),
+        random_state=0,
+    )
+    m1.fit(X_shift)
+    assert np.linalg.norm(m1.result_.c_) > 0.1
+    np.testing.assert_allclose(m1.inverse_transform(m1.transform(X_shift)), X_shift, atol=1e-10)
+
+    # Multi-model: both model_idx=h and full 3D round-trip
+    m2 = Amica(
+        AmicaConfig(num_models=2, max_iter=5, do_newton=False, chunk_size=None),
+        random_state=1,
+    )
+    m2.fit(X_shift)
+    s_all = m2.transform(X_shift)
+    assert s_all.shape == (2, 4, 500)
+    rec_all = m2.inverse_transform(s_all)
+    assert rec_all.shape == (2, 4, 500)
+    for h in range(2):
+        np.testing.assert_allclose(rec_all[h], X_shift, atol=1e-10)
+        s_h = m2.transform(X_shift, model_idx=h)
+        np.testing.assert_allclose(s_h, s_all[h], atol=1e-12)
+        np.testing.assert_allclose(m2.inverse_transform(s_h, model_idx=h), X_shift, atol=1e-10)
+
+    # Validation errors on model_idx and multi-model source shapes
+    s1 = m1.transform(X_shift)
+    with pytest.raises(IndexError):
+        m1.transform(X_shift, model_idx=1)
+    with pytest.raises(IndexError):
+        m1.inverse_transform(s1, model_idx=1)
+    with pytest.raises(IndexError):
+        m2.transform(X_shift, model_idx=2)
+    with pytest.raises(IndexError):
+        m2.inverse_transform(s_all[0], model_idx=2)
+    with pytest.raises(ValueError, match="Multi-model inverse_transform"):
+        m2.inverse_transform(s_all[0])
+
+    # _compute_sources also supports multi-model results without a c_ attribute
+    from types import SimpleNamespace
+
+    from jamica.solver import _compute_sources
+
+    res_noc = SimpleNamespace(
+        mean_=m2.result_.mean_,
+        whitener_=m2.result_.whitener_,
+        unmixing_matrix_white_=m2.result_.unmixing_matrix_white_,
+        data_scale=m2.result_.data_scale,
+    )
+    assert _compute_sources(res_noc, X_shift).shape == (2, 4, 500)
+
+    # Tesla MEG scale (1e-13 T) fits cleanly with exact log_det_sphere and round-trip
+    X_meg = rng.laplace(size=(4, 500)) * 1e-13
+    m_meg = Amica(AmicaConfig(max_iter=5, do_newton=False, chunk_size=None), random_state=2)
+    res_meg = m_meg.fit(X_meg)
+    assert np.all(np.isfinite(res_meg.log_likelihood))
+    assert np.isfinite(m_meg.log_det_sphere)
+    np.testing.assert_allclose(m_meg.inverse_transform(m_meg.transform(X_meg)), X_meg, rtol=1e-8)
+
+
+def test_save_load_pca_scaled_and_multimodel(tmp_path, monkeypatch):
+    """save/load preserves pcakeep < n_channels, data_scale != 1, and num_models > 1."""
+    import sys
+    from types import SimpleNamespace
+
+    from jamica import Amica, AmicaConfig
+    from jamica.benchmark._measure import peak_rss_gib
+
+    rng = np.random.default_rng(17)
+
+    # 1. Rectangular PCA reduction (pcakeep < n_channels) + large µV auto-scaling
+    X_big = rng.laplace(size=(6, 400)) * 500.0
+    m_pca = Amica(
+        AmicaConfig(pcakeep=3, max_iter=3, do_newton=False, chunk_size=None), random_state=0
+    )
+    m_pca.fit(X_big)
+    assert m_pca.result_.data_scale < 1.0
+    m_pca.save(tmp_path / "pca_big")
+    m_pca_loaded = Amica.load(tmp_path / "pca_big")
+    assert m_pca_loaded.result_.whitener_.shape == (3, 6)
+    assert m_pca_loaded.result_.mixing_matrix_sensor_.shape == (6, 3)
+    assert m_pca_loaded.result_.data_scale == pytest.approx(m_pca.result_.data_scale)
+    np.testing.assert_allclose(m_pca_loaded.transform(X_big), m_pca.transform(X_big), atol=1e-12)
+
+    # 2. Multi-model (M=2) with rectangular PCA
+    m_mm = Amica(
+        AmicaConfig(num_models=2, pcakeep=4, max_iter=3, do_newton=False, chunk_size=None),
+        random_state=1,
+    )
+    m_mm.fit(X_big)
+    m_mm.save(tmp_path / "mm")
+    m_mm_loaded = Amica.load(tmp_path / "mm")
+    assert m_mm_loaded.config.num_models == 2
+    assert m_mm_loaded.result_.unmixing_matrix_white_.shape == (2, 4, 4)
+    assert m_mm_loaded.result_.mixing_matrix_sensor_.shape == (2, 6, 4)
+    np.testing.assert_allclose(m_mm_loaded.transform(X_big), m_mm.transform(X_big), atol=1e-12)
+    np.testing.assert_allclose(m_mm_loaded.result_.gm_, m_mm.result_.gm_, atol=1e-12)
+
+    # Without jamica_meta.json, shapes still infer from the binary files
+    (tmp_path / "mm" / "jamica_meta.json").unlink()
+    m_mm_nometa = Amica.load(tmp_path / "mm")
+    assert m_mm_nometa.result_.unmixing_matrix_white_.shape == (2, 4, 4)
+    assert m_mm_nometa.result_.whitener_.shape == (4, 6)
+    assert m_mm_nometa.result_.data_scale == 1.0
+
+    # Partial checkpoints: infer n_channels from S, then A; default missing mu/sbeta/rho
+    (tmp_path / "mm" / "mean").unlink()
+    assert Amica.load(tmp_path / "mm").result_.whitener_.shape == (4, 6)
+    (tmp_path / "mm" / "S").unlink()
+    for fname in ("mu", "sbeta", "rho"):
+        (tmp_path / "mm" / fname).unlink()
+    res_partial = Amica.load(tmp_path / "mm").result_
+    assert res_partial.mixing_matrix_sensor_.shape == (2, 6, 4)
+    np.testing.assert_allclose(res_partial.mu_, 0.0)
+    np.testing.assert_allclose(res_partial.sbeta_, 1.0)
+    np.testing.assert_allclose(res_partial.rho_, 1.5)
+
+    # Corrupt W size fails loudly
+    np.zeros(5, dtype="<f8").tofile(tmp_path / "mm" / "W")
+    with pytest.raises(ValueError, match="W file size"):
+        Amica.load(tmp_path / "mm")
+
+    # Shared benchmark peak_rss_gib helper and Windows/psutil/unavailable fallbacks
+    rss = peak_rss_gib()
+    assert np.isfinite(rss) and rss > 0.0
+
+    monkeypatch.setitem(sys.modules, "resource", None)
+    monkeypatch.setitem(
+        sys.modules,
+        "psutil",
+        SimpleNamespace(
+            Process=lambda: SimpleNamespace(
+                memory_info=lambda: SimpleNamespace(peak_wset=2 * 1024**3)
+            )
+        ),
+    )
+    assert peak_rss_gib() == pytest.approx(2.0)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "psutil",
+        SimpleNamespace(
+            Process=lambda: SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=1024**3))
+        ),
+    )
+    assert peak_rss_gib() == pytest.approx(1.0)
+
+    monkeypatch.setitem(sys.modules, "psutil", None)
+    assert np.isnan(peak_rss_gib())

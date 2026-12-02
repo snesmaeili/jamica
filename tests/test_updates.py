@@ -171,15 +171,14 @@ def test_apply_updates_from_stats():
     mu_cur = jnp.asarray(rng.randn(n_mix, n_comp))
     mu_numer = jnp.asarray(rng.randn(n_mix, n_comp))
     mu_d1 = jnp.asarray(rng.rand(n_mix, n_comp) + 0.1)
-    mu_d2 = jnp.asarray(rng.rand(n_mix, n_comp) + 0.1)
     rho = jnp.asarray(np.full((n_mix, n_comp), 1.5))
 
-    m_new = updates.apply_mu_update_from_stats(mu_cur, mu_numer, mu_d1, mu_d2, rho)
+    m_new = updates.apply_mu_update_from_stats(mu_cur, mu_numer, mu_d1)
     assert np.asarray(m_new).shape == (n_mix, n_comp)
 
     beta_cur = jnp.asarray(np.ones((n_mix, n_comp)))
     beta_numer = jnp.asarray(rng.rand(n_mix, n_comp) + 0.1)
-    b_new = updates.apply_beta_update_from_stats(beta_cur, beta_numer, mu_d1, mu_d2, rho, 1e-5, 1e5)
+    b_new = updates.apply_beta_update_from_stats(beta_cur, beta_numer, mu_d1, 1e-5, 1e5)
     assert np.asarray(b_new).shape == (n_mix, n_comp)
 
     rho_numer = jnp.asarray(rng.randn(n_mix, n_comp))

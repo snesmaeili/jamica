@@ -28,24 +28,7 @@ import time
 
 import numpy as np
 
-
-def peak_rss_gib() -> float:
-    """Process high-water mark, so a transient mid-fit peak is not missed."""
-    try:
-        import psutil
-
-        info = psutil.Process().memory_info()
-        if hasattr(info, "peak_wset"):  # Windows
-            return info.peak_wset / 1024**3
-        return info.rss / 1024**3
-    except Exception:
-        try:
-            import resource
-
-            ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            return ru / (1024**3 if platform.system() == "Darwin" else 1024**2)
-        except Exception:
-            return float("nan")
+from ._measure import peak_rss_gib
 
 
 def worst_matched_r(a: np.ndarray, b: np.ndarray) -> float:

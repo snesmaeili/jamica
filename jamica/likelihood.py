@@ -8,7 +8,7 @@ from .pdf import compute_source_loglikelihood
 
 @jax.jit
 def compute_log_det_W(W: jnp.ndarray) -> float:
-    """Compute (log, det)(W)| for unmixing matrix.
+    """Compute ``log |det(W)|`` for the unmixing matrix.
 
     Parameters
     ----------
@@ -35,16 +35,16 @@ def compute_model_loglikelihood(
     log_det_W: float,
     log_det_sphere: float = 0.0,
 ) -> jnp.ndarray:
-    """Compute log p((x, model)) for a single ICA model.
+    """Compute ``log p(x | model)`` for a single ICA model.
 
-    log p((x, h)) = (log, W_h)| + (log, S)| + Σ_i log p((y_i, h))
+    ``log p(x | h) = log |det(W_h)| + log |det(S)| + sum_i log p(y_i | h)``
 
-    where S is the sphering matrix.
+    where ``S`` is the sphering matrix.
 
     Parameters
     ----------
     y : jnp.ndarray, shape (n_components, n_samples)
-        Source activations (W @ sphere @ (x - mean)).
+        Source activations (``W @ (sphere @ (x - mean) - c)``).
     alpha : jnp.ndarray, shape (n_mix, n_components)
         Mixture weights.
     mu : jnp.ndarray, shape (n_mix, n_components)
@@ -54,9 +54,9 @@ def compute_model_loglikelihood(
     rho : jnp.ndarray, shape (n_mix, n_components)
         Shape parameters.
     log_det_W : float
-        (Log, det)(W)|.
+        ``log |det(W)|``.
     log_det_sphere : float
-        (Log, det)(S)| (sphering matrix). Default is 0.
+        ``log |det(S)|`` for the sphering matrix. Default is 0.
 
     Returns
     -------
@@ -77,12 +77,10 @@ def compute_average_loglikelihood(
     sample_logliks: jnp.ndarray,
     n_components: int = 1,
 ) -> float:
-    """Compute average log-likelihood.
+    """Compute average log-likelihood per component per sample.
 
     Following Fortran AMICA (line 1746-1748):
-    LL = sum(P) / (n_samples * n_components)
-
-    This gives the per-component-per-sample average.
+    ``LL = sum(P) / (n_samples * n_components)``
 
     Parameters
     ----------
@@ -96,8 +94,8 @@ def compute_average_loglikelihood(
     avg_ll : float
         Average log-likelihood per component per sample.
     """
-    # Fortran divides by (n_samples * n_components)
-    # sample_logliks is already summed over components, so we just divide by n_components
+    # Fortran divides by (n_samples * n_components); sample_logliks is already
+    # summed over components, so divide the mean by n_components.
     return jnp.mean(sample_logliks) / n_components
 
 
@@ -110,9 +108,7 @@ def compute_total_loglikelihood(
     rho: jnp.ndarray,
     log_det_sphere: float = 0.0,
 ) -> float:
-    """Compute total average log-likelihood for single model.
-
-    Following Fortran normalization: LL / (n_samples * n_components)
+    """Compute average log-likelihood per component per sample for a single model.
 
     Parameters
     ----------
@@ -129,7 +125,7 @@ def compute_total_loglikelihood(
     rho : jnp.ndarray, shape (n_mix, n_components)
         Shape parameters.
     log_det_sphere : float
-        (Log, det)(S)|.
+        ``log |det(S)|``.
 
     Returns
     -------
@@ -173,7 +169,7 @@ def compute_loglik_chunk(
     rho : jnp.ndarray, shape (n_mix, n_components)
         Shape parameters.
     log_det_sphere : float
-        (Log, det)(S)| added to every per-sample LL. Default is 0.0.
+        ``log |det(S)|`` added to every per-sample LL. Default is 0.0.
 
     Returns
     -------
@@ -201,9 +197,9 @@ def compute_multimodel_loglikelihood(
     data_white: jnp.ndarray,
     log_det_sphere: float = 0.0,
 ) -> float:
-    """Compute log-likelihood with multiple ICA models.
+    """Compute average log-likelihood for a mixture of ICA models.
 
-    log p(x) = log Σ_h gamma_h * p((x, h))
+    ``log p(x) = log sum_h gamma_h * p(x | h)``
 
     Parameters
     ----------
@@ -226,14 +222,14 @@ def compute_multimodel_loglikelihood(
     data_white : jnp.ndarray, shape (n_components, n_samples)
         Whitened data.
     log_det_sphere : float
-        (Log, det)(S)|.
+        ``log |det(S)|``.
 
     Returns
     -------
     avg_ll : float
-        Average log-likelihood.
+        Average log-likelihood per component per sample.
     """
-    n_components = y_all.shape[1]  # For Fortran-matching normalization
+    n_components = y_all.shape[1]
 
     def model_ll_fn(W, y, alpha, mu, beta, rho):
         log_det_W = compute_log_det_W(W)
@@ -242,9 +238,8 @@ def compute_multimodel_loglikelihood(
     # Vectorize over models (axis 0)
     model_logliks = jax.vmap(model_ll_fn)(W_all, y_all, alpha_all, mu_all, beta_all, rho_all)
 
-    # Compute log Σ_h gamma_h * p((x, h)) using log-sum-exp
+    # Compute log sum_h gamma_h * p(x | h) using log-sum-exp
     log_weighted = model_logliks + jnp.log(gm)[:, None]
     total_ll = jax.scipy.special.logsumexp(log_weighted, axis=0)
 
-    # Normalize by n_components to match Fortran
     return jnp.mean(total_ll) / n_components

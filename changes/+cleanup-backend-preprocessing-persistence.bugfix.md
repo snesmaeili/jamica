@@ -1,0 +1,15 @@
+Cleaned up unreachable accumulator paths, guarded import-time backend side
+effects, and fixed physical-scale preprocessing, persistence, metrics, and
+visualization bugs. Removed unused `mu_denom_gt2` / `beta_denom_gt2`
+accumulators and `rho > 2` branches (unreachable under `maxrho <= 2.0`), added
+`JAMICA_NO_XLA_FLAGS` / `JAMICA_NO_CACHE` guards while respecting an explicit
+`JAX_ENABLE_X64=0` (and raising `RuntimeError` in `Amica.fit` if
+`dtype="float64"` is requested when x64 is disabled), made `mineig` scale-aware
+so Volt EEG and Tesla MEG data whiten without false flat-channel errors, fixed
+`Amica.transform` / `inverse_transform` for nonzero `c_` and multi-model fits,
+fixed `Amica.save` / `load` round-trip persistence in jamica's binary directory
+format for `pcakeep < n_channels`, `data_scale != 1`, and `num_models > 1`,
+fixed `source_kurtosis` (`axis=-1`) and multi-model / `data_scale` handling in
+`jamica.viz`, repaired malformed docstrings in `jamica.likelihood` and
+`jamica.config`, and consolidated `peak_rss_gib()` in
+`jamica.benchmark._measure` using `ru_maxrss` first on POSIX.

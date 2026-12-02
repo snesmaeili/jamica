@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from jamica import metrics
 
@@ -113,3 +114,16 @@ def test_source_kurtosis():
     kurt = metrics.source_kurtosis(res, data)
     assert kurt.shape == (4,)
     assert np.all(kurt > 0)
+
+    # Multi-model result must compute kurtosis along time (axis=-1), not across components
+    res_mm = MockAmicaResult(n_comp=4, n_mix=2, n_models=2)
+    res_mm.c_ = np.zeros((2, 4))
+    res_mm.unmixing_matrix_white_[1] = np.roll(np.eye(4), 1, axis=0)
+    kurt_m0 = metrics.source_kurtosis(res_mm, data, model_idx=0)
+    kurt_m1 = metrics.source_kurtosis(res_mm, data, model_idx=1)
+    assert kurt_m0.shape == (4,)
+    assert kurt_m1.shape == (4,)
+    np.testing.assert_allclose(kurt_m1, np.roll(kurt_m0, 1))
+
+    with pytest.raises(IndexError):
+        metrics.rho_mean(res, model_idx=1)

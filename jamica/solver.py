@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 import warnings
@@ -14,7 +15,19 @@ from typing import Any
 
 import numpy as np
 
-from .backend import jax, jnp
+from ._schedule import (
+    ScheduleConfig,
+    ScheduleState,
+    advance_schedule,
+    compute_grad_norm,
+    keep_old_unless,
+    make_initial_schedule_state,
+    make_schedule_config,
+    newton_active,
+    rejection_due,
+    select_schedule,
+)
+from .backend import HAS_JAX, jax, jnp
 from .config import AmicaConfig
 from .exceptions import JamicaConvergenceWarning
 from .likelihood import (
@@ -29,6 +42,8 @@ from .preprocessing import (
     preprocess_data,
 )
 from .updates import (
+    _rescale_columns,
+    _update_A_W,
     apply_full_newton_correction,
     compute_newton_terms,
     update_all_pdf_params,
@@ -133,6 +148,7 @@ def _reject_threshold(sample_lls, good_mask, rejsig):
         "update_mu",
         "update_beta",
         "update_rho",
+        "sched_cfg",
     ],
 )
 def _amica_step(
@@ -145,9 +161,6 @@ def _amica_step(
     beta: jnp.ndarray,
     rho: jnp.ndarray,
     gm: jnp.ndarray,
-    # Per-iter step size
-    lrate_step: float,
-    rholrate: float,
     # Static data
     data_white: jnp.ndarray,
     log_det_sphere: float,
@@ -167,6 +180,9 @@ def _amica_step(
     update_mu: bool,
     update_beta: bool,
     update_rho: bool,
+    *,
+    sched_state: ScheduleState,
+    sched_cfg: ScheduleConfig,
 ):
     """Single JIT-compiled AMICA iteration step.
 
@@ -187,19 +203,15 @@ def _amica_step(
     rho : jnp.ndarray, shape (n_mix, n_components)
         Current mixture shapes.
     gm : jnp.ndarray, shape (n_models,)
-        Current model weights (placeholder for future multi-model).
-    lrate_step : float
-        Learning rate for the natural gradient step.
-    rholrate : float
-        Learning rate for the shape parameter updates.
+        Current model weights (unchanged for single-model).
     data_white : jnp.ndarray, shape (n_components, n_samples)
         Whitened input data.
     log_det_sphere : float
         Log determinant of the sphering matrix.
     newt_start_iter : int
-        Iteration to start applying Newton corrections.
+        1-based iteration to start applying Newton corrections.
     iteration : int
-        Current iteration index.
+        Current 0-based iteration index.
     invsigmin : float
         Minimum allowed inverse scale parameter.
     invsigmax : float
@@ -224,31 +236,25 @@ def _amica_step(
         Whether to update mixture scales.
     update_rho : bool
         Whether to update mixture shapes.
+    sched_state : ScheduleState
+        Mutable per-iteration learning-rate and stopping schedule state.
+    sched_cfg : ScheduleConfig
+        Static schedule hyperparameters.
 
     Returns
     -------
-    W_new : jnp.ndarray
-        Updated unmixing matrix.
-    A_new : jnp.ndarray
-        Updated mixing matrix.
-    c_new : jnp.ndarray
-        Updated model centers.
-    alpha_new : jnp.ndarray
-        Updated mixture weights.
-    mu_new : jnp.ndarray
-        Updated mixture locations.
-    beta_new : jnp.ndarray
-        Updated mixture inverse scales.
-    rho_new : jnp.ndarray
-        Updated mixture shapes.
-    gm_new : jnp.ndarray
-        Updated model weights (unchanged for single-model).
+    W_new, A_new, c_new, alpha_new, mu_new, beta_new, rho_new, gm_new : jnp.ndarray
+        Updated (or guarded) model parameters.
     ll : float
-        Total log-likelihood of the current state.
+        Average log-likelihood per component per sample of the pre-update state.
     is_good : bool
-        Whether the updated parameters are valid (no NaNs).
+        Whether the step produced finite values.
     newton_used : bool
         Whether the Newton correction was actively applied.
+    new_sched_state : ScheduleState
+        Updated schedule state.
+    should_stop : bool
+        Whether a stopping criterion fired before the M-step.
     """
 
     # 1. E-step: Compute sources
@@ -265,12 +271,9 @@ def _amica_step(
 
     # 4. Natural Gradient on A
     gy = jnp.dot(g, y.T) / n_samples
-    dA_local = jnp.eye(n_components) - gy
+    dA_local = jnp.eye(n_components, dtype=W.dtype) - gy
 
     # 5. Newton Correction
-    Wtmp = dA_local
-    newton_used = jnp.array(False)
-
     def apply_newton(operands):
         y_, alpha_, mu_, beta_, rho_ = operands
         sigma2, kappa, lambda_ = compute_newton_terms(y_, alpha_, mu_, beta_, rho_)
@@ -280,37 +283,26 @@ def _amica_step(
         return jnp.where(is_valid, Wtmp_newt, dA_local), is_valid
 
     if do_newton:
-
-        def try_newton(operands):
-            return apply_newton(operands)
-
-        def skip_newton(operands):
-            return dA_local, jnp.array(False)
-
         Wtmp, newton_used = jax.lax.cond(
-            iteration >= newt_start_iter, try_newton, skip_newton, (y, alpha, mu, beta, rho)
+            newton_active(do_newton, iteration, newt_start_iter),
+            apply_newton,
+            lambda _: (dA_local, jnp.array(False)),
+            (y, alpha, mu, beta, rho),
         )
     else:
         Wtmp = dA_local
         newton_used = jnp.array(False)
 
-    # 6. Update A using step-local lrate (halved natgrad or ramped Newton)
+    # 6. Resolve learning rate and pre-M-step stopping via shared schedule
     dAk = A @ Wtmp
-    A_new = A - lrate_step * dAk
-
-    # 7. Update W = inv(A) — exact inverse via LU.
-    def invert_A(A_):
-        return jnp.linalg.pinv(A_).astype(W.dtype)
-
-    A_ok = jnp.all(jnp.isfinite(A_new))
-    W_new = jax.lax.cond(
-        A_ok,
-        invert_A,
-        lambda x: W,  # Fallback to old W if A has NaN/Inf
-        A_new,
+    grad_norm = compute_grad_norm(dAk)
+    sched_cand, lrate_eff, rholrate_eff, should_stop = advance_schedule(
+        sched_state, sched_cfg, ll, grad_norm, newton_used, iteration
     )
-    # Check BOTH A and W for NaN/Inf
-    is_good = A_ok & jnp.all(jnp.isfinite(W_new))
+
+    # 7. Update A and W = inv(A)
+    A_new, W_new, aw_ok = _update_A_W(A, W, dAk, lrate_eff)
+    is_good = jnp.isfinite(ll) & aw_ok
 
     # 8. M-step: Update PDF parameters
     pconfig = ParamConfig(
@@ -322,11 +314,10 @@ def _amica_step(
         update_mu,
         update_beta,
         update_rho,
-        rholrate,
+        rholrate_eff,
     )
-
     alpha_new, mu_new, beta_new, rho_new = update_all_pdf_params(
-        y, alpha, mu, beta, rho, pconfig, rholrate
+        y, alpha, mu, beta, rho, pconfig, rholrate_eff
     )
 
     # 9. Update model center.
@@ -334,29 +325,170 @@ def _amica_step(
 
     # 10. Scaling
     if doscaling:
-        col_norms = jnp.linalg.norm(A_new, axis=0)
-        col_norms = jnp.where(col_norms > 0.0, col_norms, 1.0)
-        A_new = A_new / col_norms
-        mu_new = mu_new * col_norms[None, :]
-        beta_new = beta_new / col_norms[None, :]
-        # Avoid a 2nd pinv: column-scaling A by diag(1/col_norms) row-scales its
-        # inverse by diag(col_norms). For the square invertible A maintained here,
-        # pinv == inv, so this is exact (up to FP reassociation) and skips an SVD.
-        #   inv(A · diag(1/c)) = diag(c) · inv(A)
-        W_new = W_new * col_norms[:, None]
+        A_new, W_new, mu_new, beta_new = _rescale_columns(A_new, W_new, mu_new, beta_new)
 
-    # Stage 3F: guard state outputs so a bad step (is_good False) returns the
-    # UNCHANGED input. Bit-exact with the caller's former discard-on-bad path,
-    # and required for donate_argnums — the caller then always accepts, so the
-    # donated input buffers are never reused on the recovery path.
-    W_new = jnp.where(is_good, W_new, W)
-    A_new = jnp.where(is_good, A_new, A)
-    c_new = jnp.where(is_good, c_new, c)
-    alpha_new = jnp.where(is_good, alpha_new, alpha)
-    mu_new = jnp.where(is_good, mu_new, mu)
-    beta_new = jnp.where(is_good, beta_new, beta)
-    rho_new = jnp.where(is_good, rho_new, rho)
-    return (W_new, A_new, c_new, alpha_new, mu_new, beta_new, rho_new, gm, ll, is_good, newton_used)
+    # Guard state outputs against NaN/Inf or converged pre-M-step exit.
+    do_apply = is_good & (~should_stop)
+    W_new, A_new, c_new, alpha_new, mu_new, beta_new, rho_new = keep_old_unless(
+        do_apply,
+        (W_new, A_new, c_new, alpha_new, mu_new, beta_new, rho_new),
+        (W, A, c, alpha, mu, beta, rho),
+    )
+    new_sched_state = select_schedule(is_good, sched_cand, sched_state)
+    return (
+        W_new,
+        A_new,
+        c_new,
+        alpha_new,
+        mu_new,
+        beta_new,
+        rho_new,
+        gm,
+        ll,
+        is_good,
+        newton_used,
+        new_sched_state,
+        should_stop,
+    )
+
+
+def _m_step_from_stats_single(
+    totals,
+    data_sum_total,
+    n_total,
+    W,
+    A,
+    c,
+    alpha,
+    mu,
+    beta,
+    rho,
+    gm,
+    newt_start_iter,
+    iteration,
+    invsigmin,
+    invsigmax,
+    minrho,
+    maxrho,
+    do_newton,
+    update_c,
+    doscaling,
+    update_alpha,
+    update_mu,
+    update_beta,
+    update_rho,
+    *,
+    sched_state: ScheduleState,
+    sched_cfg: ScheduleConfig,
+):
+    """Shared single-model M-step from accumulated E-step sufficient statistics.
+
+    Used by both ``_amica_step_chunked`` and ``_amica_step_fused`` so the two
+    paths share one Newton, schedule, A/W update, scaling, and guard path.
+    """
+    from .updates import (
+        apply_alpha_update_from_stats,
+        apply_beta_update_from_stats,
+        apply_full_newton_correction,
+        apply_mu_update_from_stats,
+        apply_rho_update_from_stats,
+        compute_newton_terms_from_stats,
+    )
+
+    n_components = W.shape[0]
+    dtype = W.dtype
+    ll = totals.ll_sum / n_total / n_components
+
+    gy = (totals.gy_partial / n_total).astype(dtype)
+    dA_local = jnp.eye(n_components, dtype=dtype) - gy
+
+    def _apply_newton_stats(_):
+        sigma2, kappa, lambda_ = compute_newton_terms_from_stats(
+            totals.sigma2_partial,
+            totals.resp_sum,
+            totals.kappa_numer,
+            totals.lambda_numer,
+            mu,
+            beta,
+            n_total,
+        )
+        lambda_pos = jnp.all(lambda_ > 0)
+        Wtmp_newt, posdef_newt = apply_full_newton_correction(dA_local, sigma2, kappa, lambda_)
+        is_valid = lambda_pos & posdef_newt
+        return jnp.where(is_valid, Wtmp_newt, dA_local).astype(dtype), is_valid
+
+    def _skip_newton(_):
+        return dA_local, jnp.array(False)
+
+    if do_newton:
+        Wtmp, newton_used = jax.lax.cond(
+            newton_active(do_newton, iteration, newt_start_iter),
+            _apply_newton_stats,
+            _skip_newton,
+            None,
+        )
+    else:
+        Wtmp = dA_local
+        newton_used = jnp.array(False)
+
+    dAk = A @ Wtmp
+    grad_norm = compute_grad_norm(dAk)
+    sched_cand, lrate_eff, rholrate_eff, should_stop = advance_schedule(
+        sched_state, sched_cfg, ll, grad_norm, newton_used, iteration
+    )
+
+    A_new, W_new, aw_ok = _update_A_W(A, W, dAk, lrate_eff)
+    is_good = jnp.isfinite(ll) & aw_ok
+
+    alpha_new = apply_alpha_update_from_stats(totals.resp_sum, n_total) if update_alpha else alpha
+    mu_new = (
+        apply_mu_update_from_stats(mu, totals.mu_numer, totals.mu_denom_le2) if update_mu else mu
+    )
+    beta_new = (
+        apply_beta_update_from_stats(
+            beta,
+            totals.resp_sum,
+            totals.beta_denom_le2,
+            invsigmin,
+            invsigmax,
+        )
+        if update_beta
+        else beta
+    )
+    rho_new = (
+        apply_rho_update_from_stats(
+            rho, totals.rho_numer, totals.resp_sum, rholrate_eff, minrho, maxrho
+        )
+        if update_rho
+        else rho
+    )
+    c_new = data_sum_total / n_total if update_c else c
+
+    if doscaling:
+        A_new, W_new, mu_new, beta_new = _rescale_columns(A_new, W_new, mu_new, beta_new)
+
+    do_apply = is_good & (~should_stop)
+    W_new, A_new, c_new, alpha_new, mu_new, beta_new, rho_new = keep_old_unless(
+        do_apply,
+        (W_new, A_new, c_new, alpha_new, mu_new, beta_new, rho_new),
+        (W, A, c, alpha, mu, beta, rho),
+    )
+    new_sched_state = select_schedule(is_good, sched_cand, sched_state)
+    return (
+        W_new,
+        A_new,
+        c_new,
+        alpha_new,
+        mu_new,
+        beta_new,
+        rho_new,
+        gm,
+        ll,
+        is_good,
+        newton_used,
+        new_sched_state,
+        should_stop,
+    )
 
 
 def _amica_step_chunked(
@@ -368,8 +500,6 @@ def _amica_step_chunked(
     beta,
     rho,
     gm,
-    lrate_step,
-    rholrate,
     data_white,
     log_det_sphere,
     newt_start_iter,
@@ -386,18 +516,19 @@ def _amica_step_chunked(
     update_mu,
     update_beta,
     update_rho,
+    *,
     chunk_size: int,
     sample_weight=None,
+    sched_state: ScheduleState,
+    sched_cfg: ScheduleConfig,
 ):
     """Chunked-accumulator version of _amica_step for CPU memory scalability.
 
-    Loops over the time axis in chunks of `chunk_size`, accumulates
-    sufficient statistics only, then performs a single M-step on the
-    totals. Mathematically equivalent to _amica_step up to float64
-    rounding (O(eps*T) ≈ 1e-10).
-
-    Not JIT-compiled at the outer level (Python for-loop), but the
-    per-chunk `compute_chunk_stats` IS JIT-compiled.
+    Loops over the time axis in chunks of ``chunk_size``, accumulates
+    sufficient statistics only, then delegates to :func:`_m_step_from_stats_single`.
+    Mathematically equivalent to ``_amica_step`` up to float64 rounding
+    (O(eps*T) ~ 1e-10). Not JIT-compiled at the outer level (Python for-loop),
+    but the per-chunk ``compute_chunk_stats`` IS JIT-compiled.
 
     Parameters
     ----------
@@ -416,19 +547,15 @@ def _amica_step_chunked(
     rho : jnp.ndarray, shape (n_mix, n_components)
         Current mixture shapes.
     gm : jnp.ndarray, shape (n_models,)
-        Current model weights (placeholder for future multi-model).
-    lrate_step : float
-        Learning rate for the natural gradient step.
-    rholrate : float
-        Learning rate for the shape parameter updates.
+        Current model weights (unchanged for single-model).
     data_white : jnp.ndarray, shape (n_components, n_samples)
         Whitened input data.
     log_det_sphere : float
         Log determinant of the sphering matrix.
     newt_start_iter : int
-        Iteration to start applying Newton corrections.
+        1-based iteration to start applying Newton corrections.
     iteration : int
-        Current iteration index.
+        Current 0-based iteration index.
     invsigmin : float
         Minimum allowed inverse scale parameter.
     invsigmax : float
@@ -455,174 +582,77 @@ def _amica_step_chunked(
         Whether to update mixture shapes.
     chunk_size : int
         Number of samples to process in each chunk.
+    sample_weight : jnp.ndarray or None
+        Optional per-sample 0/1 mask for likelihood-based sample rejection.
+    sched_state : ScheduleState
+        Mutable per-iteration learning-rate and stopping schedule state.
+    sched_cfg : ScheduleConfig
+        Static schedule hyperparameters.
 
     Returns
     -------
-    W_new : jnp.ndarray
-        Updated unmixing matrix.
-    A_new : jnp.ndarray
-        Updated mixing matrix.
-    c_new : jnp.ndarray
-        Updated model centers.
-    alpha_new : jnp.ndarray
-        Updated mixture weights.
-    mu_new : jnp.ndarray
-        Updated mixture locations.
-    beta_new : jnp.ndarray
-        Updated mixture inverse scales.
-    rho_new : jnp.ndarray
-        Updated mixture shapes.
-    gm_new : jnp.ndarray
-        Updated model weights (unchanged for single-model).
+    W_new, A_new, c_new, alpha_new, mu_new, beta_new, rho_new, gm_new : jnp.ndarray
+        Updated (or guarded) model parameters.
     ll : float
-        Total log-likelihood of the current state.
+        Average log-likelihood per component per sample of the pre-update state.
     is_good : bool
-        Whether the updated parameters are valid (no NaNs).
+        Whether the step produced finite values.
     newton_used : bool
         Whether the Newton correction was actively applied.
+    new_sched_state : ScheduleState
+        Updated schedule state.
+    should_stop : bool
+        Whether a stopping criterion fired before the M-step.
     """
     from .accumulators import add_stats, compute_chunk_stats, zero_stats
-    from .updates import (
-        apply_alpha_update_from_stats,
-        apply_beta_update_from_stats,
-        apply_full_newton_correction,
-        apply_mu_update_from_stats,
-        apply_rho_update_from_stats,
-        compute_newton_terms_from_stats,
-    )
 
     n_samples = data_white.shape[1]
     n_components = W.shape[0]
     n_mix = alpha.shape[0]
     dtype = W.dtype
 
-    # --- E-step: accumulate sufficient statistics over chunks ---
     totals = zero_stats(n_components, n_mix, dtype=dtype)
     data_sum_total = jnp.zeros((n_components,), dtype=dtype)
 
     for start in range(0, n_samples, chunk_size):
         stop = min(start + chunk_size, n_samples)
-        data_chunk = data_white[:, start:stop] - c[:, None]  # pre-center
-        # sample_weight (None on the no-rejection path) zero-weights rejected
-        # samples; slice it with the data so the partial sums stay aligned.
+        data_chunk = data_white[:, start:stop] - c[:, None]
         w_chunk = None if sample_weight is None else sample_weight[start:stop]
         stats = compute_chunk_stats(data_chunk, W, alpha, mu, beta, rho, log_det_sphere, w_chunk)
         totals = add_stats(totals, stats)
-        # Track uncentered data sum separately for c update
         if sample_weight is None:
             data_sum_total = data_sum_total + jnp.sum(data_white[:, start:stop], axis=1)
         else:
             data_sum_total = data_sum_total + jnp.sum(w_chunk * data_white[:, start:stop], axis=1)
 
     n_total = float(n_samples) if sample_weight is None else jnp.sum(sample_weight)
-    ll = totals.ll_sum / n_total / n_components  # match compute_average_loglikelihood
-
-    # --- Natural gradient ---
-    gy = totals.gy_partial / n_total
-    dA_local = jnp.eye(n_components, dtype=dtype) - gy
-
-    # --- Newton correction ---
-    newton_used = jnp.array(False)
-    Wtmp = dA_local
-    if do_newton and iteration >= newt_start_iter:
-        sigma2, kappa, lambda_ = compute_newton_terms_from_stats(
-            totals.sigma2_partial,
-            totals.resp_sum,
-            totals.kappa_numer,
-            totals.lambda_numer,
-            mu,
-            beta,
-            n_total,
-        )
-        lambda_pos = jnp.all(lambda_ > 0)
-        Wtmp_newt, posdef_newt = apply_full_newton_correction(dA_local, sigma2, kappa, lambda_)
-        is_valid = lambda_pos & posdef_newt
-        Wtmp = jnp.where(is_valid, Wtmp_newt, dA_local)
-        newton_used = is_valid
-
-    # --- A/W update (same as _amica_step) ---
-    dAk = A @ Wtmp
-    A_new = A - lrate_step * dAk
-    A_ok = jnp.all(jnp.isfinite(A_new))
-    W_new = jnp.where(A_ok, jnp.linalg.pinv(A_new).astype(dtype), W)
-    is_good = A_ok & jnp.all(jnp.isfinite(W_new))
-
-    # --- M-step on PDF params using accumulated stats ---
-    alpha_new = apply_alpha_update_from_stats(totals.resp_sum, n_total) if update_alpha else alpha
-
-    if update_mu:
-        mu_new = apply_mu_update_from_stats(
-            mu,
-            totals.mu_numer,
-            totals.mu_denom_le2,
-            totals.mu_denom_gt2,
-            rho,
-        )
-    else:
-        mu_new = mu
-
-    if update_beta:
-        beta_new = apply_beta_update_from_stats(
-            beta,
-            totals.resp_sum,
-            totals.beta_denom_le2,
-            totals.beta_denom_gt2,
-            rho,
-            invsigmin,
-            invsigmax,
-        )
-    else:
-        beta_new = beta
-
-    if update_rho:
-        rho_new = apply_rho_update_from_stats(
-            rho,
-            totals.rho_numer,
-            totals.resp_sum,
-            rholrate,
-            minrho,
-            maxrho,
-        )
-    else:
-        rho_new = rho
-
-    # --- c update ---
-    c_new = data_sum_total / n_total if update_c else c
-
-    # --- Column scaling ---
-    if doscaling:
-        col_norms = jnp.linalg.norm(A_new, axis=0)
-        col_norms = jnp.where(col_norms > 0.0, col_norms, 1.0)
-        A_new = A_new / col_norms
-        mu_new = mu_new * col_norms[None, :]
-        beta_new = beta_new / col_norms[None, :]
-        # Same identity as the full-batch step: row-scale the existing inverse
-        # instead of recomputing pinv. inv(A·diag(1/c)) = diag(c)·inv(A).
-        W_new = W_new * col_norms[:, None]
-
-    # Stage 3F: guard state outputs (return unchanged input on a bad step) so the
-    # caller can always accept — bit-exact with the old discard-on-bad path. The
-    # chunked step is not jitted/donated, but the shared fit loop now always
-    # accepts, so its outputs must follow the same keep-old-on-bad contract.
-    W_new = jnp.where(is_good, W_new, W)
-    A_new = jnp.where(is_good, A_new, A)
-    c_new = jnp.where(is_good, c_new, c)
-    alpha_new = jnp.where(is_good, alpha_new, alpha)
-    mu_new = jnp.where(is_good, mu_new, mu)
-    beta_new = jnp.where(is_good, beta_new, beta)
-    rho_new = jnp.where(is_good, rho_new, rho)
-    return (
-        W_new,
-        A_new,
-        c_new,
-        alpha_new,
-        mu_new,
-        beta_new,
-        rho_new,
+    return _m_step_from_stats_single(
+        totals,
+        data_sum_total,
+        n_total,
+        W,
+        A,
+        c,
+        alpha,
+        mu,
+        beta,
+        rho,
         gm,
-        ll,
-        is_good,
-        newton_used,
+        newt_start_iter,
+        iteration,
+        invsigmin,
+        invsigmax,
+        minrho,
+        maxrho,
+        do_newton,
+        update_c,
+        doscaling,
+        update_alpha,
+        update_mu,
+        update_beta,
+        update_rho,
+        sched_state=sched_state,
+        sched_cfg=sched_cfg,
     )
 
 
@@ -642,6 +672,7 @@ def _amica_step_chunked(
         "update_beta",
         "update_rho",
         "block_size",
+        "sched_cfg",
     ],
 )
 def _amica_step_fused(
@@ -653,8 +684,6 @@ def _amica_step_fused(
     beta,
     rho,
     gm,
-    lrate_step,
-    rholrate,
     data_white,
     log_det_sphere,
     newt_start_iter,
@@ -671,21 +700,24 @@ def _amica_step_fused(
     update_mu,
     update_beta,
     update_rho,
+    *,
     sample_weight=None,
     block_size=None,
+    sched_state: ScheduleState,
+    sched_cfg: ScheduleConfig,
 ):
     """Single-graph fused step (Stage 3D).
 
     Same contract as ``_amica_step`` but computes responsibilities ONCE via the
-    fused accumulator (``compute_chunk_stats`` on the whole batch) and derives
-    the score, log-likelihood, Newton terms, and M-step sufficient statistics
-    from that single pass — all inside ONE ``@jax.jit`` graph.
+    fused accumulator (``accumulate_stats``) and derives the score,
+    log-likelihood, Newton terms, and M-step sufficient statistics from that
+    single pass — all inside ONE ``@jax.jit`` graph.
 
     ``_amica_step`` recomputes the generalized-Gaussian log-pdf 3-4x per
-    iteration (compute_all_scores + compute_total_loglikelihood +
-    compute_newton_terms + update_all_pdf_params). This version does it once.
-    Numerically equivalent up to float64 rounding — the chunked path it reuses
-    is parity-tested against ``_amica_step`` (``rel_err < 1e-4``).
+    iteration (``compute_all_scores`` + ``compute_total_loglikelihood`` +
+    ``compute_newton_terms`` + ``update_all_pdf_params``). This version does it
+    once. Numerically equivalent up to float64 rounding — the chunked path it
+    reuses is parity-tested against ``_amica_step`` (``rel_err < 1e-4``).
 
     Unlike the eager ``_amica_step_chunked`` (Python loop + per-call dispatch),
     this is one fused XLA program, so it keeps the GPU launch profile of
@@ -694,30 +726,14 @@ def _amica_step_fused(
     ``block_size`` bounds the E-step's ``(n_comp, n_mix, block)`` temporaries,
     which otherwise scale with the recording and set the peak. It blocks *inside*
     this graph, so unlike ``_amica_step_chunked`` it costs no extra dispatches.
-    ``block_size=None`` keeps the original full-batch graph exactly.
+    ``block_size=None`` keeps the full-batch graph.
     """
     from .accumulators import accumulate_stats
-    from .updates import (
-        apply_alpha_update_from_stats,
-        apply_beta_update_from_stats,
-        apply_full_newton_correction,
-        apply_mu_update_from_stats,
-        apply_rho_update_from_stats,
-        compute_newton_terms_from_stats,
-    )
 
-    n_samples = data_white.shape[1]  # static (shape) → Python int
-    n_components = W.shape[0]
-    dtype = W.dtype
-
-    # --- E-step: one fused pass, blocked over the time axis when asked ---
-    # Centering happens per block inside accumulate_stats, so the centered copy
-    # of the recording is never materialized at full size.
+    n_samples = data_white.shape[1]
     totals = accumulate_stats(
         data_white, c, W, alpha, mu, beta, rho, log_det_sphere, sample_weight, block_size
     )
-    # sample_weight is None on the validated no-rejection path → these branches
-    # resolve at trace time and that graph is byte-identical to the original.
     if sample_weight is None:
         n_total = float(n_samples)
         data_sum_total = jnp.sum(data_white, axis=1)
@@ -725,113 +741,33 @@ def _amica_step_fused(
         n_total = jnp.sum(sample_weight)
         data_sum_total = jnp.sum(sample_weight * data_white, axis=1)
 
-    ll = totals.ll_sum / n_total / n_components
-
-    # --- Natural gradient ---
-    # The fused accumulator carries some float64 fields, so cast back to the
-    # compute dtype (matters in float32 mode; a no-op in float64).
-    gy = (totals.gy_partial / n_total).astype(dtype)
-    dA_local = (jnp.eye(n_components, dtype=dtype) - gy).astype(dtype)
-
-    # --- Newton correction (lax.cond: iteration is traced under jit; both
-    # branches must return identical dtypes — hence the explicit casts). ---
-    def _apply_newton_stats(_):
-        sigma2, kappa, lambda_ = compute_newton_terms_from_stats(
-            totals.sigma2_partial,
-            totals.resp_sum,
-            totals.kappa_numer,
-            totals.lambda_numer,
-            mu,
-            beta,
-            n_total,
-        )
-        lambda_pos = jnp.all(lambda_ > 0)
-        Wtmp_newt, posdef_newt = apply_full_newton_correction(dA_local, sigma2, kappa, lambda_)
-        is_valid = lambda_pos & posdef_newt
-        return jnp.where(is_valid, Wtmp_newt, dA_local).astype(dtype), is_valid
-
-    def _skip_newton(_):
-        return dA_local.astype(dtype), jnp.array(False)
-
-    if do_newton:
-        Wtmp, newton_used = jax.lax.cond(
-            iteration >= newt_start_iter, _apply_newton_stats, _skip_newton, None
-        )
-    else:
-        Wtmp = dA_local
-        newton_used = jnp.array(False)
-
-    # --- A / W update (row-scaled inverse identity applied in scaling below) ---
-    dAk = A @ Wtmp
-    A_new = A - lrate_step * dAk
-    A_ok = jnp.all(jnp.isfinite(A_new))
-    W_new = jnp.where(A_ok, jnp.linalg.pinv(A_new).astype(dtype), W)
-    is_good = A_ok & jnp.all(jnp.isfinite(W_new))
-
-    # --- M-step on PDF params from accumulated stats ---
-    alpha_new = apply_alpha_update_from_stats(totals.resp_sum, n_total) if update_alpha else alpha
-    mu_new = (
-        apply_mu_update_from_stats(
-            mu, totals.mu_numer, totals.mu_denom_le2, totals.mu_denom_gt2, rho
-        )
-        if update_mu
-        else mu
-    )
-    beta_new = (
-        apply_beta_update_from_stats(
-            beta,
-            totals.resp_sum,
-            totals.beta_denom_le2,
-            totals.beta_denom_gt2,
-            rho,
-            invsigmin,
-            invsigmax,
-        )
-        if update_beta
-        else beta
-    )
-    rho_new = (
-        apply_rho_update_from_stats(
-            rho, totals.rho_numer, totals.resp_sum, rholrate, minrho, maxrho
-        )
-        if update_rho
-        else rho
-    )
-
-    # --- c update ---
-    c_new = data_sum_total / n_total if update_c else c
-
-    # --- Column scaling (Stage 3B row-scaled inverse: no 2nd pinv) ---
-    if doscaling:
-        col_norms = jnp.linalg.norm(A_new, axis=0)
-        col_norms = jnp.where(col_norms > 0.0, col_norms, 1.0)
-        A_new = A_new / col_norms
-        mu_new = mu_new * col_norms[None, :]
-        beta_new = beta_new / col_norms[None, :]
-        W_new = W_new * col_norms[:, None]
-
-    # Stage 3F: guard state outputs (return unchanged input on a bad step) so the
-    # caller can always accept — bit-exact with the old discard-on-bad path, and
-    # required for donate_argnums (donated input buffers are never reused).
-    W_new = jnp.where(is_good, W_new, W)
-    A_new = jnp.where(is_good, A_new, A)
-    c_new = jnp.where(is_good, c_new, c)
-    alpha_new = jnp.where(is_good, alpha_new, alpha)
-    mu_new = jnp.where(is_good, mu_new, mu)
-    beta_new = jnp.where(is_good, beta_new, beta)
-    rho_new = jnp.where(is_good, rho_new, rho)
-    return (
-        W_new,
-        A_new,
-        c_new,
-        alpha_new,
-        mu_new,
-        beta_new,
-        rho_new,
+    return _m_step_from_stats_single(
+        totals,
+        data_sum_total,
+        n_total,
+        W,
+        A,
+        c,
+        alpha,
+        mu,
+        beta,
+        rho,
         gm,
-        ll,
-        is_good,
-        newton_used,
+        newt_start_iter,
+        iteration,
+        invsigmin,
+        invsigmax,
+        minrho,
+        maxrho,
+        do_newton,
+        update_c,
+        doscaling,
+        update_alpha,
+        update_mu,
+        update_beta,
+        update_rho,
+        sched_state=sched_state,
+        sched_cfg=sched_cfg,
     )
 
 
@@ -844,8 +780,6 @@ def _amica_step_multimodel(
     beta,
     rho,
     gm,
-    lrate_step,
-    rholrate,
     data_white,
     log_det_sphere,
     newt_start_iter,
@@ -862,21 +796,19 @@ def _amica_step_multimodel(
     update_mu,
     update_beta,
     update_rho,
+    *,
     sample_weight=None,
+    sched_state: ScheduleState,
+    sched_cfg: ScheduleConfig,
 ):
-    """Full-batch multi-model step (num_models > 1).
-
-    Same call contract / return tuple as ``_amica_step_fused``, but the params
-    carry a leading model axis and the E/M-step are the v-weighted multimodel
-    versions. ``do_sphere`` and the ``update_*`` flags are accepted for signature
-    compatibility but not used (multimodel always updates the pdf params;
-    sphering is handled in preprocessing).
-    """
+    """Full-batch multi-model step (num_models > 1)."""
     from .multimodel import compute_chunk_stats_mm, m_step_mm
 
     totals = compute_chunk_stats_mm(
         data_white, W, c, alpha, mu, beta, rho, gm, log_det_sphere, sample_weight
     )
+    # n_chunk now carries the effective good-sample count: == n_samples with no
+    # rejection, == sum(sample_weight) when rejecting (so gm/ll normalize correctly).
     n_total = totals.n_chunk
     return m_step_mm(
         totals,
@@ -889,8 +821,6 @@ def _amica_step_multimodel(
         rho,
         gm,
         n_total,
-        lrate_step,
-        rholrate,
         iteration,
         newt_start_iter,
         invsigmin,
@@ -900,6 +830,12 @@ def _amica_step_multimodel(
         do_newton,
         update_c,
         doscaling,
+        sched_state=sched_state,
+        sched_cfg=sched_cfg,
+        update_alpha=update_alpha,
+        update_mu=update_mu,
+        update_beta=update_beta,
+        update_rho=update_rho,
     )
 
 
@@ -912,8 +848,6 @@ def _amica_step_multimodel_chunked(
     beta,
     rho,
     gm,
-    lrate_step,
-    rholrate,
     data_white,
     log_det_sphere,
     newt_start_iter,
@@ -930,14 +864,13 @@ def _amica_step_multimodel_chunked(
     update_mu,
     update_beta,
     update_rho,
+    *,
     chunk_size,
     sample_weight=None,
+    sched_state: ScheduleState,
+    sched_cfg: ScheduleConfig,
 ):
-    """Chunked multi-model step: Python time-loop + one M-step on the totals.
-
-    Mirrors ``_amica_step_chunked``; each per-chunk ``compute_chunk_stats_mm``
-    is jitted, the outer loop is plain Python.
-    """
+    """Chunked multi-model step: Python time-loop + one M-step on the totals."""
     from .multimodel import (
         add_stats_mm,
         compute_chunk_stats_mm,
@@ -977,8 +910,6 @@ def _amica_step_multimodel_chunked(
         rho,
         gm,
         n_total,
-        lrate_step,
-        rholrate,
         iteration,
         newt_start_iter,
         invsigmin,
@@ -988,6 +919,12 @@ def _amica_step_multimodel_chunked(
         do_newton,
         update_c,
         doscaling,
+        sched_state=sched_state,
+        sched_cfg=sched_cfg,
+        update_alpha=update_alpha,
+        update_mu=update_mu,
+        update_beta=update_beta,
+        update_rho=update_rho,
     )
 
 
@@ -1007,25 +944,30 @@ class AmicaResult:
 
     The relationship is::
 
-        sources = unmixing_matrix_white_ @ whitener_ @ (data - mean_)
-        data = mixing_matrix_sensor_ @ sources + mean_
+        x_white = whitener_ @ (data * data_scale - mean_)
+        sources = unmixing_matrix_white_ @ (x_white - c_)
+        data = (mixing_matrix_sensor_ @ sources + dewhitener_ @ c_ + mean_) / data_scale
 
     Attributes
     ----------
-    unmixing_matrix_white_ : np.ndarray, shape (n_components, n_components)
-        Unmixing matrix W in whitened space: ``sources = W @ x_white``.
-    mixing_matrix_white_ : np.ndarray, shape (n_components, n_components)
+    unmixing_matrix_white_ : np.ndarray
+        Unmixing matrix W in whitened space: ``sources = W @ (x_white - c)``.
+        Shape ``(n_components, n_components)`` or ``(n_models, n_components, n_components)``.
+    mixing_matrix_white_ : np.ndarray
         Mixing matrix A in whitened space: ``x_white = A @ sources + c``.
-    unmixing_matrix_sensor_ : np.ndarray, shape (n_components, n_channels)
+        Shape ``(n_components, n_components)`` or ``(n_models, n_components, n_components)``.
+    unmixing_matrix_sensor_ : np.ndarray
         Full unmixing in sensor space: ``W @ sphere``.
-    mixing_matrix_sensor_ : np.ndarray, shape (n_channels, n_components)
+        Shape ``(n_components, n_channels)`` or ``(n_models, n_components, n_channels)``.
+    mixing_matrix_sensor_ : np.ndarray
         Full mixing in sensor space: ``desphere @ A``.
+        Shape ``(n_channels, n_components)`` or ``(n_models, n_channels, n_components)``.
     whitener_ : np.ndarray, shape (n_components, n_channels)
         Sphering/whitening matrix S.
     dewhitener_ : np.ndarray, shape (n_channels, n_components)
         Dewhitening matrix (pseudo-inverse of sphere).
     mean_ : np.ndarray, shape (n_channels,)
-        Data mean removed during preprocessing.
+        Data mean removed during preprocessing (in scaled units).
     alpha_ : np.ndarray, shape (n_mix, n_components) or (n_models, n_mix, n_components)
         Mixture weights for each component.
     mu_ : np.ndarray, shape (n_mix, n_components) or (n_models, n_mix, n_components)
@@ -1033,9 +975,9 @@ class AmicaResult:
     rho_ : np.ndarray, shape (n_mix, n_components) or (n_models, n_mix, n_components)
         Shape parameters.
     sbeta_ : np.ndarray, shape (n_mix, n_components) or (n_models, n_mix, n_components)
-        Scale parameters (inverse beta).
+        Inverse scale parameters (``beta = 1 / sigma``).
     c_ : np.ndarray, shape (n_components,) or (n_models, n_components)
-        Model centers.
+        Model centers in whitened space.
     gm_ : np.ndarray, shape (n_models,)
         Model weights (for multi-model).
     log_likelihood : np.ndarray, shape (n_accepted_iterations,)
@@ -1049,11 +991,16 @@ class AmicaResult:
         ``len(log_likelihood)`` when a guarded update encounters NaN or Inf.
     converged : bool
         Whether the algorithm converged.
+    data_scale : float
+        Scalar multiplier applied to input data prior to preprocessing.
+    model_posteriors_ : np.ndarray or None, shape (n_models, n_samples)
+        Per-sample model posterior probabilities ``p(h | t)`` for multi-model
+        fits; ``None`` for single-model fits.
     sample_mask_ : np.ndarray of bool or None, shape (n_samples,)
         Likelihood-based sample-rejection mask over the fit-input samples
         (True = kept). ``None`` when ``do_reject`` was off or never fired.
-        Single-model only; indexes the data passed to ``fit`` (post-decim /
-        post-epoch-reject), not the original recording times.
+        Indexes the data passed to ``fit`` (post-decim / post-epoch-reject),
+        not the original recording times.
     n_rejected_ : int
         Number of samples rejected (``(~sample_mask_).sum()``); 0 if no rejection.
     """
@@ -1485,6 +1432,14 @@ class Amica:
         # step path selected below; the single-model path is left untouched so
         # M=1 results stay bit-for-bit identical.
 
+        # Guard against silently running a float64 fit in float32 when JAX x64
+        # has been explicitly disabled in the environment (e.g. JAX_ENABLE_X64=0).
+        if self.config.dtype == "float64" and HAS_JAX and not jax.config.x64_enabled:
+            raise RuntimeError(
+                "AmicaConfig(dtype='float64') requested, but JAX 64-bit precision is disabled "
+                "(JAX_ENABLE_X64=0). Enable x64 or set AmicaConfig(dtype='float32')."
+            )
+
         # Determine target JAX dtype
         dtype = jnp.float32 if self.config.dtype == "float32" else jnp.float64
 
@@ -1535,14 +1490,16 @@ class Amica:
             do_sphere=self.config.do_sphere,
             pcakeep=self.config.pcakeep,
             mineig=self.config.mineig,
-            do_approx=self.config.do_approx_sphere,
             sphere_type=self.config.sphere_type,
             init_mean=init_mean,
             init_sphere=init_sphere,
         )
 
-        # Compute (log, det)(S)| from kept eigenvalues (Fortran sldet)
-        safe_eigs = np.maximum(np.asarray(eigenvalues[:n_components]), self.config.mineig)
+        # Compute log |det(S)| from kept eigenvalues with a scale-aware floor
+        eig_arr = np.asarray(eigenvalues[:n_components], dtype=np.float64)
+        max_eig = float(np.max(eig_arr)) if eig_arr.size > 0 else 0.0
+        eff_mineig = max(self.config.mineig * max_eig, np.finfo(np.float64).tiny)
+        safe_eigs = np.maximum(eig_arr, eff_mineig)
         self.log_det_sphere = float(-0.5 * np.sum(np.log(safe_eigs)))
 
         log_det_sphere = self.log_det_sphere
@@ -1559,14 +1516,9 @@ class Amica:
             init_params=init_params,
         )
 
-        # Store learning rates (can be modified during optimization)
-        lrate0 = self.config.lrate
-        lrate = lrate0
-        newtrate = self.config.newtrate
-        rholrate0 = self.config.rholrate
-        rholrate = rholrate0
-        numdecs = 0
-        numincs = 0
+        # Initialize canonical learning-rate & convergence schedule state
+        sched_cfg = make_schedule_config(self.config)
+        sched_state = make_initial_schedule_state(self.config, dtype=dtype)
 
         # ========== Main EM Loop ==========
         LL: list[float] = []
@@ -1576,9 +1528,6 @@ class Amica:
         newton_count = 0  # Track how many iterations actually used Newton
         natgrad_fallback_count = 0  # Track Newton fallbacks
         start_time = time.perf_counter()
-
-        # Initial ll_prev for first iteration
-        ll_prev_val = -np.inf
 
         # Sample rejection state (single-model likelihood rejection)
         rej_count = 0  # Number of rejection passes done
@@ -1637,51 +1586,43 @@ class Amica:
         _multimodel = self.config.num_models > 1
         _step_fn: Callable[..., Any]
         if _eff_chunk_size is not None:
-            _cs = _eff_chunk_size
             if _multimodel:
-
-                def _step_fn(*args, sample_weight=None, _cs=_cs):
-                    return _amica_step_multimodel_chunked(
-                        *args, chunk_size=_cs, sample_weight=sample_weight
-                    )
+                _fn: Callable[..., Any] = _amica_step_multimodel_chunked
+                _extra: dict[str, Any] = {"chunk_size": _eff_chunk_size}
             elif self.config.estep == "classic":
                 # Escape hatch: the eager Python-loop chunked path, kept as the
                 # reference the blocked graph is checked against.
-                def _step_fn(*args, sample_weight=None, _cs=_cs):
-                    return _amica_step_chunked(*args, chunk_size=_cs, sample_weight=sample_weight)
+                _fn = _amica_step_chunked
+                _extra = {"chunk_size": _eff_chunk_size}
             else:
                 # Chunked single-model path blocks the time axis *inside* the
                 # fused graph. Same blocks and same accumulation order as
                 # _amica_step_chunked -- the sufficient statistics come out
                 # bit-identical -- but one compiled program and one dispatch per
                 # iteration instead of one per block.
-                def _step_fn(*args, sample_weight=None, _cs=_cs):
-                    return _amica_step_fused(*args, block_size=_cs, sample_weight=sample_weight)
+                _fn = _amica_step_fused
+                _extra = {"block_size": _eff_chunk_size}
+            _step_fn = partial(_fn, **_extra, sched_cfg=sched_cfg)
         elif _multimodel:
             # Full-batch multi-model: v-weighted per-model E/M-step; a rejection mask
             # is applied globally across models (folded into the per-sample posteriors).
-            def _step_fn(*args, sample_weight=None):
-                return _amica_step_multimodel(*args, sample_weight=sample_weight)
+            _step_fn = partial(_amica_step_multimodel, sched_cfg=sched_cfg)
+        elif self.config.estep == "classic":
+            # Full-batch single-model classic path: parity oracle / exact-reproduction
+            # escape hatch. Rejects a non-None sample_weight mask explicitly.
+            def _step_fn(*args, sample_weight=None, sched_state):
+                if sample_weight is not None:
+                    raise NotImplementedError(
+                        "Likelihood-based sample rejection requires the fused "
+                        "E-step (estep='auto' or 'fused'); it is not implemented "
+                        "for estep='classic'."
+                    )
+                return _amica_step(*args, sched_state=sched_state, sched_cfg=sched_cfg)
         else:
-            # Full-batch single-model: choose fused (default) vs classic.
-            # "auto" resolves to fused — numerically equivalent to classic
-            # (matches to ~1e-15 per step) but computes responsibilities once.
-            # "classic" is the parity oracle / exact-reproduction escape hatch.
-            _estep = self.config.estep
-            if _estep == "classic":
-
-                def _step_fn(*args, sample_weight=None):
-                    if sample_weight is not None:
-                        raise NotImplementedError(
-                            "Likelihood-based sample rejection requires the fused "
-                            "E-step (estep='auto' or 'fused'); it is not implemented "
-                            "for estep='classic'."
-                        )
-                    return _amica_step(*args)
-            else:  # "auto" or "fused"
-
-                def _step_fn(*args, sample_weight=None):
-                    return _amica_step_fused(*args, sample_weight=sample_weight)
+            # Full-batch single-model fused ("auto" or "fused"): numerically
+            # equivalent to classic (matches to ~1e-15 per step) but computes
+            # responsibilities once.
+            _step_fn = partial(_amica_step_fused, sched_cfg=sched_cfg)
 
         # Ensure initial state is JAX array with correct dtype
         W = jnp.asarray(W, dtype=dtype)
@@ -1697,29 +1638,48 @@ class Amica:
         for iteration in range(self.config.max_iter):
             iter_start = time.perf_counter()
 
-            # Stage 1 — decay on LL decrease
-            if iteration > 0 and len(LL) >= 2 and LL[-1] < LL[-2]:
-                if lrate <= self.config.minlrate:
-                    logger.info("Converged at iteration %d (lrate <= minlrate)", iteration)
-                    converged = True
-                    break
-                lrate = lrate * self.config.lratefact
-                rholrate = rholrate * self.config.rholratefact
-                numdecs += 1
-                if numdecs >= self.config.max_decs:
-                    lrate0 = lrate0 * self.config.lratefact
-                    if iteration > self.config.newt_start:
-                        rholrate0 = rholrate0 * self.config.rholratefact
-                    if self.config.do_newton and iteration > self.config.newt_start:
-                        newtrate = newtrate * self.config.lratefact
-                    numdecs = 0
-            elif iteration > 0 and len(LL) >= 2 and LL[-1] > LL[-2]:
-                numdecs = 0
+            # If a rejection round is scheduled on this iteration, evaluate
+            # per-sample log-likelihoods on the pre-update parameters (before
+            # _step_fn updates/donates state buffers), then apply the updated
+            # mask after the M-step so it takes effect on the next iteration.
+            do_reject_now = rejection_due(
+                self.config.do_reject,
+                iteration,
+                self.config.rejstart,
+                self.config.rejint,
+                rej_count,
+                self.config.numrej,
+            )
+            pending_sample_lls = None
+            if do_reject_now:
+                # Per-sample TOTAL LL over ALL samples (data space). M>1 = the mixture LL
+                # logsumexp_h[log gm_h + log p(x_t|h)]; M=1 = the single-model LL.
+                if self.config.num_models == 1:
+                    y_rej = jnp.dot(W, data_white - c[:, None])
+                    sample_lls = compute_source_loglikelihood(y_rej, alpha, mu, beta, rho)
+                    pending_sample_lls = np.asarray(
+                        sample_lls + compute_log_det_W(W) + log_det_sphere
+                    )
+                else:
+                    from .multimodel import compute_model_sample_loglik
 
-            # Stage 2 — per-iter ramp toward ceiling
-            in_newton = self.config.do_newton and (iteration >= self.config.newt_start)
-            ceiling = newtrate if in_newton else lrate0
-            lrate = min(ceiling, lrate + min(1.0 / self.config.newt_ramp, lrate))
+                    # Same (M, n_components, n_samples) intermediate as the post-fit
+                    # posterior pass, but this runs once per rejection round, so it is
+                    # chunked on the same budget.
+                    pending_sample_lls = np.asarray(
+                        compute_model_sample_loglik(
+                            data_white,
+                            W,
+                            c,
+                            alpha,
+                            mu,
+                            beta,
+                            rho,
+                            gm,
+                            log_det_sphere,
+                            chunk_size=_eff_chunk_size,
+                        )
+                    )
 
             (
                 W_new,
@@ -1733,6 +1693,8 @@ class Amica:
                 ll_curr,
                 is_good,
                 newton_used,
+                new_sched_state,
+                should_stop,
             ) = _step_fn(
                 W,
                 A,
@@ -1742,8 +1704,6 @@ class Amica:
                 beta,
                 rho,
                 gm,
-                lrate,
-                rholrate,
                 data_white,
                 log_det_sphere,
                 # Config scalars
@@ -1763,12 +1723,11 @@ class Amica:
                 update_beta_static,
                 update_rho_static,
                 sample_weight=sample_weight_jax,
+                sched_state=sched_state,
             )
 
-            # Stage 3F: always accept the (guarded) state. On a bad step each
-            # step function now returns the UNCHANGED input, so this reproduces
-            # the former discard-on-bad behavior exactly, while letting
-            # donate_argnums reuse the step's input buffers safely.
+            # Always accept the guarded state (on bad step or converged early
+            # exit, inputs are returned unchanged; safe for donate_argnums).
             W, A, c, alpha, mu, beta, rho, gm = (
                 W_new,
                 A_new,
@@ -1779,17 +1738,20 @@ class Amica:
                 rho_new,
                 gm_new,
             )
+            sched_state = new_sched_state
 
             # Block until scalars are ready (synchronize for checking)
             is_good_val = bool(is_good)
             ll_val = float(ll_curr)
             newton_used_val = bool(newton_used)
+            should_stop_val = bool(should_stop)
 
             if not is_good_val:
-                lrate *= 0.5
                 if iteration % 10 == 0:
                     logger.warning(
-                        "Iter %d: NaN/Inf detected, reducing lrate to %.2e", iteration, lrate
+                        "Iter %d: NaN/Inf detected, reducing lrate to %.2e",
+                        iteration,
+                        float(sched_state.lrate),
                     )
                 iteration_times.append(time.perf_counter() - iter_start)
                 elapsed_times.append(time.perf_counter() - start_time)
@@ -1797,51 +1759,27 @@ class Amica:
 
             LL.append(ll_val)
 
-            # ========== Sample Rejection (Fortran 1.7 do_reject) ==========
-            # Monotone cumulative mask following amica17 reject_data: each round
-            # recomputes the threshold mean - rejsig*std of the per-sample TOTAL LL over
-            # the CURRENT good samples and drops those below it. Rejected samples are
-            # never re-accepted and are zero-weighted in the EM via `sample_weight` (the
-            # data is NOT subsetted). For M>1 rejection is GLOBAL across models, on the
-            # mixture LL (matches Fortran's single global good-mask).
-            if (
-                self.config.do_reject
-                and iteration >= self.config.rejstart
-                and rej_count < self.config.numrej
-                and (iteration - self.config.rejstart) % self.config.rejint == 0
-            ):
-                # Per-sample TOTAL LL over ALL samples (data space). M>1 = the mixture LL
-                # logsumexp_h[log gm_h + log p(x_t|h)]; M=1 = the single-model LL.
-                if self.config.num_models == 1:
-                    y_rej = jnp.dot(W, data_white - c[:, None])
-                    sample_lls = compute_source_loglikelihood(y_rej, alpha, mu, beta, rho)
-                    sample_lls = np.asarray(sample_lls + compute_log_det_W(W) + log_det_sphere)
-                else:
-                    from .multimodel import compute_model_sample_loglik
+            if should_stop_val:
+                logger.info("Converged at iteration %d (LL = %.6f)", iteration, ll_val)
+                converged = True
+                iteration_times.append(time.perf_counter() - iter_start)
+                elapsed_times.append(time.perf_counter() - start_time)
+                break
 
-                    # Same (M, n_components, n_samples) intermediate as the post-fit
-                    # posterior pass, but this runs once per rejection round, so it is
-                    # chunked on the same budget.
-                    sample_lls = np.asarray(
-                        compute_model_sample_loglik(
-                            data_white,
-                            W,
-                            c,
-                            alpha,
-                            mu,
-                            beta,
-                            rho,
-                            gm,
-                            log_det_sphere,
-                            chunk_size=_eff_chunk_size,
-                        )
-                    )
-
+            # ========== Sample Rejection (do_reject) ==========
+            # Monotone cumulative mask: each round recomputes the threshold
+            # mean - rejsig*std of the per-sample TOTAL LL over the CURRENT good
+            # samples and drops those below it. Rejected samples are never
+            # re-accepted and are zero-weighted in the EM via `sample_weight`
+            # (the data is NOT subsetted). For M>1 rejection is GLOBAL across
+            # models, on the mixture LL.
+            if pending_sample_lls is not None:
                 if good_mask is None:
                     good_mask = np.ones(n_samples_orig, dtype=bool)
-                good_mask, _n_newly = _reject_threshold(sample_lls, good_mask, self.config.rejsig)
+                good_mask, _n_newly = _reject_threshold(
+                    pending_sample_lls, good_mask, self.config.rejsig
+                )
                 rej_count += 1
-                # Flip on the JAX weight (None -> 0/1 array on the first rejection round).
                 sample_weight_jax = jnp.asarray(good_mask.astype(np.float64), dtype=dtype)
                 n_rej_total = int((~good_mask).sum())
                 if iteration % 10 == 0 or rej_count == 1:
@@ -1854,21 +1792,11 @@ class Amica:
                         100.0 * n_rej_total / n_samples_orig,
                     )
 
-            dll = ll_val - ll_prev_val
-            if iteration > 0 and self.config.use_min_dll:
-                if dll < self.config.min_dll:
-                    numincs += 1
-                    if numincs > self.config.max_incs:
-                        logger.info("Converged at iteration %d (dll < min_dll)", iteration)
-                        converged = True
-                        iteration_times.append(time.perf_counter() - iter_start)
-                        elapsed_times.append(time.perf_counter() - start_time)
-                        break
-                else:
-                    numincs = 0
-
             # Track Newton usage
-            if iteration >= self.config.newt_start and do_newton_static:
+            in_newton_phase = bool(
+                newton_active(do_newton_static, iteration, self.config.newt_start)
+            )
+            if in_newton_phase:
                 if newton_used_val:
                     newton_count += 1
                 else:
@@ -1876,15 +1804,19 @@ class Amica:
 
             # Progress output
             if iteration % 10 == 0:
-                if iteration >= self.config.newt_start and do_newton_static:
+                lrate_log = float(sched_state.lrate)
+                if in_newton_phase:
                     mode = "N" if newton_used_val else "ng"
                     logger.info(
-                        "Iter %4d: LL = %.6f, lrate = %.2e [%s]", iteration, ll_val, lrate, mode
+                        "Iter %4d: LL = %.6f, lrate = %.2e [%s]",
+                        iteration,
+                        ll_val,
+                        lrate_log,
+                        mode,
                     )
                 else:
-                    logger.info("Iter %4d: LL = %.6f, lrate = %.2e", iteration, ll_val, lrate)
+                    logger.info("Iter %4d: LL = %.6f, lrate = %.2e", iteration, ll_val, lrate_log)
 
-            ll_prev_val = ll_val
             iteration_times.append(time.perf_counter() - iter_start)
             elapsed_times.append(time.perf_counter() - start_time)
 
@@ -2133,56 +2065,86 @@ class Amica:
 
         return W, A, alpha, mu, beta, rho, c, gm
 
-    def transform(self, data: np.ndarray) -> np.ndarray:
+    def transform(self, data: np.ndarray, model_idx: int | None = None) -> np.ndarray:
         """Apply fitted unmixing to new data.
 
         Parameters
         ----------
         data : np.ndarray, shape (n_channels, n_samples)
             New data to transform.
+        model_idx : int, optional
+            Model index to use for multi-model fits. When ``None`` (default),
+            returns shape ``(n_components, n_samples)`` for single-model fits
+            and ``(n_models, n_components, n_samples)`` for multi-model fits.
 
         Returns
         -------
-        sources : np.ndarray, shape (n_components, n_samples)
-            Source activations.
+        sources : np.ndarray
+            Source activations, shape ``(n_components, n_samples)`` or
+            ``(n_models, n_components, n_samples)``.
         """
         if self.result_ is None:
             raise RuntimeError("Model not fitted. Call fit() first.")
 
-        data = np.asarray(data, dtype=np.float64) * self.result_.data_scale
+        return _compute_sources(self.result_, data, model_idx=model_idx)
 
-        # Apply full unmixing: W @ sphere @ (x - mean)
-        centered = data - self.result_.mean_[:, None]
-        whitened = self.result_.whitener_ @ centered
-        sources = self.result_.unmixing_matrix_white_ @ whitened
-
-        return sources
-
-    def inverse_transform(self, sources: np.ndarray) -> np.ndarray:
-        """Reconstruct data from sources.
+    def inverse_transform(self, sources: np.ndarray, model_idx: int | None = None) -> np.ndarray:
+        """Reconstruct sensor-space data from sources.
 
         Parameters
         ----------
-        sources : np.ndarray, shape (n_components, n_samples)
-            Source activations.
+        sources : np.ndarray
+            Source activations, shape ``(n_components, n_samples)`` (for
+            single-model fits or when ``model_idx`` is given) or
+            ``(n_models, n_components, n_samples)`` (for multi-model fits when
+            ``model_idx is None``).
+        model_idx : int, optional
+            Model index to reconstruct from for multi-model fits.
 
         Returns
         -------
-        data : np.ndarray, shape (n_channels, n_samples)
-            Reconstructed data.
+        data : np.ndarray
+            Reconstructed sensor data, shape ``(n_channels, n_samples)`` or
+            ``(n_models, n_channels, n_samples)``.
         """
         if self.result_ is None:
             raise RuntimeError("Model not fitted. Call fit() first.")
 
         sources = np.asarray(sources, dtype=np.float64)
+        A_sensor = np.asarray(self.result_.mixing_matrix_sensor_, dtype=np.float64)
+        desphere = np.asarray(self.result_.dewhitener_, dtype=np.float64)
+        mean = np.asarray(self.result_.mean_, dtype=np.float64)
+        c = np.asarray(self.result_.c_, dtype=np.float64)
+        data_scale = float(self.result_.data_scale)
 
-        # data = A @ sources + mean = desphere @ A_white @ sources + mean
-        data = self.result_.mixing_matrix_sensor_ @ sources + self.result_.mean_[:, None]
+        if A_sensor.ndim == 2:
+            if model_idx is not None and model_idx != 0:
+                raise IndexError(f"model_idx={model_idx} out of range for single-model result")
+            offset = (desphere @ c + mean)[:, None]
+            return (A_sensor @ sources + offset) / data_scale
 
-        return data / self.result_.data_scale
+        n_models = A_sensor.shape[0]
+        if model_idx is not None:
+            if not -n_models <= model_idx < n_models:
+                raise IndexError(f"model_idx={model_idx} out of range for {n_models} models")
+            offset = (desphere @ c[model_idx] + mean)[:, None]
+            return (A_sensor[model_idx] @ sources + offset) / data_scale
+
+        if sources.ndim != 3 or sources.shape[0] != n_models:
+            raise ValueError(
+                "Multi-model inverse_transform requires model_idx or sources with shape "
+                f"({n_models}, n_components, n_samples); got shape {sources.shape}."
+            )
+        offsets = (c @ desphere.T + mean[None, :])[:, :, None]
+        return (A_sensor @ sources + offsets) / data_scale
 
     def save(self, outdir: str | Path) -> None:
-        """Save model to directory in AMICA-compatible format.
+        """Save model in jamica binary directory format.
+
+        Writes little-endian column-major float64 arrays plus a
+        ``jamica_meta.json`` sidecar storing ``data_scale`` and fit metadata
+        in jamica binary directory format; not readable by Fortran AMICA or
+        EEGLAB tools.
 
         Parameters
         ----------
@@ -2195,9 +2157,9 @@ class Amica:
         outdir = Path(outdir)
         outdir.mkdir(parents=True, exist_ok=True)
 
-        # Save in Fortran-compatible binary format (column-major)
+        # Save in jamica binary directory format (column-major float64)
         def save_binary(name: str, arr: np.ndarray):
-            arr.astype("<f8").T.tofile(outdir / name)
+            np.asarray(arr, dtype="<f8").ravel(order="F").tofile(outdir / name)
 
         save_binary("A", self.result_.mixing_matrix_sensor_)
         save_binary("W", self.result_.unmixing_matrix_white_)
@@ -2211,16 +2173,33 @@ class Amica:
         save_binary("gm", self.result_.gm_)
         save_binary("LL", self.result_.log_likelihood)
 
+        meta = {
+            "n_models": int(self.result_.gm_.size),
+            "n_components": int(self.result_.unmixing_matrix_white_.shape[-1]),
+            "n_channels": int(self.result_.whitener_.shape[1]),
+            "n_mix": int(self.result_.alpha_.shape[-2]),
+            "data_scale": float(self.result_.data_scale),
+            "converged": bool(self.result_.converged),
+            "n_iter": int(self.result_.n_iter),
+        }
+        (outdir / "jamica_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
         logger.info("Saved model to %s", outdir)
 
     @classmethod
     def load(cls, outdir: str | Path) -> Amica:
-        """Load model from AMICA-compatible directory.
+        """Load model from jamica binary directory format.
+
+        Reads checkpoints written by :meth:`Amica.save` in jamica binary
+        directory format; not readable by Fortran AMICA or EEGLAB tools.
+        Supports single-model and multi-model checkpoints, rectangular PCA
+        reduction (``pcakeep < n_channels``), and optional ``jamica_meta.json``
+        metadata (restoring ``data_scale``).
 
         Parameters
         ----------
         outdir : str or Path
-            Input directory containing AMICA binary files.
+            Input directory created by :meth:`Amica.save`.
 
         Returns
         -------
@@ -2231,72 +2210,120 @@ class Amica:
         if not outdir.exists():
             raise FileNotFoundError(f"Directory {outdir} does not exist")
 
-        # Helper to read binary double files
-        def read_bin(name, shape=None):
+        meta_path = outdir / "jamica_meta.json"
+        meta: dict[str, Any] = (
+            json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+        )
+
+        # Helper to read binary double files in column-major order
+        def read_bin(name: str, shape: tuple[int, ...] | None = None):
             p = outdir / name
             if not p.exists():
                 return None
-            # AMICA writes doubles (float64) in column-major order
-            data = np.fromfile(p, dtype=np.float64)
+            data = np.fromfile(p, dtype="<f8")
             if shape is not None:
                 data = data.reshape(shape, order="F")
             return data
 
-        # Load parameters
-        W = read_bin("W")
-        if W is None:
+        # Load W and infer n_models / n_components
+        W_raw = read_bin("W")
+        if W_raw is None:
             raise FileNotFoundError(f"Could not find W in {outdir}")
 
-        # W is n_components x n_components
-        n_components = int(np.sqrt(W.size))
-        W = W.reshape((n_components, n_components), order="F")
+        gm_raw = read_bin("gm")
+        if gm_raw is not None:
+            n_models = int(gm_raw.size)
+            gm = gm_raw
+        else:
+            n_models = int(meta.get("n_models", 1))
+            gm = np.ones(n_models, dtype=np.float64) / n_models
 
-        S = read_bin("S", (n_components, n_components))
-        if S is None:
-            S = np.eye(n_components)
+        n_comp_sq, rem = divmod(int(W_raw.size), n_models)
+        n_components = round(float(np.sqrt(n_comp_sq)))
+        if rem != 0 or n_components * n_components != n_comp_sq:
+            raise ValueError(f"W file size {W_raw.size} is incompatible with {n_models} models")
+        W_shape: tuple[int, ...] = (
+            (n_components, n_components)
+            if n_models == 1
+            else (n_models, n_components, n_components)
+        )
+        W = W_raw.reshape(W_shape, order="F")
 
-        A = read_bin("A", (n_components, n_components))
-        if A is None:
-            A = np.linalg.pinv(W)
+        # Infer n_channels from present sensor-space files (handles pcakeep < n_channels)
+        mean_raw = read_bin("mean")
+        S_raw = read_bin("S")
+        A_raw = read_bin("A")
+        if mean_raw is not None:
+            n_channels = int(mean_raw.size)
+        elif S_raw is not None and S_raw.size % n_components == 0:
+            n_channels = int(S_raw.size // n_components)
+        elif A_raw is not None and A_raw.size % (n_models * n_components) == 0:
+            n_channels = int(A_raw.size // (n_models * n_components))
+        else:
+            n_channels = n_components
 
-        mean = read_bin("mean", (n_components,))
-        if mean is None:
-            mean = np.zeros(n_components)
+        S = (
+            S_raw.reshape((n_components, n_channels), order="F")
+            if S_raw is not None
+            else np.eye(n_components, n_channels, dtype=np.float64)
+        )
+        desphere = np.linalg.pinv(S)
+        A_white = np.linalg.pinv(W)
+        A_shape: tuple[int, ...] = (
+            (n_channels, n_components) if n_models == 1 else (n_models, n_channels, n_components)
+        )
+        if A_raw is not None:
+            A = A_raw.reshape(A_shape, order="F")
+        else:
+            A = desphere @ A_white if n_models == 1 else desphere[None, :, :] @ A_white
 
-        c = read_bin("c", (n_components,))
+        mean = mean_raw if mean_raw is not None else np.zeros(n_channels, dtype=np.float64)
+
+        c_shape: tuple[int, ...] = (n_components,) if n_models == 1 else (n_models, n_components)
+        c = read_bin("c", c_shape)
         if c is None:
-            c = np.zeros(n_components)
+            c = np.zeros(c_shape, dtype=np.float64)
 
         # Check size of alpha to infer n_mix
         alpha_raw = read_bin("alpha")
         if alpha_raw is not None:
-            n_mix = alpha_raw.size // n_components
-            alpha = alpha_raw.reshape((n_mix, n_components), order="F")
-            mu = read_bin("mu", (n_mix, n_components))
-            sbeta = read_bin("sbeta", (n_mix, n_components))
-            rho = read_bin("rho", (n_mix, n_components))
+            n_mix = int(alpha_raw.size // (n_models * n_components))
+            mix_shape: tuple[int, ...] = (
+                (n_mix, n_components) if n_models == 1 else (n_models, n_mix, n_components)
+            )
+            alpha = alpha_raw.reshape(mix_shape, order="F")
+            mu = read_bin("mu", mix_shape)
+            if mu is None:
+                mu = np.zeros(mix_shape, dtype=np.float64)
+            sbeta = read_bin("sbeta", mix_shape)
+            if sbeta is None:
+                sbeta = np.ones(mix_shape, dtype=np.float64)
+            rho = read_bin("rho", mix_shape)
+            if rho is None:
+                rho = np.full(mix_shape, 1.5, dtype=np.float64)
         else:
             n_mix = 1
-            alpha = np.ones((n_mix, n_components))
-            mu = np.zeros((n_mix, n_components))
-            sbeta = np.ones((n_mix, n_components))
-            rho = np.ones((n_mix, n_components)) * 1.5
-
-        gm = read_bin("gm", (1,))
-        if gm is None:
-            gm = np.ones(1)
+            mix_shape = (1, n_components) if n_models == 1 else (n_models, 1, n_components)
+            alpha = np.ones(mix_shape, dtype=np.float64)
+            mu = np.zeros(mix_shape, dtype=np.float64)
+            sbeta = np.ones(mix_shape, dtype=np.float64)
+            rho = np.full(mix_shape, 1.5, dtype=np.float64)
 
         LL = read_bin("LL")
         if LL is None:
             LL = np.array([])
 
+        data_scale = float(meta.get("data_scale", 1.0))
+        converged = bool(meta.get("converged", True))
+        n_iter = int(meta["n_iter"]) if ("n_iter" in meta and LL.size > 0) else len(LL)
+
         result = AmicaResult(
             unmixing_matrix_white_=W,
-            mixing_matrix_white_=np.linalg.pinv(W),
+            mixing_matrix_white_=A_white,
             unmixing_matrix_sensor_=W @ S,
             mixing_matrix_sensor_=A,
             whitener_=S,
-            dewhitener_=np.linalg.pinv(S),
+            dewhitener_=desphere,
             mean_=mean,
             alpha_=alpha,
             mu_=mu,
@@ -2305,16 +2332,51 @@ class Amica:
             c_=c,
             gm_=gm,
             log_likelihood=LL,
-            n_iter=len(LL),
-            converged=True,
-            data_scale=1.0,
+            n_iter=n_iter,
+            converged=converged,
+            data_scale=data_scale,
         )
 
         # Reconstruct the Amica object
-        config = AmicaConfig(num_mix_comps=n_mix)
+        config = AmicaConfig(num_models=n_models, num_mix_comps=n_mix)
         model = cls(config=config)
         model.result_ = result
         return model
+
+
+def _compute_sources(result: Any, data: np.ndarray, model_idx: int | None = None) -> np.ndarray:
+    """Project sensor data to source activations using a fitted AMICA result.
+
+    Applies ``data_scale``, mean removal, whitening, optional model center
+    ``c_``, and unmixing ``W``. Returns shape ``(n_components, n_samples)`` for
+    single-model results or when ``model_idx`` is specified, and
+    ``(n_models, n_components, n_samples)`` for multi-model results when
+    ``model_idx is None``.
+    """
+    data_scale = float(getattr(result, "data_scale", 1.0))
+    data_scaled = np.asarray(data, dtype=np.float64) * data_scale
+    centered = data_scaled - np.asarray(result.mean_, dtype=np.float64)[:, None]
+    whitened = np.asarray(result.whitener_, dtype=np.float64) @ centered
+    W = np.asarray(result.unmixing_matrix_white_, dtype=np.float64)
+    c_raw = getattr(result, "c_", None)
+    c = None if c_raw is None else np.asarray(c_raw, dtype=np.float64)
+
+    if W.ndim == 2:
+        if model_idx is not None and model_idx != 0:
+            raise IndexError(f"model_idx={model_idx} out of range for single-model result")
+        w_centered = whitened if c is None else whitened - c[:, None]
+        return W @ w_centered
+
+    n_models = W.shape[0]
+    if model_idx is not None:
+        if not -n_models <= model_idx < n_models:
+            raise IndexError(f"model_idx={model_idx} out of range for {n_models} models")
+        w_centered = whitened if c is None else whitened - c[model_idx][:, None]
+        return W[model_idx] @ w_centered
+
+    if c is None:
+        return W @ whitened
+    return W @ (whitened[None, :, :] - c[:, :, None])
 
 
 def amica(
@@ -2443,7 +2505,6 @@ def amica(
         "dtype": "float64",
         "do_sphere": whiten,
         "do_mean": whiten,
-        "do_pca": whiten,
         "pcakeep": n_components if whiten else None,
         "update_c": whiten,
         "min_dll": min_dll,
