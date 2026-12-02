@@ -133,6 +133,42 @@ def _reject_threshold(sample_lls, good_mask, rejsig):
     return new_mask, n_newly_rejected
 
 
+def _compute_single_sample_loglik(
+    data_white: jnp.ndarray,
+    c: jnp.ndarray,
+    W: jnp.ndarray,
+    alpha: jnp.ndarray,
+    mu: jnp.ndarray,
+    beta: jnp.ndarray,
+    rho: jnp.ndarray,
+    log_det_sphere: float,
+    chunk_size: int | None = None,
+) -> jnp.ndarray:
+    """Per-sample total log-likelihood for single-model rejection, optionally chunked.
+
+    Mirrors :func:`jamica.multimodel.compute_model_sample_loglik` so long
+    recordings do not allocate full ``(n_components, n_mix, n_samples)``
+    intermediates during single-model rejection passes.
+    """
+    n_samples = data_white.shape[1]
+    offset = compute_log_det_W(W) + log_det_sphere
+    if chunk_size is None or chunk_size >= n_samples:
+        y = jnp.dot(W, data_white - c[:, None])
+        return compute_source_loglikelihood(y, alpha, mu, beta, rho) + offset
+    blocks = [
+        compute_source_loglikelihood(
+            jnp.dot(W, data_white[:, start : start + chunk_size] - c[:, None]),
+            alpha,
+            mu,
+            beta,
+            rho,
+        )
+        + offset
+        for start in range(0, n_samples, chunk_size)
+    ]
+    return jnp.concatenate(blocks, axis=0)
+
+
 @partial(
     jax.jit,
     # Stage 3F: donate the previous-iteration state buffers (W,A,c,alpha,mu,beta,
@@ -674,6 +710,7 @@ def _amica_step_chunked(
         "update_rho",
         "block_size",
         "rho_mode",
+        "compute_newton",
         "sched_cfg",
     ],
 )
@@ -706,6 +743,8 @@ def _amica_step_fused(
     sample_weight=None,
     block_size=None,
     rho_mode: str = "general",
+    compute_newton: bool = True,
+    data_sum_unweighted=None,
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
 ):
@@ -747,10 +786,14 @@ def _amica_step_fused(
         block_size,
         rho_mode=rho_mode,
         compute_rho=update_rho,
+        compute_newton=compute_newton,
+        compute_data_sum=False,
     )
     if sample_weight is None:
         n_total = float(n_samples)
-        data_sum_total = jnp.sum(data_white, axis=1)
+        data_sum_total = (
+            jnp.sum(data_white, axis=1) if data_sum_unweighted is None else data_sum_unweighted
+        )
     else:
         n_total = jnp.sum(sample_weight)
         data_sum_total = jnp.sum(sample_weight * data_white, axis=1)
@@ -798,6 +841,7 @@ def _amica_step_fused(
         "update_rho",
         "block_size",
         "rho_mode",
+        "compute_newton",
         "sched_cfg",
     ],
 )
@@ -830,6 +874,7 @@ def _amica_step_multimodel(
     sample_weight=None,
     block_size=None,
     rho_mode: str = "general",
+    compute_newton: bool = True,
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
 ):
@@ -850,6 +895,7 @@ def _amica_step_multimodel(
         block_size,
         rho_mode=rho_mode,
         compute_rho=update_rho,
+        compute_newton=compute_newton,
     )
     # n_chunk now carries the effective good-sample count: == n_samples with no
     # rejection, == sum(sample_weight) when rejecting (so gm/ll normalize correctly).
@@ -1639,10 +1685,25 @@ class Amica:
         # profiles, and nothing else distinguishes them after the fact.
         self.effective_chunk_size_ = _eff_chunk_size
 
+        # Ensure initial state is JAX array with correct dtype
+        W = jnp.asarray(W, dtype=dtype)
+        A = jnp.asarray(A, dtype=dtype)
+        c = jnp.asarray(c, dtype=dtype)
+        alpha = jnp.asarray(alpha, dtype=dtype)
+        mu = jnp.asarray(mu, dtype=dtype)
+        beta = jnp.asarray(beta, dtype=dtype)
+        rho = jnp.asarray(rho, dtype=dtype)
+        gm = jnp.asarray(gm, dtype=dtype)
+        data_white = jnp.asarray(data_white, dtype=dtype)
+        # Precompute the unweighted whitened-data sum once for single-model
+        # fused steps instead of reducing data_white on every iteration.
+        data_sum_unweighted = jnp.sum(data_white, axis=1)
+
         # Likelihood rejection passes a per-sample good-mask as the trailing
         # `sample_weight` kwarg; the single-model fused/chunked AND the multimodel
         # paths use it (a None mask = no rejection; classic rejects a non-None mask).
         _multimodel = self.config.num_models > 1
+        _supports_newton_skip = self.config.estep != "classic"
         _step_fn: Callable[..., Any]
         if _eff_chunk_size is not None:
             if _multimodel:
@@ -1664,7 +1725,11 @@ class Amica:
                 # bit-identical -- but one compiled program and one dispatch per
                 # iteration instead of one per block.
                 _fn = _amica_step_fused
-                _extra = {"block_size": _eff_chunk_size, "rho_mode": rho_mode_static}
+                _extra = {
+                    "block_size": _eff_chunk_size,
+                    "rho_mode": rho_mode_static,
+                    "data_sum_unweighted": data_sum_unweighted,
+                }
             _step_fn = partial(_fn, **_extra, sched_cfg=sched_cfg)
         elif _multimodel:
             # Full-batch multi-model: v-weighted per-model E/M-step; a rejection mask
@@ -1687,18 +1752,12 @@ class Amica:
             # Full-batch single-model fused ("auto" or "fused"): numerically
             # equivalent to classic (matches to ~1e-15 per step) but computes
             # responsibilities once.
-            _step_fn = partial(_amica_step_fused, rho_mode=rho_mode_static, sched_cfg=sched_cfg)
-
-        # Ensure initial state is JAX array with correct dtype
-        W = jnp.asarray(W, dtype=dtype)
-        A = jnp.asarray(A, dtype=dtype)
-        c = jnp.asarray(c, dtype=dtype)
-        alpha = jnp.asarray(alpha, dtype=dtype)
-        mu = jnp.asarray(mu, dtype=dtype)
-        beta = jnp.asarray(beta, dtype=dtype)
-        rho = jnp.asarray(rho, dtype=dtype)
-        gm = jnp.asarray(gm, dtype=dtype)
-        data_white = jnp.asarray(data_white, dtype=dtype)
+            _step_fn = partial(
+                _amica_step_fused,
+                rho_mode=rho_mode_static,
+                data_sum_unweighted=data_sum_unweighted,
+                sched_cfg=sched_cfg,
+            )
 
         for iteration in range(self.config.max_iter):
             iter_start = time.perf_counter()
@@ -1720,10 +1779,18 @@ class Amica:
                 # Per-sample TOTAL LL over ALL samples (data space). M>1 = the mixture LL
                 # logsumexp_h[log gm_h + log p(x_t|h)]; M=1 = the single-model LL.
                 if self.config.num_models == 1:
-                    y_rej = jnp.dot(W, data_white - c[:, None])
-                    sample_lls = compute_source_loglikelihood(y_rej, alpha, mu, beta, rho)
                     pending_sample_lls = np.asarray(
-                        sample_lls + compute_log_det_W(W) + log_det_sphere
+                        _compute_single_sample_loglik(
+                            data_white,
+                            c,
+                            W,
+                            alpha,
+                            mu,
+                            beta,
+                            rho,
+                            log_det_sphere,
+                            chunk_size=_eff_chunk_size,
+                        )
                     )
                 else:
                     from .multimodel import compute_model_sample_loglik
@@ -1745,6 +1812,15 @@ class Amica:
                             chunk_size=_eff_chunk_size,
                         )
                     )
+
+            step_kwargs: dict[str, Any] = {
+                "sample_weight": sample_weight_jax,
+                "sched_state": sched_state,
+            }
+            if _supports_newton_skip:
+                step_kwargs["compute_newton"] = bool(
+                    newton_active(do_newton_static, iteration, self.config.newt_start)
+                )
 
             (
                 W_new,
@@ -1787,8 +1863,7 @@ class Amica:
                 update_mu_static,
                 update_beta_static,
                 update_rho_static,
-                sample_weight=sample_weight_jax,
-                sched_state=sched_state,
+                **step_kwargs,
             )
 
             # Always accept the guarded state (on bad step or converged early

@@ -40,7 +40,12 @@ from __future__ import annotations
 from functools import partial
 from typing import NamedTuple
 
-from ._ggd import accumulate_from_ggd_terms, ggd_forward_terms, ggd_source_loglik
+from ._ggd import (
+    accumulate_from_ggd_terms,
+    ggd_forward_terms,
+    ggd_log_coeff,
+    ggd_source_loglik,
+)
 from ._schedule import (
     ScheduleConfig,
     ScheduleState,
@@ -122,7 +127,7 @@ def _model_posteriors_from_data(
     return P, LL_t, v, y_all
 
 
-@partial(jax.jit, static_argnames=("rho_mode", "compute_rho"))
+@partial(jax.jit, static_argnames=("rho_mode", "compute_rho", "compute_newton"))
 def compute_chunk_stats_mm(
     data_white_chunk: jnp.ndarray,
     W_all: jnp.ndarray,
@@ -137,6 +142,9 @@ def compute_chunk_stats_mm(
     *,
     rho_mode: str = "general",
     compute_rho: bool = True,
+    compute_newton: bool = True,
+    log_det_W_all: jnp.ndarray | None = None,
+    log_coeff_all: jnp.ndarray | None = None,
 ) -> MMChunkStats:
     """Multimodel E-step sufficient statistics for one time-chunk.
 
@@ -151,13 +159,24 @@ def compute_chunk_stats_mm(
     dtype = W_all.dtype
 
     y_all = jax.vmap(lambda W, c: jnp.dot(W, data_white_chunk - c[:, None]))(W_all, c_all)
-    log_det_W_all = jax.vmap(compute_log_det_W)(W_all)
+    ldW_all = jax.vmap(compute_log_det_W)(W_all) if log_det_W_all is None else log_det_W_all
 
-    fwd_fn = partial(ggd_forward_terms, rho_mode=rho_mode, need_log_abs=compute_rho)
-    y_sc_all, log_abs_all, tmpy_all, resp_all, src_ll_comp_all = jax.vmap(fwd_fn)(
-        y_all, alpha_all, mu_all, beta_all, rho_all
-    )
-    model_ll = jnp.sum(src_ll_comp_all, axis=1) + log_det_W_all[:, None] + log_det_sphere
+    if log_coeff_all is None:
+        fwd_fn = partial(ggd_forward_terms, rho_mode=rho_mode, need_log_abs=compute_rho)
+        y_sc_all, log_abs_all, tmpy_all, resp_all, src_ll_comp_all = jax.vmap(fwd_fn)(
+            y_all, alpha_all, mu_all, beta_all, rho_all
+        )
+    else:
+
+        def _fwd_with_coeff(y_h, a_h, m_h, b_h, r_h, lc_h):
+            return ggd_forward_terms(
+                y_h, a_h, m_h, b_h, r_h, rho_mode=rho_mode, need_log_abs=compute_rho, log_coeff=lc_h
+            )
+
+        y_sc_all, log_abs_all, tmpy_all, resp_all, src_ll_comp_all = jax.vmap(_fwd_with_coeff)(
+            y_all, alpha_all, mu_all, beta_all, rho_all, log_coeff_all
+        )
+    model_ll = jnp.sum(src_ll_comp_all, axis=1) + ldW_all[:, None] + log_det_sphere
     _P, LL_t, v = _model_softmax(model_ll, gm)
 
     # Likelihood sample rejection (single global mask across models): fold the 0/1
@@ -176,7 +195,11 @@ def compute_chunk_stats_mm(
 
     # v-weighted center numerator and second moment (per model)
     data_sum = jnp.dot(vw, data_white_chunk.T)  # (M, n)
-    sigma2_partial = jnp.einsum("mct,mt->mc", y_all * y_all, vw)  # (M, n)
+    sigma2_partial = (
+        jnp.einsum("mct,mt->mc", y_all * y_all, vw)
+        if compute_newton
+        else jnp.zeros((W_all.shape[0], W_all.shape[1]), dtype=dtype)
+    )
 
     def _accum_model(y_h, y_sc, log_abs_h, tmpy_h, resp_h, vw_h, beta_h, rho_h):
         stats7, g = accumulate_from_ggd_terms(
@@ -189,6 +212,7 @@ def compute_chunk_stats_mm(
             vw_h,
             rho_mode=rho_mode,
             compute_rho=compute_rho,
+            compute_newton=compute_newton,
         )
         gy = jnp.dot(g, y_h.T)
         return (gy, *stats7)
@@ -267,6 +291,7 @@ def accumulate_stats_mm(
     *,
     rho_mode: str = "general",
     compute_rho: bool = True,
+    compute_newton: bool = True,
 ) -> MMChunkStats:
     """Accumulate multi-model E-step statistics, optionally blocking the time axis.
 
@@ -292,7 +317,14 @@ def accumulate_stats_mm(
             sample_weight,
             rho_mode=rho_mode,
             compute_rho=compute_rho,
+            compute_newton=compute_newton,
         )
+
+    # Hoist block-invariant per-model log |det(W)| and GGD normalizing weights.
+    log_det_W_all = jax.vmap(compute_log_det_W)(W_all)
+    log_coeff_all = jax.vmap(partial(ggd_log_coeff, dtype=W_all.dtype))(
+        alpha_all, beta_all, rho_all
+    )
 
     def _cols(arr, start, size):
         if HAS_JAX:
@@ -320,6 +352,9 @@ def accumulate_stats_mm(
             w,
             rho_mode=rho_mode,
             compute_rho=compute_rho,
+            compute_newton=compute_newton,
+            log_det_W_all=log_det_W_all,
+            log_coeff_all=log_coeff_all,
         )
 
     n_full = n_samples // block_size
@@ -442,9 +477,11 @@ def m_step_mm(
         sched_state, sched_cfg, ll, grad_norm, all_newton, iteration
     )
 
-    # Pass 2: apply per-model updates with the resolved lrate_eff and rholrate_eff.
+    # Pass 2: batched LU inversion outside vmap (avoids vmap(lax.cond) running
+    # both inv and pinv), then apply per-model density and center updates.
+    A_upd_all, W_upd_all, is_good_all = _update_A_W(A_all, W_all, dAk_all, lrate_eff)
+
     def _update_per_model(
-        dAk_h,
         ds_h,
         Nv_h,
         rs_h,
@@ -461,7 +498,7 @@ def m_step_mm(
         rho_h,
     ):
         safe_Nv = jnp.maximum(Nv_h, 1e-30)
-        A_new, W_new, is_good_h = _update_A_W(A_h, W_h, dAk_h, lrate_eff)
+        A_new, W_new = A_h, W_h
 
         alpha_new = apply_alpha_update_from_stats(rs_h, safe_Nv) if update_alpha else alpha_h
         mu_new = apply_mu_update_from_stats(mu_h, mn_h, mdle_h) if update_mu else mu_h
@@ -480,12 +517,9 @@ def m_step_mm(
         if doscaling:
             A_new, W_new, mu_new, beta_new = _rescale_columns(A_new, W_new, mu_new, beta_new)
 
-        return W_new, A_new, c_new, alpha_new, mu_new, beta_new, rho_new, is_good_h
+        return W_new, A_new, c_new, alpha_new, mu_new, beta_new, rho_new
 
-    (W_new, A_new, c_new, alpha_new, mu_new, beta_new, rho_new, is_good_all) = jax.vmap(
-        _update_per_model
-    )(
-        dAk_all,
+    (W_new, A_new, c_new, alpha_new, mu_new, beta_new, rho_new) = jax.vmap(_update_per_model)(
         totals.data_sum,
         totals.Nv,
         totals.resp_sum,
@@ -493,8 +527,8 @@ def m_step_mm(
         totals.mu_denom_le2,
         totals.beta_denom_le2,
         totals.rho_numer,
-        W_all,
-        A_all,
+        W_upd_all,
+        A_upd_all,
         c_all,
         alpha_all,
         mu_all,

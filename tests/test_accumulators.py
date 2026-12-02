@@ -341,3 +341,55 @@ def test_compute_chunk_stats_invalid_rho_mode_raises():
             log_det_sphere,
             rho_mode="invalid",
         )
+
+
+@pytest.mark.parametrize(
+    ("rho_val", "rho_mode"), [(1.5, "general"), (1.0, "laplace"), (2.0, "gaussian")]
+)
+def test_compute_chunk_stats_compute_newton_and_data_sum_false(rho_val, rho_mode):
+    """Skipping Newton stats and data_sum zeroes only those fields and preserves the rest."""
+    from jamica.accumulators import ChunkStats, compute_chunk_stats
+    from jamica.backend import jnp
+
+    data_chunk, W, alpha, mu, beta, _, log_det_sphere = _make_mock_inputs(
+        n_comp=4, n_mix=3, n_chunk=256
+    )
+    rho = np.full((3, 4), rho_val, dtype=np.float64)
+    ref = compute_chunk_stats(
+        jnp.asarray(data_chunk),
+        jnp.asarray(W),
+        jnp.asarray(alpha),
+        jnp.asarray(mu),
+        jnp.asarray(beta),
+        jnp.asarray(rho),
+        log_det_sphere,
+        rho_mode=rho_mode,
+        compute_newton=True,
+        compute_data_sum=True,
+    )
+    got = compute_chunk_stats(
+        jnp.asarray(data_chunk),
+        jnp.asarray(W),
+        jnp.asarray(alpha),
+        jnp.asarray(mu),
+        jnp.asarray(beta),
+        jnp.asarray(rho),
+        log_det_sphere,
+        rho_mode=rho_mode,
+        compute_newton=False,
+        compute_data_sum=False,
+    )
+
+    zeroed = {"sigma2_partial", "kappa_numer", "lambda_numer", "data_sum"}
+    for field in ChunkStats._fields:
+        arr = np.asarray(getattr(got, field))
+        if field in zeroed:
+            assert np.array_equal(arr, np.zeros_like(arr)), f"{field} was not zeroed"
+        else:
+            np.testing.assert_allclose(
+                arr,
+                np.asarray(getattr(ref, field)),
+                rtol=1e-14,
+                atol=1e-14,
+                err_msg=f"skipping Newton/data_sum changed {field}",
+            )

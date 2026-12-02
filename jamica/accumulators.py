@@ -19,7 +19,7 @@ from __future__ import annotations
 from functools import partial
 from typing import NamedTuple
 
-from ._ggd import fused_component_estep
+from ._ggd import fused_component_estep, ggd_log_coeff
 from .backend import HAS_JAX, jax, jnp
 from .likelihood import compute_log_det_W
 
@@ -53,7 +53,10 @@ class ChunkStats(NamedTuple):
     n_chunk: jnp.ndarray  # scalar            = y_chunk.shape[1]
 
 
-@partial(jax.jit, static_argnames=("rho_mode", "compute_rho"))
+@partial(
+    jax.jit,
+    static_argnames=("rho_mode", "compute_rho", "compute_newton", "compute_data_sum"),
+)
 def compute_chunk_stats(
     data_chunk: jnp.ndarray,
     W: jnp.ndarray,
@@ -66,6 +69,10 @@ def compute_chunk_stats(
     *,
     rho_mode: str = "general",
     compute_rho: bool = True,
+    compute_newton: bool = True,
+    compute_data_sum: bool = True,
+    log_det_W: jnp.ndarray | None = None,
+    log_coeff: jnp.ndarray | None = None,
 ) -> ChunkStats:
     """Compute all sufficient statistics for one time-chunk.
 
@@ -91,28 +98,49 @@ def compute_chunk_stats(
         Static shape specialization when ``rho`` is fixed.
     compute_rho : bool, default=True
         Whether to accumulate ``rho_numer``.
+    compute_newton : bool, default=True
+        Whether to accumulate ``sigma2_partial``, ``kappa_numer``, and
+        ``lambda_numer``.
+    compute_data_sum : bool, default=True
+        Whether to accumulate ``data_sum`` for this chunk.
+    log_det_W : jnp.ndarray or None
+        Optional precomputed ``log |det(W)|`` hoisted outside a block loop.
+    log_coeff : jnp.ndarray or None, shape (n_comp, n_mix, 1)
+        Optional precomputed GGD log normalizing weights from
+        :func:`~jamica._ggd.ggd_log_coeff`.
 
     Returns
     -------
     stats : ChunkStats
         Sufficient statistics with all partial sums (not divided by n).
     """
+    n_comp = W.shape[0]
     n_chunk = data_chunk.shape[1]
+    dtype = W.dtype
 
     # Sources
     y = jnp.dot(W, data_chunk)  # (n_comp, n_chunk)
 
     # Per-sample good-mask weighting for sample rejection (M=1). sample_weight is
-    # None on the validated no-rejection path → the None branch is taken at trace
+    # None on the validated no-rejection path -> the None branch is taken at trace
     # time, so that graph is byte-identical to the original.
-    if sample_weight is None:
-        # sigma2 partial (sum of y^2 over time)
-        sigma2_partial = jnp.sum(y * y, axis=1)  # (n_comp,)
-        # data sum for c update (placeholder; true data_white sum tracked in solver.py)
-        data_sum = jnp.sum(data_chunk, axis=1)
+    if compute_newton:
+        sigma2_partial = (
+            jnp.sum(y * y, axis=1)
+            if sample_weight is None
+            else jnp.sum(sample_weight * y * y, axis=1)
+        )
     else:
-        sigma2_partial = jnp.sum(sample_weight * y * y, axis=1)  # (n_comp,)
-        data_sum = jnp.sum(sample_weight * data_chunk, axis=1)
+        sigma2_partial = jnp.zeros((n_comp,), dtype=dtype)
+
+    if compute_data_sum:
+        data_sum = (
+            jnp.sum(data_chunk, axis=1)
+            if sample_weight is None
+            else jnp.sum(sample_weight * data_chunk, axis=1)
+        )
+    else:
+        data_sum = jnp.zeros((n_comp,), dtype=dtype)
 
     # Single fused vectorized E-step pass over (n_comp, n_mix, n_chunk):
     # derives responsibilities, source LL, score g, and all 7 M-step stats
@@ -130,21 +158,23 @@ def compute_chunk_stats(
         sample_weight,
         rho_mode=rho_mode,
         compute_rho=compute_rho,
+        compute_newton=compute_newton,
+        log_coeff=log_coeff,
     )
 
     # Natural-gradient numerator (sum over time — NOT mean yet)
     gy_partial = jnp.dot(g, y.T)  # (n_comp, n_comp)
 
-    # Per-sample log-likelihood sum (sum source LL across components)
+    # Per-sample log-likelihood sum: fold constant (log_det_W + log_det_sphere)
+    # once per chunk instead of adding it to every sample.
     source_ll = jnp.sum(source_ll_per_comp, axis=0)  # (n_chunk,)
-    log_det_W = compute_log_det_W(W)
-    ll_per_sample = source_ll + log_det_W + log_det_sphere
+    ldW = compute_log_det_W(W) if log_det_W is None else log_det_W
     if sample_weight is None:
-        ll_sum = jnp.sum(ll_per_sample)
         n_eff = jnp.asarray(n_chunk, dtype=jnp.float64)
+        ll_sum = jnp.sum(source_ll) + n_eff * (ldW + log_det_sphere)
     else:
-        ll_sum = jnp.sum(sample_weight * ll_per_sample)
         n_eff = jnp.sum(sample_weight).astype(jnp.float64)
+        ll_sum = jnp.sum(sample_weight * source_ll) + n_eff * (ldW + log_det_sphere)
 
     return ChunkStats(
         gy_partial=gy_partial,
@@ -231,6 +261,8 @@ def accumulate_stats(
     *,
     rho_mode: str = "general",
     compute_rho: bool = True,
+    compute_newton: bool = True,
+    compute_data_sum: bool = True,
 ) -> ChunkStats:
     """Accumulate the E-step statistics, optionally blocking the time axis.
 
@@ -267,6 +299,10 @@ def accumulate_stats(
         Static shape specialization when ``rho`` is fixed.
     compute_rho : bool, default=True
         Whether to accumulate ``rho_numer``.
+    compute_newton : bool, default=True
+        Whether to accumulate Newton curvature statistics.
+    compute_data_sum : bool, default=True
+        Whether to accumulate ``data_sum`` per block.
 
     Returns
     -------
@@ -288,7 +324,14 @@ def accumulate_stats(
             sample_weight,
             rho_mode=rho_mode,
             compute_rho=compute_rho,
+            compute_newton=compute_newton,
+            compute_data_sum=compute_data_sum,
         )
+
+    # Hoist block-invariant quantities outside fori_loop (one slogdet + gammaln
+    # per iteration instead of once per block).
+    log_det_W = compute_log_det_W(W)
+    log_coeff = ggd_log_coeff(alpha, beta, rho, W.dtype)
 
     # Under JAX the block offset is a traced value inside fori_loop, so the
     # slices have to be dynamic. On the NumPy backend the offset is an ordinary
@@ -318,6 +361,10 @@ def accumulate_stats(
             w,
             rho_mode=rho_mode,
             compute_rho=compute_rho,
+            compute_newton=compute_newton,
+            compute_data_sum=compute_data_sum,
+            log_det_W=log_det_W,
+            log_coeff=log_coeff,
         )
 
     n_full = n_samples // block_size

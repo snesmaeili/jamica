@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import numpy as np
 
-from .backend import jax, jnp
+from .backend import jnp
+
+# Chunk size for streaming mean, covariance, and sphering in NumPy.
+# 32,768 samples x 128 channels x 8 bytes = 32 MiB per block, avoiding full
+# (n_channels, n_samples) centered copies while keeping BLAS dgemm cache-hot.
+_PREPROCESS_CHUNK_SIZE = 32_768
 
 
-@jax.jit
-def compute_mean(data: jnp.ndarray) -> jnp.ndarray:
-    """Compute data mean across time (samples).
+def compute_mean(data: jnp.ndarray | np.ndarray) -> jnp.ndarray:
+    """Compute data mean across time (samples) in bounded-memory chunks.
 
     Parameters
     ----------
-    data : jnp.ndarray, shape (n_channels, n_samples)
+    data : array-like, shape (n_channels, n_samples)
         Input data matrix.
 
     Returns
@@ -21,18 +25,25 @@ def compute_mean(data: jnp.ndarray) -> jnp.ndarray:
     mean : jnp.ndarray, shape (n_channels,)
         Mean value per channel.
     """
-    return jnp.mean(data, axis=1)
+    data_np = np.asarray(data, dtype=np.float64)
+    n_channels, n_samples = data_np.shape
+    acc = np.zeros(n_channels, dtype=np.float64)
+    for start in range(0, n_samples, _PREPROCESS_CHUNK_SIZE):
+        acc += data_np[:, start : start + _PREPROCESS_CHUNK_SIZE].sum(axis=1)
+    return jnp.asarray(acc / n_samples, dtype=jnp.float64)
 
 
-@jax.jit
-def compute_covariance(data: jnp.ndarray, mean: jnp.ndarray) -> jnp.ndarray:
-    """Compute data covariance matrix.
+def compute_covariance(
+    data: jnp.ndarray | np.ndarray,
+    mean: jnp.ndarray | np.ndarray,
+) -> jnp.ndarray:
+    """Compute data covariance matrix in bounded-memory chunks.
 
     Parameters
     ----------
-    data : jnp.ndarray, shape (n_channels, n_samples)
+    data : array-like, shape (n_channels, n_samples)
         Input data matrix.
-    mean : jnp.ndarray, shape (n_channels,)
+    mean : array-like, shape (n_channels,)
         Data mean per channel.
 
     Returns
@@ -40,9 +51,14 @@ def compute_covariance(data: jnp.ndarray, mean: jnp.ndarray) -> jnp.ndarray:
     cov : jnp.ndarray, shape (n_channels, n_channels)
         Covariance matrix.
     """
-    centered = data - mean[:, None]
-    n_samples = data.shape[1]
-    return jnp.dot(centered, centered.T) / n_samples
+    data_np = np.asarray(data, dtype=np.float64)
+    mean_np = np.asarray(mean, dtype=np.float64)
+    n_channels, n_samples = data_np.shape
+    gram = np.zeros((n_channels, n_channels), dtype=np.float64)
+    for start in range(0, n_samples, _PREPROCESS_CHUNK_SIZE):
+        block = data_np[:, start : start + _PREPROCESS_CHUNK_SIZE] - mean_np[:, None]
+        gram += block @ block.T
+    return jnp.asarray(gram / n_samples, dtype=jnp.float64)
 
 
 def compute_sphering_matrix(
@@ -157,21 +173,24 @@ def compute_sphering_matrix(
     return sphere, jnp.asarray(eigenvalues), n_keep
 
 
-@jax.jit
 def apply_sphering(
-    data: jnp.ndarray,
-    mean: jnp.ndarray,
-    sphere: jnp.ndarray,
+    data: jnp.ndarray | np.ndarray,
+    mean: jnp.ndarray | np.ndarray,
+    sphere: jnp.ndarray | np.ndarray,
 ) -> jnp.ndarray:
-    """Apply mean removal and sphering to data.
+    """Apply mean removal and sphering to data in bounded-memory chunks.
+
+    Subtracts ``mean`` per chunk before multiplying by ``sphere`` to avoid
+    catastrophic cancellation on recordings with large DC offsets while never
+    allocating a full ``(n_channels, n_samples)`` centered copy.
 
     Parameters
     ----------
-    data : jnp.ndarray, shape (n_channels, n_samples)
+    data : array-like, shape (n_channels, n_samples)
         Input data matrix.
-    mean : jnp.ndarray, shape (n_channels,)
+    mean : array-like, shape (n_channels,)
         Data mean per channel.
-    sphere : jnp.ndarray, shape (n_components, n_channels)
+    sphere : array-like, shape (n_components, n_channels)
         Sphering matrix.
 
     Returns
@@ -179,8 +198,17 @@ def apply_sphering(
     data_white : jnp.ndarray, shape (n_components, n_samples)
         Whitened data.
     """
-    centered = data - mean[:, None]
-    return jnp.dot(sphere, centered)
+    data_np = np.asarray(data, dtype=np.float64)
+    mean_np = np.asarray(mean, dtype=np.float64)
+    sphere_np = np.asarray(sphere, dtype=np.float64)
+    n_components = sphere_np.shape[0]
+    n_samples = data_np.shape[1]
+    out = np.empty((n_components, n_samples), dtype=np.float64)
+    for start in range(0, n_samples, _PREPROCESS_CHUNK_SIZE):
+        stop = min(start + _PREPROCESS_CHUNK_SIZE, n_samples)
+        block = data_np[:, start:stop] - mean_np[:, None]
+        out[:, start:stop] = sphere_np @ block
+    return jnp.asarray(out, dtype=jnp.float64)
 
 
 def compute_dewhitening_matrix(
@@ -257,14 +285,16 @@ def preprocess_data(
         Eigenvalues corresponding to the retained components.
     """
 
-    data = jnp.asarray(data, dtype=jnp.float64)
-    n_channels, _n_samples = data.shape
+    # Keep raw sensor data in host NumPy during chunked preprocessing so we do
+    # not copy (n_channels, n_samples) to JAX/GPU before optional PCA reduction.
+    data_np = np.asarray(data, dtype=np.float64)
+    n_channels, _n_samples = data_np.shape
 
     # Compute mean
     if init_mean is not None:
         mean = jnp.asarray(init_mean, dtype=jnp.float64)
     elif do_mean:
-        mean = compute_mean(data)
+        mean = compute_mean(data_np)
     else:
         mean = jnp.zeros(n_channels, dtype=jnp.float64)
 
@@ -276,7 +306,7 @@ def preprocess_data(
         # When using injected sphere, we still compute eigenvalues from covariance
         # to support log-likelihood calculation, ensuring compatibility.
         if do_sphere:
-            cov = compute_covariance(data, mean)
+            cov = compute_covariance(data_np, mean)
             _, eigenvalues, _ = compute_sphering_matrix(
                 cov, pcakeep=pcakeep, mineig=mineig, sphere_type=sphere_type
             )
@@ -287,7 +317,7 @@ def preprocess_data(
         desphere = compute_dewhitening_matrix(sphere, eigenvalues_kept, n_components)
 
     elif do_sphere:
-        cov = compute_covariance(data, mean)
+        cov = compute_covariance(data_np, mean)
         sphere, eigenvalues, n_components = compute_sphering_matrix(
             cov, pcakeep=pcakeep, mineig=mineig, sphere_type=sphere_type
         )
@@ -301,6 +331,6 @@ def preprocess_data(
         eigenvalues_kept = jnp.ones(n_components, dtype=jnp.float64)
 
     # Apply preprocessing
-    data_white = apply_sphering(data, mean, sphere)
+    data_white = apply_sphering(data_np, mean, sphere)
 
     return data_white, mean, sphere, desphere, n_components, eigenvalues_kept

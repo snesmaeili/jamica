@@ -196,3 +196,77 @@ def test_apply_updates_from_stats():
     assert np.asarray(s2).shape == (n_comp,)
     assert np.asarray(k).shape == (n_comp,)
     assert np.asarray(lam).shape == (n_comp,)
+
+
+def test_update_A_W_well_conditioned_and_batched():
+    """LU-based _update_A_W matches pinv for both 2-D and batched 3-D mixing matrices."""
+    from jamica.backend import jnp
+
+    rng = np.random.default_rng(1)
+    A = np.eye(5) + 0.1 * rng.standard_normal((5, 5))
+    W = np.linalg.inv(A)
+    dAk = 0.05 * rng.standard_normal((5, 5))
+    lrate = jnp.asarray(0.2, dtype=jnp.float64)
+
+    A_new, W_new, ok = updates._update_A_W(jnp.asarray(A), jnp.asarray(W), jnp.asarray(dAk), lrate)
+    assert bool(ok)
+    expected_A = A - 0.2 * dAk
+    np.testing.assert_allclose(np.asarray(A_new), expected_A, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(
+        np.asarray(W_new), np.linalg.pinv(expected_A), rtol=1e-12, atol=1e-12
+    )
+
+    A_batch = np.stack([A, np.eye(5) + 0.15 * rng.standard_normal((5, 5))])
+    W_batch = np.linalg.inv(A_batch)
+    dAk_batch = 0.05 * rng.standard_normal((2, 5, 5))
+    A_b_new, W_b_new, ok_b = updates._update_A_W(
+        jnp.asarray(A_batch), jnp.asarray(W_batch), jnp.asarray(dAk_batch), lrate
+    )
+    assert np.all(np.asarray(ok_b))
+    for m in range(2):
+        np.testing.assert_allclose(
+            np.asarray(W_b_new[m]),
+            np.linalg.pinv(np.asarray(A_b_new[m])),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
+
+def test_update_A_W_singular_and_nonfinite_fallback():
+    """Singular matrices fall back to pinv; non-finite steps preserve W and report ok=False."""
+    from jamica.backend import jnp
+
+    rng = np.random.default_rng(2)
+    A_sing = np.eye(4) + 0.1 * rng.standard_normal((4, 4))
+    A_sing[:, 1] = A_sing[:, 0]  # exact rank deficiency
+    W_init = np.eye(4)
+    zero_step = jnp.zeros((4, 4), dtype=jnp.float64)
+
+    _, W_sing, ok_sing = updates._update_A_W(
+        jnp.asarray(A_sing), jnp.asarray(W_init), zero_step, jnp.asarray(0.0, dtype=jnp.float64)
+    )
+    assert bool(ok_sing)
+    assert np.all(np.isfinite(np.asarray(W_sing)))
+    np.testing.assert_allclose(np.asarray(W_sing), np.linalg.pinv(A_sing), rtol=1e-10, atol=1e-10)
+
+    # Near-singular perturbation where LU returns huge finite entries -> residual guard fires.
+    A_ill = A_sing.copy()
+    A_ill[0, 1] += 1e-15
+    _, W_ill, ok_ill = updates._update_A_W(
+        jnp.asarray(A_ill), jnp.asarray(W_init), zero_step, jnp.asarray(0.0, dtype=jnp.float64)
+    )
+    assert bool(ok_ill)
+    assert np.all(np.isfinite(np.asarray(W_ill)))
+    np.testing.assert_allclose(np.asarray(W_ill), np.linalg.pinv(A_ill), rtol=1e-10, atol=1e-10)
+
+    # Non-finite update reports ok=False and leaves W unchanged.
+    bad_dAk = np.zeros((4, 4), dtype=np.float64)
+    bad_dAk[0, 0] = np.nan
+    _, W_bad, ok_bad = updates._update_A_W(
+        jnp.asarray(np.eye(4)),
+        jnp.asarray(W_init),
+        jnp.asarray(bad_dAk),
+        jnp.asarray(0.1, dtype=jnp.float64),
+    )
+    assert not bool(ok_bad)
+    assert np.array_equal(np.asarray(W_bad), W_init)
