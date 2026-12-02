@@ -47,6 +47,7 @@ def compute_covariance(data: jnp.ndarray, mean: jnp.ndarray) -> jnp.ndarray:
 
 def compute_sphering_matrix(
     cov: jnp.ndarray,
+    *,
     pcakeep: int | None = None,
     mineig: float = 1e-12,
     sphere_type: str = "zca",
@@ -208,6 +209,7 @@ def compute_dewhitening_matrix(
 
 def preprocess_data(
     data: np.ndarray,
+    *,
     do_mean: bool = True,
     do_sphere: bool = True,
     pcakeep: int | None = None,

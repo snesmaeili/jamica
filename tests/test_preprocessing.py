@@ -216,3 +216,29 @@ def test_compute_sphering_matrix_physical_scales(scale):
     data_rank3[3] = data_rank3[0] + data_rank3[1]
     _, _, n_comp_rank3 = compute_sphering_matrix(_cov(data_rank3))
     assert n_comp_rank3 == 3
+
+
+def test_preprocessing_keyword_only_and_removed_args():
+    """Optional preprocessing arguments are keyword-only and removed flags fail loudly."""
+    from jamica import AmicaConfig
+    from jamica.preprocessing import compute_sphering_matrix, preprocess_data
+
+    rng = np.random.default_rng(11)
+    data = rng.standard_normal((4, 200))
+    cov = _cov(data)
+
+    # Stale positional call that previously passed do_approx=True into sphere_type
+    with pytest.raises(TypeError):
+        compute_sphering_matrix(cov, None, 1e-12, True)  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        preprocess_data(data, True, True)  # type: ignore[misc]
+
+    # Removed keyword flags fail with TypeError
+    with pytest.raises(TypeError):
+        compute_sphering_matrix(cov, do_approx=True)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        preprocess_data(data, do_approx=True)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        AmicaConfig(do_pca=True)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        AmicaConfig(do_approx_sphere=True)  # type: ignore[call-arg]
