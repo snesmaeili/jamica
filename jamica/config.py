@@ -19,7 +19,11 @@ class AmicaConfig:
     num_mix_comps : int
         Number of Gaussian mixture components per source. Default is 3.
     dtype : str
-        Data type to use for computation: "float32" or "float64". Default is "float64".
+        Data type to use for computation: ``"float32"``, ``"float64"``, or
+        ``"mixed"``. ``"mixed"`` evaluates the per-chunk E-step in ``float32``
+        while accumulating block sufficient statistics and running the M-step,
+        Newton updates, and convergence checks in ``float64``. Default is
+        ``"float64"``.
     pcakeep : int, optional
         Number of PCA components to keep. If None, uses data rank.
     max_iter : int
@@ -118,7 +122,7 @@ class AmicaConfig:
     num_models: int = 1
     num_mix_comps: int = 3
     pcakeep: int | None = None
-    dtype: str = "float64"  # "float32" or "float64"
+    dtype: str = "float64"  # "float32", "float64", or "mixed"
 
     # Iteration control
     max_iter: int = 2000
@@ -232,8 +236,8 @@ class AmicaConfig:
 
     def __post_init__(self):
         """Validate configuration."""
-        if self.dtype not in ("float32", "float64"):
-            raise ValueError("dtype must be 'float32' or 'float64'")
+        if self.dtype not in ("float32", "float64", "mixed"):
+            raise ValueError("dtype must be 'float32', 'float64', or 'mixed'")
         if (
             isinstance(self.max_iter, bool)
             or not isinstance(self.max_iter, Integral)
@@ -272,5 +276,7 @@ class AmicaConfig:
             raise ValueError("chunk_size must be an int >= 1, 'auto', or None")
         if self.estep not in ("auto", "fused", "classic"):
             raise ValueError("estep must be 'auto', 'fused', or 'classic'")
+        if self.dtype == "mixed" and self.estep == "classic":
+            raise ValueError("dtype='mixed' requires the fused E-step (estep='auto' or 'fused')")
         if self.outdir is not None:
             self.outdir = Path(self.outdir)

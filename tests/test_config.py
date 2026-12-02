@@ -63,3 +63,13 @@ def test_invalid_estep():
 
     with pytest.raises(ValueError, match="estep must be 'auto', 'fused', or 'classic'"):
         AmicaConfig(estep="invalid")
+
+
+def test_dtype_validation_and_mixed_estep_contract():
+    """dtype accepts float32, float64, and mixed; mixed requires the fused E-step."""
+    for valid_dtype in ("float32", "float64", "mixed"):
+        assert AmicaConfig(dtype=valid_dtype).dtype == valid_dtype
+    with pytest.raises(ValueError, match="dtype must be 'float32', 'float64', or 'mixed'"):
+        AmicaConfig(dtype="float16")
+    with pytest.raises(ValueError, match="dtype='mixed' requires the fused E-step"):
+        AmicaConfig(dtype="mixed", estep="classic")

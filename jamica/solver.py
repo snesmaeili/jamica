@@ -711,6 +711,7 @@ def _amica_step_chunked(
         "block_size",
         "rho_mode",
         "compute_newton",
+        "estep_dtype",
         "sched_cfg",
     ],
 )
@@ -744,6 +745,7 @@ def _amica_step_fused(
     block_size=None,
     rho_mode: str = "general",
     compute_newton: bool = True,
+    estep_dtype=None,
     data_sum_unweighted=None,
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
@@ -788,15 +790,22 @@ def _amica_step_fused(
         compute_rho=update_rho,
         compute_newton=compute_newton,
         compute_data_sum=False,
+        estep_dtype=estep_dtype,
     )
     if sample_weight is None:
         n_total = float(n_samples)
         data_sum_total = (
-            jnp.sum(data_white, axis=1) if data_sum_unweighted is None else data_sum_unweighted
+            jnp.sum(data_white, axis=1).astype(W.dtype)
+            if data_sum_unweighted is None
+            else data_sum_unweighted
         )
     else:
-        n_total = jnp.sum(sample_weight)
-        data_sum_total = jnp.sum(sample_weight * data_white, axis=1)
+        n_total = (
+            totals.n_chunk
+            if estep_dtype is not None and jnp.dtype(estep_dtype) != W.dtype
+            else jnp.sum(sample_weight)
+        )
+        data_sum_total = jnp.sum(sample_weight * data_white, axis=1).astype(W.dtype)
 
     return _m_step_from_stats_single(
         totals,
@@ -842,6 +851,7 @@ def _amica_step_fused(
         "block_size",
         "rho_mode",
         "compute_newton",
+        "estep_dtype",
         "sched_cfg",
     ],
 )
@@ -875,6 +885,7 @@ def _amica_step_multimodel(
     block_size=None,
     rho_mode: str = "general",
     compute_newton: bool = True,
+    estep_dtype=None,
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
 ):
@@ -896,6 +907,7 @@ def _amica_step_multimodel(
         rho_mode=rho_mode,
         compute_rho=update_rho,
         compute_newton=compute_newton,
+        estep_dtype=estep_dtype,
     )
     # n_chunk now carries the effective good-sample count: == n_samples with no
     # rejection, == sum(sample_weight) when rejecting (so gm/ll normalize correctly).
@@ -1537,16 +1549,20 @@ class Amica:
         # step path selected below; the single-model path is left untouched so
         # M=1 results stay bit-for-bit identical.
 
-        # Guard against silently running a float64 fit in float32 when JAX x64
-        # has been explicitly disabled in the environment (e.g. JAX_ENABLE_X64=0).
-        if self.config.dtype == "float64" and HAS_JAX and not jax.config.x64_enabled:
+        # Guard against silently running a float64 or mixed fit in float32 when
+        # JAX x64 has been explicitly disabled in the environment (e.g. JAX_ENABLE_X64=0).
+        if self.config.dtype in ("float64", "mixed") and HAS_JAX and not jax.config.x64_enabled:
             raise RuntimeError(
-                "AmicaConfig(dtype='float64') requested, but JAX 64-bit precision is disabled "
-                "(JAX_ENABLE_X64=0). Enable x64 or set AmicaConfig(dtype='float32')."
+                f"AmicaConfig(dtype={self.config.dtype!r}) requested, but JAX 64-bit precision is "
+                "disabled (JAX_ENABLE_X64=0). Enable x64 or set AmicaConfig(dtype='float32')."
             )
 
-        # Determine target JAX dtype
+        # Determine target JAX dtypes: "mixed" evaluates the E-step in float32
+        # while keeping state, cross-block accumulation, and M-step in float64.
+        is_mixed = self.config.dtype == "mixed"
         dtype = jnp.float32 if self.config.dtype == "float32" else jnp.float64
+        estep_dtype = jnp.float32 if self.config.dtype in ("float32", "mixed") else jnp.float64
+        mixed_estep_arg = estep_dtype if is_mixed else None
 
         # Preprocessing usually done in float64 for stability, then cast to target dtype
         data = np.asarray(data, dtype=np.float64)
@@ -1658,7 +1674,9 @@ class Amica:
         _cfg_cs = self.config.chunk_size
         _eff_chunk_size: int | None
         if _cfg_cs == "auto":
-            _chunk_dtype = np.dtype(np.float32 if self.config.dtype == "float32" else np.float64)
+            _chunk_dtype = np.dtype(
+                np.float32 if self.config.dtype in ("float32", "mixed") else np.float64
+            )
             # Multi-model multiplies the per-sample E-step tensors by num_models;
             # inflate the per-sample cost estimate so auto-chunking sizes against it.
             _eff_nmix = self.config.num_mix_comps * max(1, self.config.num_models)
@@ -1694,10 +1712,17 @@ class Amica:
         beta = jnp.asarray(beta, dtype=dtype)
         rho = jnp.asarray(rho, dtype=dtype)
         gm = jnp.asarray(gm, dtype=dtype)
-        data_white = jnp.asarray(data_white, dtype=dtype)
-        # Precompute the unweighted whitened-data sum once for single-model
-        # fused steps instead of reducing data_white on every iteration.
-        data_sum_unweighted = jnp.sum(data_white, axis=1)
+        if is_mixed:
+            # Accumulate unweighted data sum in float64 before narrowing data_white to float32.
+            data_sum_unweighted = jnp.asarray(
+                np.sum(data_white, axis=1, dtype=np.float64), dtype=dtype
+            )
+            data_white = jnp.asarray(data_white, dtype=estep_dtype)
+        else:
+            data_white = jnp.asarray(data_white, dtype=dtype)
+            # Precompute the unweighted whitened-data sum once for single-model
+            # fused steps instead of reducing data_white on every iteration.
+            data_sum_unweighted = jnp.sum(data_white, axis=1)
 
         # Likelihood rejection passes a per-sample good-mask as the trailing
         # `sample_weight` kwarg; the single-model fused/chunked AND the multimodel
@@ -1712,7 +1737,11 @@ class Amica:
                     _extra: dict[str, Any] = {"chunk_size": _eff_chunk_size}
                 else:
                     _fn = _amica_step_multimodel
-                    _extra = {"block_size": _eff_chunk_size, "rho_mode": rho_mode_static}
+                    _extra = {
+                        "block_size": _eff_chunk_size,
+                        "rho_mode": rho_mode_static,
+                        "estep_dtype": mixed_estep_arg,
+                    }
             elif self.config.estep == "classic":
                 # Escape hatch: the eager Python-loop chunked path, kept as the
                 # reference the blocked graph is checked against.
@@ -1728,6 +1757,7 @@ class Amica:
                 _extra = {
                     "block_size": _eff_chunk_size,
                     "rho_mode": rho_mode_static,
+                    "estep_dtype": mixed_estep_arg,
                     "data_sum_unweighted": data_sum_unweighted,
                 }
             _step_fn = partial(_fn, **_extra, sched_cfg=sched_cfg)
@@ -1735,7 +1765,10 @@ class Amica:
             # Full-batch multi-model: v-weighted per-model E/M-step; a rejection mask
             # is applied globally across models (folded into the per-sample posteriors).
             _step_fn = partial(
-                _amica_step_multimodel, rho_mode=rho_mode_static, sched_cfg=sched_cfg
+                _amica_step_multimodel,
+                rho_mode=rho_mode_static,
+                estep_dtype=mixed_estep_arg,
+                sched_cfg=sched_cfg,
             )
         elif self.config.estep == "classic":
             # Full-batch single-model classic path: parity oracle / exact-reproduction
@@ -1755,6 +1788,7 @@ class Amica:
             _step_fn = partial(
                 _amica_step_fused,
                 rho_mode=rho_mode_static,
+                estep_dtype=mixed_estep_arg,
                 data_sum_unweighted=data_sum_unweighted,
                 sched_cfg=sched_cfg,
             )
@@ -1920,7 +1954,7 @@ class Amica:
                     pending_sample_lls, good_mask, self.config.rejsig
                 )
                 rej_count += 1
-                sample_weight_jax = jnp.asarray(good_mask.astype(np.float64), dtype=dtype)
+                sample_weight_jax = jnp.asarray(good_mask.astype(np.float64), dtype=estep_dtype)
                 n_rej_total = int((~good_mask).sum())
                 if iteration % 10 == 0 or rej_count == 1:
                     logger.info(

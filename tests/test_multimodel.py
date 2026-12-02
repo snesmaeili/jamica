@@ -955,3 +955,187 @@ def test_no_newton_fused_matches_classic():
         rtol=1e-10,
         atol=1e-12,
     )
+
+
+@pytest.mark.parametrize("block_size", [None, 100])
+@pytest.mark.parametrize("use_weight", [False, True])
+@pytest.mark.parametrize("data_is_f32", [True, False])
+def test_accumulate_stats_mm_mixed_matches_float64(block_size, use_weight, data_is_f32):
+    """Multi-model mixed precision evaluates chunks in float32 and accumulates in float64."""
+    from jamica.likelihood import compute_log_det_W
+
+    rng = _rng(37)
+    M, n, J, T = 2, 4, 3, 350
+    W_all, _A_all, c_all, alpha_all, mu_all, beta_all, rho_all, gm = _make_mm_state(
+        rng, n, J, M, gm=[0.6, 0.4]
+    )
+    data_np = rng.standard_normal((n, T))
+    sw_np = (rng.random(T) > 0.15).astype(np.float64) if use_weight else None
+    log_det_sphere = 500.0
+
+    ref64 = mm.accumulate_stats_mm(
+        jnp.asarray(data_np, dtype=jnp.float64),
+        W_all,
+        c_all,
+        alpha_all,
+        mu_all,
+        beta_all,
+        rho_all,
+        gm,
+        log_det_sphere,
+        None if sw_np is None else jnp.asarray(sw_np, dtype=jnp.float64),
+        block_size,
+    )
+    data_in_dtype = jnp.float32 if data_is_f32 else jnp.float64
+    sw_in = None if sw_np is None else jnp.asarray(sw_np, dtype=data_in_dtype)
+    got = mm.accumulate_stats_mm(
+        jnp.asarray(data_np, dtype=data_in_dtype),
+        W_all,
+        c_all,
+        alpha_all,
+        mu_all,
+        beta_all,
+        rho_all,
+        gm,
+        log_det_sphere,
+        sw_in,
+        block_size,
+        estep_dtype=jnp.float32,
+    )
+
+    # Exact contract: matches explicit block-wise float32 E-step + float64 sum +
+    # float64 log_det_sphere offset across all fields.
+    data32 = jnp.asarray(data_np, dtype=jnp.float32)
+    sw32 = None if sw_np is None else jnp.asarray(sw_np, dtype=jnp.float32)
+    ldW32 = jax.vmap(compute_log_det_W)(W_all).astype(jnp.float32)
+    step = T if block_size is None else block_size
+    oracle = None
+    for start in range(0, T, step):
+        stop = min(start + step, T)
+        w_blk = None if sw32 is None else sw32[start:stop]
+        blk32 = mm.compute_chunk_stats_mm(
+            data32[:, start:stop],
+            W_all.astype(jnp.float32),
+            c_all.astype(jnp.float32),
+            alpha_all.astype(jnp.float32),
+            mu_all.astype(jnp.float32),
+            beta_all.astype(jnp.float32),
+            rho_all.astype(jnp.float32),
+            gm.astype(jnp.float32),
+            0.0,
+            w_blk,
+            log_det_W_all=ldW32,
+        )
+        blk = mm.MMChunkStats(
+            *(jnp.asarray(getattr(blk32, f), dtype=jnp.float64) for f in mm.MMChunkStats._fields)
+        )
+        oracle = blk if oracle is None else mm.add_stats_mm(oracle, blk)
+    oracle = oracle._replace(ll_sum=oracle.ll_sum + oracle.n_chunk * log_det_sphere)
+
+    smooth_fields = {
+        "gy_partial",
+        "sigma2_partial",
+        "data_sum",
+        "Nv",
+        "resp_sum",
+        "beta_denom_le2",
+        "ll_sum",
+        "n_chunk",
+    }
+    for field in mm.MMChunkStats._fields:
+        arr = np.asarray(getattr(got, field))
+        assert arr.dtype == np.float64, (
+            f"mixed MMChunkStats.{field} must be float64, got {arr.dtype}"
+        )
+        np.testing.assert_allclose(
+            arr,
+            np.asarray(getattr(oracle, field)),
+            rtol=1e-13,
+            atol=1e-13,
+            err_msg=f"mixed accumulate_stats_mm diverged from block-wise oracle in {field}",
+        )
+        if field in smooth_fields:
+            np.testing.assert_allclose(
+                arr,
+                np.asarray(getattr(ref64, field)),
+                rtol=1e-4,
+                atol=1e-4,
+                err_msg=f"mixed accumulate_stats_mm diverged from float64 in {field}",
+            )
+    assert float(np.asarray(got.n_chunk)) == float(np.asarray(ref64.n_chunk))
+
+
+@pytest.mark.parametrize(
+    ("num_models", "chunk_size", "do_reject"),
+    [
+        (1, None, False),
+        (1, 200, False),
+        (1, 200, True),
+        (2, None, False),
+        (2, 200, False),
+        (2, 200, True),
+    ],
+)
+def test_fit_mixed_precision_parity_with_float64(num_models, chunk_size, do_reject):
+    """dtype='mixed' returns float64 state and matches float64 fits across M=1/M>1."""
+    from jamica import Amica
+
+    rng = _rng(38)
+    X = rng.laplace(size=(4, 700))
+    if do_reject:
+        X[:, :15] += rng.standard_normal((4, 15)) * 50.0
+
+    common = {
+        "num_models": num_models,
+        "num_mix_comps": 3,
+        "max_iter": 15,
+        "do_newton": True,
+        "newt_start": 5,
+        "use_min_dll": False,
+        "use_grad_norm": False,
+        "chunk_size": chunk_size,
+        "do_reject": do_reject,
+        "rejstart": 2,
+        "rejint": 3,
+        "numrej": 2,
+        "rejsig": 3.0,
+    }
+    res64 = Amica(AmicaConfig(**common, dtype="float64"), random_state=0).fit(X)
+    res_mix = Amica(AmicaConfig(**common, dtype="mixed"), random_state=0).fit(X)
+
+    for attr in (
+        "unmixing_matrix_white_",
+        "mixing_matrix_white_",
+        "alpha_",
+        "mu_",
+        "rho_",
+        "sbeta_",
+        "c_",
+        "gm_",
+    ):
+        arr = np.asarray(getattr(res_mix, attr))
+        assert arr.dtype == np.float64, f"mixed result.{attr} should be float64, got {arr.dtype}"
+        assert np.all(np.isfinite(arr))
+
+    if num_models > 1:
+        assert res_mix.model_posteriors_ is not None
+        assert res_mix.model_posteriors_.dtype == np.float64
+
+    ll64 = float(res64.log_likelihood[-1])
+    ll_mix = float(res_mix.log_likelihood[-1])
+    assert abs(ll_mix - ll64) < 1e-4, f"final LL diverged: f64={ll64:.6f} mixed={ll_mix:.6f}"
+
+    W64 = np.asarray(res64.unmixing_matrix_white_)
+    W_mix = np.asarray(res_mix.unmixing_matrix_white_)
+    rel_err = float(np.max(np.abs(W_mix - W64)) / np.max(np.abs(W64)))
+    assert rel_err < 1e-3, f"W diverged from float64: rel_err={rel_err:.2e}"
+
+    if do_reject:
+        assert res64.sample_mask_ is not None and res_mix.sample_mask_ is not None
+        assert res64.n_rejected_ > 0 and res_mix.n_rejected_ > 0
+        rej64 = ~res64.sample_mask_
+        rej_mix = ~res_mix.sample_mask_
+        union = int(np.sum(rej64 | rej_mix))
+        assert union > 0
+        jaccard = float(np.sum(rej64 & rej_mix) / union)
+        assert jaccard >= 0.95, f"rejection mask Jaccard too low: {jaccard:.3f}"

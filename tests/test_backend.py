@@ -314,7 +314,7 @@ def test_backend_env_var_guards():
 
 
 def test_fit_float64_raises_when_x64_disabled_in_process(monkeypatch):
-    """In-process check that float64 fit raises RuntimeError when JAX x64 is off."""
+    """In-process check that float64 and mixed fits raise RuntimeError when JAX x64 is off."""
     import pytest
 
     from jamica import Amica, AmicaConfig
@@ -324,5 +324,6 @@ def test_fit_float64_raises_when_x64_disabled_in_process(monkeypatch):
 
     monkeypatch.setattr(type(backend.jax.config), "x64_enabled", property(lambda self: False))
     X = np.random.default_rng(0).standard_normal((3, 60))
-    with pytest.raises(RuntimeError, match="JAX_ENABLE_X64"):
-        Amica(AmicaConfig(dtype="float64", max_iter=1, chunk_size=None)).fit(X)
+    for dtype in ("float64", "mixed"):
+        with pytest.raises(RuntimeError, match="JAX_ENABLE_X64"):
+            Amica(AmicaConfig(dtype=dtype, max_iter=1, chunk_size=None)).fit(X)
