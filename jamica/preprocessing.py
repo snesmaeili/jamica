@@ -49,7 +49,6 @@ def compute_sphering_matrix(
     cov: jnp.ndarray,
     pcakeep: int | None = None,
     mineig: float = 1e-12,
-    do_approx: bool = True,
     sphere_type: str = "zca",
 ) -> tuple[jnp.ndarray, jnp.ndarray, int]:
     """Compute whitening/sphering matrix via eigendecomposition.
@@ -64,9 +63,9 @@ def compute_sphering_matrix(
     pcakeep : int, optional
         Number of components to keep. If None, keeps all above mineig.
     mineig : float
-        Minimum eigenvalue threshold. Default is 1e-12.
-    do_approx : bool
-        If True, use approximate sphering (orthogonal). Default is True.
+        Relative minimum eigenvalue threshold (scaled by the largest channel
+        variance / eigenvalue, so EEG in Volts and MEG in Tesla behave
+        consistently). Default is 1e-12.
     sphere_type : str
         Type of sphering: "pca" or "zca". Default is "zca".
 
@@ -87,8 +86,14 @@ def compute_sphering_matrix(
     # Ensure symmetric (Fortran uses DSYEV on symmetric covariance)
     cov_np = (cov_np + cov_np.T) / 2.0
 
-    # Guard against zero-variance channels (flat channels)
-    if np.any(np.diag(cov_np) <= mineig):
+    # Guard against zero-variance channels (flat channels) using a scale-aware
+    # threshold (departing from Fortran's absolute mineig comparison) so
+    # low-amplitude physical units (Volt EEG, Tesla MEG) are not falsely
+    # rejected while genuinely flat channels still raise.
+    diag = np.diag(cov_np)
+    max_diag = float(np.max(diag)) if diag.size > 0 else 0.0
+    diag_tol = mineig * max_diag if max_diag > 0.0 else 0.0
+    if np.any(diag <= diag_tol):
         raise ValueError(
             "Covariance matrix contains zero or near-zero variance channels. "
             "Please remove flat channels before fitting AMICA."
@@ -113,21 +118,22 @@ def compute_sphering_matrix(
     # Ensure positive eigenvalues
     eigenvalues = jnp.maximum(eigenvalues, 0.0)
 
-    # Determine number of components to keep
-    n_above_thresh = int(jnp.sum(eigenvalues > mineig))
+    # Determine number of components to keep using a scale-aware threshold
+    max_eig = float(jnp.max(eigenvalues)) if eigenvalues.size > 0 else 0.0
+    eff_mineig = mineig * max_eig if max_eig > 0.0 else mineig
+    n_above_thresh = int(jnp.sum(eigenvalues > eff_mineig))
 
     n_keep = n_above_thresh if pcakeep is None else min(pcakeep, n_above_thresh)
 
     if n_keep < 1:
-        raise ValueError(
-            f"No eigenvalues above threshold {mineig}. Max eigenvalue: {jnp.max(eigenvalues)}"
-        )
+        raise ValueError(f"No eigenvalues above threshold {eff_mineig}. Max eigenvalue: {max_eig}")
 
     # Compute sphering matrix following Fortran AMICA logic.
     eigenvalues_kept = np.asarray(eigenvalues[:n_keep])
     eigenvectors_kept = np.asarray(eigenvectors[:, :n_keep])
 
-    scaling = 1.0 / np.sqrt(np.maximum(eigenvalues_kept, mineig))
+    eig_floor = max(eff_mineig, np.finfo(np.float64).tiny)
+    scaling = 1.0 / np.sqrt(np.maximum(eigenvalues_kept, eig_floor))
 
     # Standard PCA Sphering: S = D^(-1/2) * V^T
     S_pca = np.diag(scaling) @ eigenvectors_kept.T
@@ -206,7 +212,6 @@ def preprocess_data(
     do_sphere: bool = True,
     pcakeep: int | None = None,
     mineig: float = 1e-12,
-    do_approx: bool = True,
     sphere_type: str = "pca",
     init_mean: np.ndarray | None = None,
     init_sphere: np.ndarray | None = None,
@@ -226,9 +231,7 @@ def preprocess_data(
     pcakeep : int or None
         Number of PCA components to keep. If None, uses all components above mineig.
     mineig : float
-        Minimum eigenvalue threshold for PCA.
-    do_approx : bool
-        Whether to use approximate sphering (discard small eigenvalues).
+        Relative minimum eigenvalue threshold for PCA.
     sphere_type : str
         Type of sphering: "pca" or "zca".
     init_mean : np.ndarray or None
@@ -273,7 +276,7 @@ def preprocess_data(
         if do_sphere:
             cov = compute_covariance(data, mean)
             _, eigenvalues, _ = compute_sphering_matrix(
-                cov, pcakeep, mineig, do_approx, sphere_type=sphere_type
+                cov, pcakeep=pcakeep, mineig=mineig, sphere_type=sphere_type
             )
             eigenvalues_kept = eigenvalues[:n_components]
         else:
@@ -284,7 +287,7 @@ def preprocess_data(
     elif do_sphere:
         cov = compute_covariance(data, mean)
         sphere, eigenvalues, n_components = compute_sphering_matrix(
-            cov, pcakeep=pcakeep, mineig=mineig, do_approx=do_approx, sphere_type=sphere_type
+            cov, pcakeep=pcakeep, mineig=mineig, sphere_type=sphere_type
         )
 
         desphere = compute_dewhitening_matrix(sphere, eigenvalues, n_components)

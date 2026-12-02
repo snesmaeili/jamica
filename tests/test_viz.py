@@ -171,3 +171,23 @@ def test_plot_component_metrics(monkeypatch):
     fig = viz.plot_component_metrics(res, data=data, picks=[0], show=False)
     assert isinstance(fig, plt.Figure)
     plt.close(fig)
+
+
+def test_viz_multimodel_and_data_scale(monkeypatch):
+    """All visualization functions support multi-model results and non-unit data_scale."""
+    monkeypatch.setattr(plt, "show", lambda: None)
+    rng = np.random.RandomState(42)
+    res = MockAmicaResult(n_comp=4, n_mix=3, n_models=2)
+    res.data_scale = 1e-3
+    data = rng.randn(4, 200) * 1e3
+
+    for fig in (
+        viz.plot_source_densities(res, data=data, show=False, model_idx=1),
+        viz.plot_mixture_weights(res, show=False, model_idx=1),
+        viz.plot_shape_parameters(res, show=False, model_idx=1),
+        viz.plot_parameter_summary(res, data=data, show=False, model_idx=1),
+        viz.plot_component_metrics(res, data=data, show=False, model_idx=1),
+        viz.plot_model_responsibilities(res, data=data, show=False),
+    ):
+        assert isinstance(fig, plt.Figure)
+        plt.close(fig)

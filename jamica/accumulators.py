@@ -39,11 +39,9 @@ class ChunkStats(NamedTuple):
     resp_sum: jnp.ndarray  # (n_mix, n_comp)   = sum(resp, axis=time) [for alpha]
 
     mu_numer: jnp.ndarray  # (n_mix, n_comp)   = sum(u*fp)
-    mu_denom_le2: jnp.ndarray  # (n_mix, n_comp)   = sum(u*fp / y_scaled)    [for rho <= 2.0]
-    mu_denom_gt2: jnp.ndarray  # (n_mix, n_comp)   = sum(u*fp * fp)          [for rho > 2.0]
+    mu_denom_le2: jnp.ndarray  # (n_mix, n_comp)   = sum(u*fp / y_scaled)
 
-    beta_denom_le2: jnp.ndarray  # (n_mix, n_comp)   = sum(u*fp * y_scaled)    [for rho <= 2.0]
-    beta_denom_gt2: jnp.ndarray  # (n_mix, n_comp)   = sum(u * |y_scaled|^rho) [for rho > 2.0]
+    beta_denom_le2: jnp.ndarray  # (n_mix, n_comp)   = sum(u*fp * y_scaled)
 
     rho_numer: jnp.ndarray  # (n_mix, n_comp)   = sum(u * |y|^rho * rho*log|y|)
 
@@ -82,7 +80,7 @@ def _chunk_stats_one_component(i, y_chunk, alpha, mu, beta, rho, sample_weight=N
     Returns
     -------
     stats : tuple
-        A tuple of 9 arrays, each with shape (n_mix,), representing the
+        A tuple of 7 arrays, each with shape (n_mix,), representing the
         accumulated sufficient statistics for component i.
     """
     y_i = y_chunk[i]  # (n_chunk,)
@@ -150,12 +148,10 @@ def _chunk_stats_one_component(i, y_chunk, alpha, mu, beta, rho, sample_weight=N
         mu_n = jnp.sum(ufp)
         safe_abs_y = jnp.maximum(abs_y, 1e-12)
         mu_d_le2 = b * jnp.sum(u * jnp.abs(fp) / safe_abs_y)
-        mu_d_gt2 = b * jnp.sum(ufp * fp)
 
         # beta numer/denom
         u_sum = jnp.sum(u)
         beta_d_le2 = jnp.sum(ufp * y_scaled)
-        beta_d_gt2 = jnp.sum(u * tmpy)  # tmpy is |y_scaled|^rho, computed above
 
         # rho numer (denom is u_sum)
         logab = r * log_abs
@@ -170,9 +166,7 @@ def _chunk_stats_one_component(i, y_chunk, alpha, mu, beta, rho, sample_weight=N
             u_sum,
             mu_n,
             mu_d_le2,
-            mu_d_gt2,
             beta_d_le2,
-            beta_d_gt2,
             rho_n,
             kappa_n,
             lambda_n,
@@ -180,9 +174,9 @@ def _chunk_stats_one_component(i, y_chunk, alpha, mu, beta, rho, sample_weight=N
         )
 
     outs = jax.vmap(per_mix)(jnp.arange(n_mix))
-    stats9 = outs[:9]  # tuple of 9 arrays, each (n_mix,)
-    g_i = jnp.sum(outs[9], axis=0)  # (n_chunk,) score for component i
-    return stats9, g_i, source_ll_i
+    stats7 = outs[:7]  # tuple of 7 arrays, each (n_mix,)
+    g_i = jnp.sum(outs[7], axis=0)  # (n_chunk,) score for component i
+    return stats7, g_i, source_ll_i
 
 
 @jax.jit
@@ -243,13 +237,11 @@ def compute_chunk_stats(
     # responsibilities used for the M-step stats, so the generalized-Gaussian
     # log-pdf is evaluated once per chunk (previously: compute_all_scores +
     # compute_source_loglikelihood each re-evaluated it).
-    stats9, g, source_ll_per_comp = jax.vmap(
+    stats7, g, source_ll_per_comp = jax.vmap(
         lambda i: _chunk_stats_one_component(i, y, alpha, mu, beta, rho, sample_weight)
     )(jnp.arange(n_comp))
-    # stats9: tuple of 9 arrays each (n_comp, n_mix) -> transpose to (n_mix, n_comp)
-    (u_sum, mu_n, mu_d_le2, mu_d_gt2, beta_d_le2, beta_d_gt2, rho_n, kappa_n, lambda_n) = [
-        a.T for a in stats9
-    ]
+    # stats7: tuple of 7 arrays each (n_comp, n_mix) -> transpose to (n_mix, n_comp)
+    (u_sum, mu_n, mu_d_le2, beta_d_le2, rho_n, kappa_n, lambda_n) = [a.T for a in stats7]
     # g: (n_comp, n_chunk) score; source_ll_per_comp: (n_comp, n_chunk)
 
     # Natural-gradient numerator (sum over time — NOT mean yet)
@@ -273,9 +265,7 @@ def compute_chunk_stats(
         resp_sum=u_sum,
         mu_numer=mu_n,
         mu_denom_le2=mu_d_le2,
-        mu_denom_gt2=mu_d_gt2,
         beta_denom_le2=beta_d_le2,
-        beta_denom_gt2=beta_d_gt2,
         rho_numer=rho_n,
         kappa_numer=kappa_n,
         lambda_numer=lambda_n,
@@ -312,9 +302,7 @@ def zero_stats(n_comp: int, n_mix: int, dtype=jnp.float64) -> ChunkStats:
         resp_sum=z_mc,
         mu_numer=z_mc,
         mu_denom_le2=z_mc,
-        mu_denom_gt2=z_mc,
         beta_denom_le2=z_mc,
-        beta_denom_gt2=z_mc,
         rho_numer=z_mc,
         kappa_numer=z_mc,
         lambda_numer=z_mc,

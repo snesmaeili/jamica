@@ -145,9 +145,11 @@ def _run(
     env["PYTHONPATH"] = str(checkout)
     env["JAX_ENABLE_X64"] = "1"
     if backend == "numpy":
-        env["AMICA_NO_JAX"] = "1"
+        env["JAMICA_NO_JAX"] = "1"
+        env["AMICA_NO_JAX"] = "1"  # for comparing against pre-0.4 baseline commits
         env.pop("JAX_PLATFORM_NAME", None)
     else:
+        env.pop("JAMICA_NO_JAX", None)
         env.pop("AMICA_NO_JAX", None)
         env["JAX_PLATFORM_NAME"] = "cpu"
     if (checkout / "jamica").is_dir():

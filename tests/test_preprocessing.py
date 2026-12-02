@@ -188,3 +188,31 @@ def test_apply_sphering_and_dewhitening():
     sphere_diag = np.array([[2.0, 0.0], [0.0, 3.0]])
     desphere = compute_dewhitening_matrix(sphere_diag, np.array([4.0, 9.0]), 2)
     np.testing.assert_allclose(np.asarray(desphere), [[0.5, 0.0], [0.0, 1 / 3]])
+
+
+@pytest.mark.parametrize("scale", [1e-5, 1e-13])
+def test_compute_sphering_matrix_physical_scales(scale):
+    """Scale-aware mineig accepts Volt EEG and Tesla MEG while rejecting flat channels."""
+    from jamica.preprocessing import compute_sphering_matrix
+
+    rng = np.random.default_rng(10)
+    data = rng.standard_normal((4, 3000)) * scale
+    cov = _cov(data)
+
+    sphere, eigs, n_comp = compute_sphering_matrix(cov)
+    assert n_comp == 4
+    cov_white = np.asarray(sphere) @ cov @ np.asarray(sphere).T
+    np.testing.assert_allclose(cov_white, np.eye(4), atol=1e-6)
+    assert np.all(np.asarray(eigs) > 0)
+
+    # Flat channel still raises at physical scales
+    data_flat = data.copy()
+    data_flat[1] = 0.0
+    with pytest.raises(ValueError, match="zero or near-zero variance channels"):
+        compute_sphering_matrix(_cov(data_flat))
+
+    # Rank-deficient channel (linear combination) is still dropped
+    data_rank3 = data.copy()
+    data_rank3[3] = data_rank3[0] + data_rank3[1]
+    _, _, n_comp_rank3 = compute_sphering_matrix(_cov(data_rank3))
+    assert n_comp_rank3 == 3

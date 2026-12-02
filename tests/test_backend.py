@@ -14,7 +14,7 @@ def test_has_jax_flag():
     with contextlib.suppress(Exception):
         import jax  # noqa: F401
 
-    # The flag should match the system (unless AMICA_NO_JAX was set before import)
+    # The flag should match the system (unless JAMICA_NO_JAX was set before import)
     assert isinstance(backend.HAS_JAX, bool)
 
 
@@ -223,3 +223,91 @@ def test_stub_lax_cond():
 
     res_f = stub.lax.cond(False, lambda x: x + 1, lambda x: x - 1, 10)
     assert res_f == 9
+
+
+def test_backend_env_var_guards():
+    """Verify JAMICA_NO_JAX, JAMICA_NO_XLA_FLAGS, and explicit JAX_ENABLE_X64=0."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "JAMICA_NO_JAX",
+            "JAMICA_XLA_SCHED",
+            "JAMICA_NO_XLA_FLAGS",
+            "JAMICA_NO_CACHE",
+            "XLA_FLAGS",
+            "JAX_PLATFORMS",
+            "JAX_ENABLE_X64",
+        }
+    }
+
+    probe = (
+        "import json, os, jamica.backend as b; "
+        "x64 = None if not b.HAS_JAX else bool(b.jax.config.x64_enabled); "
+        "res = {'has_jax': b.HAS_JAX, 'xla': os.environ.get('XLA_FLAGS', ''), 'x64': x64}; "
+        "print(json.dumps(res))"
+    )
+
+    # 1. JAMICA_NO_JAX=1 forces NumPy fallback without mutating XLA_FLAGS
+    out1 = json.loads(
+        subprocess.check_output(
+            [sys.executable, "-c", probe],
+            env={**base_env, "JAMICA_NO_JAX": "1"},
+            text=True,
+        )
+    )
+    assert out1["has_jax"] is False
+    assert out1["xla"] == ""
+
+    # 2. CPU platform + JAMICA_NO_XLA_FLAGS=1 + JAX_ENABLE_X64=0 leave XLA_FLAGS untouched,
+    #    respect caller's explicit float32 preference, fail loudly on float64 fits,
+    #    and succeed on float32 fits.
+    probe_x64 = "\n".join(
+        [
+            "import json, os, numpy as np, jamica.backend as b",
+            "from jamica import Amica, AmicaConfig",
+            "x64 = None if not b.HAS_JAX else bool(b.jax.config.x64_enabled)",
+            "f64_err = None",
+            "f32_ok = None",
+            "X = np.random.default_rng(0).standard_normal((3, 60))",
+            "if b.HAS_JAX:",
+            "    try:",
+            "        Amica(AmicaConfig(dtype='float64', max_iter=1, chunk_size=None)).fit(X)",
+            "    except RuntimeError as exc:",
+            "        f64_err = str(exc)",
+            "    res32 = Amica(AmicaConfig(dtype='float32', max_iter=1, chunk_size=None)).fit(X)",
+            "    f32_ok = bool(res32.unmixing_matrix_white_.shape == (3, 3))",
+            "res = {",
+            "    'has_jax': b.HAS_JAX,",
+            "    'xla': os.environ.get('XLA_FLAGS', ''),",
+            "    'x64': x64,",
+            "    'f64_err': f64_err,",
+            "    'f32_ok': f32_ok,",
+            "}",
+            "print(json.dumps(res))",
+        ]
+    )
+    out2 = json.loads(
+        subprocess.check_output(
+            [sys.executable, "-c", probe_x64],
+            env={
+                **base_env,
+                "JAX_PLATFORMS": "cpu",
+                "JAMICA_NO_XLA_FLAGS": "1",
+                "JAX_ENABLE_X64": "0",
+                "JAMICA_NO_CACHE": "1",
+            },
+            text=True,
+        )
+    )
+    assert out2["xla"] == ""
+    if out2["has_jax"]:
+        assert out2["x64"] is False
+        assert out2["f64_err"] is not None and "JAX_ENABLE_X64" in out2["f64_err"]
+        assert out2["f32_ok"] is True

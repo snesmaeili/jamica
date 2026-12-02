@@ -52,7 +52,6 @@ def test_preprocessed_single_model_contract(monkeypatch):
     assert config.num_models == 1
     assert config.do_mean is False
     assert config.do_sphere is False
-    assert config.do_pca is False
     assert config.pcakeep is None
     assert config.update_c is False
     assert config.dtype == "float64"
@@ -90,7 +89,6 @@ def test_scaled_operator_matches_solver_transform():
         dtype="float64",
         do_sphere=False,
         do_mean=False,
-        do_pca=False,
         pcakeep=None,
         update_c=False,
         do_newton=False,
