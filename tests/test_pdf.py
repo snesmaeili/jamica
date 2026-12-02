@@ -99,6 +99,27 @@ def test_compute_responsibilities():
     assert np.all(np.asarray(resp) > 0)
 
 
+def test_compute_responsibilities_with_loglik():
+    """Fused helper matches compute_responsibilities and log_generalized_gaussian_mixture."""
+    from jamica.backend import jnp
+
+    rng = np.random.RandomState(42)
+    y = rng.randn(500)
+    n_mix = 3
+    alpha = np.array([0.2, 0.5, 0.3])
+    mu = rng.randn(n_mix)
+    beta = rng.rand(n_mix) + 0.5
+    rho = np.full(n_mix, 1.5)
+
+    args = tuple(jnp.asarray(arr) for arr in (y, alpha, mu, beta, rho))
+    resp, ll = pdf.compute_responsibilities_with_loglik(*args)
+    expected_resp = pdf.compute_responsibilities(*args)
+    expected_ll = pdf.log_generalized_gaussian_mixture(*args)
+
+    np.testing.assert_allclose(np.asarray(resp), np.asarray(expected_resp), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(ll), np.asarray(expected_ll), rtol=1e-12, atol=1e-12)
+
+
 def test_score_functions():
     from jamica.backend import jnp
 
@@ -145,3 +166,20 @@ def test_compute_all_scores_and_likelihood():
     )
     assert np.asarray(ll_all).shape == (n_samp,)
     assert np.all(np.isfinite(np.asarray(ll_all)))
+
+
+def test_compute_source_loglikelihood_single_mixture():
+    """Single-mixture source log-likelihood equals the sum of component log-PDFs."""
+    from jamica.backend import jnp
+
+    y, alpha, mu, beta, rho = _make_mock_inputs(n_comp=4, n_mix=1, n_samp=200)
+    ll = np.asarray(
+        pdf.compute_source_loglikelihood(
+            jnp.asarray(y), jnp.asarray(alpha), jnp.asarray(mu), jnp.asarray(beta), jnp.asarray(rho)
+        )
+    )
+    expected = sum(
+        np.asarray(pdf.log_generalized_gaussian(jnp.asarray(y[c]), mu[0, c], beta[0, c], rho[0, c]))
+        for c in range(4)
+    )
+    np.testing.assert_allclose(ll, expected, rtol=1e-12, atol=1e-12)

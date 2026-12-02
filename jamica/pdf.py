@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ._ggd import ggd_source_loglik
 from .backend import HAS_JAX, jax, jnp
 
 if HAS_JAX:
@@ -378,12 +379,4 @@ def compute_source_loglikelihood(
         Sum of log-likelihoods across components.
     """
 
-    def component_loglik(y_c, alpha_c, mu_c, beta_c, rho_c):
-        return log_generalized_gaussian_mixture(y_c, alpha_c, mu_c, beta_c, rho_c)
-
-    # Vectorize over components.
-    # y is (n_comp, n_samples) -> axis 0
-    # others are (n_mix, n_comp) -> axis 1
-    log_liks = jax.vmap(component_loglik, in_axes=(0, 1, 1, 1, 1))(y, alpha, mu, beta, rho)
-
-    return jnp.sum(log_liks, axis=0)
+    return ggd_source_loglik(y, alpha, mu, beta, rho)

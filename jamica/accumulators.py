@@ -16,11 +16,12 @@ the M-step.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import NamedTuple
 
+from ._ggd import fused_component_estep
 from .backend import HAS_JAX, jax, jnp
 from .likelihood import compute_log_det_W
-from .pdf import compute_responsibilities_with_loglik
 
 
 class ChunkStats(NamedTuple):
@@ -52,134 +53,7 @@ class ChunkStats(NamedTuple):
     n_chunk: jnp.ndarray  # scalar            = y_chunk.shape[1]
 
 
-@jax.jit
-def _chunk_stats_one_component(i, y_chunk, alpha, mu, beta, rho, sample_weight=None):
-    """Compute per-component partial stats for one chunk.
-
-    The outer caller vmaps this over components. ``sample_weight`` (an optional
-    ``(n_chunk,)`` 0/1 vector) implements likelihood-based sample rejection by
-    zero-weighting rejected samples in every M-step sum; it is ``None`` on the
-    validated no-rejection path, so that branch is removed at trace time and the
-    resulting graph is byte-identical to the original.
-
-    Parameters
-    ----------
-    i : int or jnp.ndarray
-        Component index.
-    y_chunk : jnp.ndarray, shape (n_comp, n_chunk)
-        Source activations for the current chunk.
-    alpha : jnp.ndarray, shape (n_mix, n_comp)
-        Mixture weights.
-    mu : jnp.ndarray, shape (n_mix, n_comp)
-        Mixture centers.
-    beta : jnp.ndarray, shape (n_mix, n_comp)
-        Mixture scales.
-    rho : jnp.ndarray, shape (n_mix, n_comp)
-        Mixture shape parameters.
-
-    Returns
-    -------
-    stats : tuple
-        A tuple of 7 arrays, each with shape (n_mix,), representing the
-        accumulated sufficient statistics for component i.
-    """
-    y_i = y_chunk[i]  # (n_chunk,)
-    alpha_i = alpha[:, i]  # (n_mix,)
-    mu_i = mu[:, i]
-    beta_i = beta[:, i]
-    rho_i = rho[:, i]
-
-    # Single fused pass: responsibilities (n_mix, n_chunk) AND the per-sample
-    # source log-likelihood (n_chunk,). The score g and the LL are derived from
-    # these same quantities below, so this component is touched exactly once per
-    # chunk per iteration (was: 1 pass here + 1 in compute_all_scores + 1 in
-    # compute_source_loglikelihood).
-    resp, source_ll_i = compute_responsibilities_with_loglik(y_i, alpha_i, mu_i, beta_i, rho_i)
-
-    n_mix = alpha_i.shape[0]
-
-    def per_mix(j):
-        # Weighting the responsibility once propagates the good-mask to every
-        # downstream M-step numerator/denominator (all derive from u).
-        u = resp[j] if sample_weight is None else resp[j] * sample_weight  # (n_chunk,)
-        m = mu_i[j]
-        b = beta_i[j]
-        r = rho_i[j]
-
-        y_scaled = b * (y_i - m)  # (n_chunk,)
-        abs_y = jnp.abs(y_scaled)
-        sign_y = jnp.where(y_scaled >= 0.0, 1.0, -1.0)
-
-        # One logarithm serves every power of |y_scaled| this function needs.
-        # Written out, the three quantities below were previously
-        # power(abs_y, r-1), power(abs_y, r) and exp(r*log_abs) -- that is three
-        # logarithms and three exponentials for two distinct results, since
-        # power(x, k) is itself exp(k*log(x)) and the third is algebraically the
-        # second. Sharing the logarithm leaves one log and two exp.
-        #
-        # This is the hot loop: it runs per mixture component per chunk per
-        # iteration, and the CPU path is limited by transcendental throughput
-        # rather than by BLAS or bandwidth (jamica/benchmark/profile_cpu.py).
-        #
-        # exp(k*log(max(|y|,tiny))) reproduces power(|y|, k) on the edge case
-        # too: at |y| exactly zero and rho = 1 (the Laplacian floor, minrho),
-        # k = 0 gives exp(0) = 1, matching 0**0 = 1. Dividing tmpy by |y| to get
-        # the r-1 power would give 0 there instead, which is why that shortcut
-        # is not taken.
-        # The floor must be representable in the working dtype: a literal 1e-300
-        # underflows to 0.0 in float32, so log_abs becomes -inf and (r-1)*log_abs
-        # is 0*-inf = NaN at rho=1 (and tmpy*logab NaNs likewise). finfo.tiny is
-        # the smallest normal in the array's dtype, keeping log_abs finite in both
-        # float32 and float64. In float64 this is ~2.2e-308 vs the old 1e-300, a
-        # difference that can only matter for |y| < 1e-300, which no real fit hits.
-        safe_abs = jnp.maximum(abs_y, jnp.finfo(abs_y.dtype).tiny)
-        log_abs = jnp.log(safe_abs)
-        tmpy = jnp.exp(r * log_abs)  # |y_scaled|^rho
-        fp = r * sign_y * jnp.exp((r - 1.0) * log_abs)
-
-        ufp = u * fp
-
-        # Score contribution of this mixture to component i:
-        #   g_i = Σ_j β_j · u_j · fp_j  (matches compute_weighted_score exactly)
-        g_contrib = b * ufp  # (n_chunk,)
-
-        # mu numer/denom: fp / y_scaled = |fp| / |y_scaled| >= 0 everywhere;
-        # clamping |y_scaled| avoids flipping the sign for -1e-12 < y_scaled < 0.
-        mu_n = jnp.sum(ufp)
-        safe_abs_y = jnp.maximum(abs_y, 1e-12)
-        mu_d_le2 = b * jnp.sum(u * jnp.abs(fp) / safe_abs_y)
-
-        # beta numer/denom
-        u_sum = jnp.sum(u)
-        beta_d_le2 = jnp.sum(ufp * y_scaled)
-
-        # rho numer (denom is u_sum)
-        logab = r * log_abs
-        rho_n = jnp.sum(u * tmpy * logab)
-
-        # Newton accumulators
-        kappa_n = jnp.sum(ufp * fp)
-        lambda_tmp = fp * y_scaled - 1.0
-        lambda_n = jnp.sum(u * lambda_tmp * lambda_tmp)
-
-        return (
-            u_sum,
-            mu_n,
-            mu_d_le2,
-            beta_d_le2,
-            rho_n,
-            kappa_n,
-            lambda_n,
-            g_contrib,
-        )
-
-    outs = jax.vmap(per_mix)(jnp.arange(n_mix))
-    stats7 = outs[:7]  # tuple of 7 arrays, each (n_mix,)
-    g_i = jnp.sum(outs[7], axis=0)  # (n_chunk,) score for component i
-    return stats7, g_i, source_ll_i
-
-
-@jax.jit
+@partial(jax.jit, static_argnames=("rho_mode", "compute_rho"))
 def compute_chunk_stats(
     data_chunk: jnp.ndarray,
     W: jnp.ndarray,
@@ -189,6 +63,9 @@ def compute_chunk_stats(
     rho: jnp.ndarray,
     log_det_sphere: float,
     sample_weight: jnp.ndarray | None = None,
+    *,
+    rho_mode: str = "general",
+    compute_rho: bool = True,
 ) -> ChunkStats:
     """Compute all sufficient statistics for one time-chunk.
 
@@ -208,13 +85,18 @@ def compute_chunk_stats(
         Mixture shape parameters.
     log_det_sphere : float
         Log determinant of the sphering matrix, added to per-sample LL.
+    sample_weight : jnp.ndarray or None, shape (n_chunk,)
+        Optional 0/1 mask for likelihood-based sample rejection.
+    rho_mode : {"general", "laplace", "gaussian"}, default="general"
+        Static shape specialization when ``rho`` is fixed.
+    compute_rho : bool, default=True
+        Whether to accumulate ``rho_numer``.
 
     Returns
     -------
     stats : ChunkStats
         Sufficient statistics with all partial sums (not divided by n).
     """
-    n_comp = W.shape[0]
     n_chunk = data_chunk.shape[1]
 
     # Sources
@@ -232,17 +114,23 @@ def compute_chunk_stats(
         sigma2_partial = jnp.sum(sample_weight * y * y, axis=1)  # (n_comp,)
         data_sum = jnp.sum(sample_weight * data_chunk, axis=1)
 
-    # Single fused E-step pass: per-component (M-step stats, score g_i, source LL).
-    # The score and the source log-likelihood are derived from the SAME
-    # responsibilities used for the M-step stats, so the generalized-Gaussian
-    # log-pdf is evaluated once per chunk (previously: compute_all_scores +
-    # compute_source_loglikelihood each re-evaluated it).
-    stats7, g, source_ll_per_comp = jax.vmap(
-        lambda i: _chunk_stats_one_component(i, y, alpha, mu, beta, rho, sample_weight)
-    )(jnp.arange(n_comp))
-    # stats7: tuple of 7 arrays each (n_comp, n_mix) -> transpose to (n_mix, n_comp)
-    (u_sum, mu_n, mu_d_le2, beta_d_le2, rho_n, kappa_n, lambda_n) = [a.T for a in stats7]
-    # g: (n_comp, n_chunk) score; source_ll_per_comp: (n_comp, n_chunk)
+    # Single fused vectorized E-step pass over (n_comp, n_mix, n_chunk):
+    # derives responsibilities, source LL, score g, and all 7 M-step stats
+    # from one shared evaluation of |y_scaled|^rho.
+    (
+        (u_sum, mu_n, mu_d_le2, beta_d_le2, rho_n, kappa_n, lambda_n),
+        g,
+        source_ll_per_comp,
+    ) = fused_component_estep(
+        y,
+        alpha,
+        mu,
+        beta,
+        rho,
+        sample_weight,
+        rho_mode=rho_mode,
+        compute_rho=compute_rho,
+    )
 
     # Natural-gradient numerator (sum over time — NOT mean yet)
     gy_partial = jnp.dot(g, y.T)  # (n_comp, n_comp)
@@ -340,6 +228,9 @@ def accumulate_stats(
     log_det_sphere: float,
     sample_weight: jnp.ndarray | None = None,
     block_size: int | None = None,
+    *,
+    rho_mode: str = "general",
+    compute_rho: bool = True,
 ) -> ChunkStats:
     """Accumulate the E-step statistics, optionally blocking the time axis.
 
@@ -372,6 +263,10 @@ def accumulate_stats(
         Per-component offset subtracted from the data before the E-step.
     block_size : int or None
         Samples per block. None or >= n_samples means a single unblocked pass.
+    rho_mode : {"general", "laplace", "gaussian"}, default="general"
+        Static shape specialization when ``rho`` is fixed.
+    compute_rho : bool, default=True
+        Whether to accumulate ``rho_numer``.
 
     Returns
     -------
@@ -383,7 +278,16 @@ def accumulate_stats(
 
     if block_size is None or block_size >= n_samples:
         return compute_chunk_stats(
-            data_white - c[:, None], W, alpha, mu, beta, rho, log_det_sphere, sample_weight
+            data_white - c[:, None],
+            W,
+            alpha,
+            mu,
+            beta,
+            rho,
+            log_det_sphere,
+            sample_weight,
+            rho_mode=rho_mode,
+            compute_rho=compute_rho,
         )
 
     # Under JAX the block offset is a traced value inside fori_loop, so the
@@ -403,7 +307,18 @@ def accumulate_stats(
     def block_stats(start, size):
         chunk = _cols(data_white, start, size) - c[:, None]
         w = None if sample_weight is None else _elems(sample_weight, start, size)
-        return compute_chunk_stats(chunk, W, alpha, mu, beta, rho, log_det_sphere, w)
+        return compute_chunk_stats(
+            chunk,
+            W,
+            alpha,
+            mu,
+            beta,
+            rho,
+            log_det_sphere,
+            w,
+            rho_mode=rho_mode,
+            compute_rho=compute_rho,
+        )
 
     n_full = n_samples // block_size
     tail = n_samples - n_full * block_size
