@@ -126,7 +126,7 @@ def _compute_pca(data, n_components):
 
 def fit_ica(
     inst,
-    n_components: int | None = None,
+    n_components: int | float | None = None,
     max_iter: int = 2000,
     num_mix: int = 3,
     random_state: int | None = None,
@@ -135,7 +135,7 @@ def fit_ica(
     flat=None,
     decim=None,
     fit_params: dict | None = None,
-    reject_by_annotation: bool = True,
+    reject_by_annotation: bool | str | None = True,
     verbose=None,
 ):
     """Fit ICA using AMICA on MNE Raw or Epochs data.
@@ -148,11 +148,13 @@ def fit_ica(
     ----------
     inst : mne.io.Raw | mne.Epochs
         MNE data object.
-    n_components : int | None
+    n_components : int | float | None
         Number of PCA components to fit. ``None`` (default) uses the estimated
         numerical rank of the data, which is one less than the channel count for
         average-referenced EEG and lower still after channel interpolation; a
-        ``RuntimeWarning`` reports the value chosen. An explicit value is never
+        ``RuntimeWarning`` reports the value chosen. A ``float`` strictly in
+        ``(0, 1)`` selects the smallest number of PCA components explaining at
+        least that fraction of cumulative variance. An explicit integer is never
         silently reduced: exceeding the number of selected channels, or exceeding
         the estimated rank, raises ``ValueError``.
     max_iter : int
@@ -162,23 +164,27 @@ def fit_ica(
     random_state : int | None
         Random seed.
     picks : str | array-like | None
-        Channels to use for ICA.
+        Channels to use for ICA (channel type, channel name(s), integer
+        indices, boolean mask, or ``None`` for all EEG/MEG data channels).
     reject : dict | None
         MNE-style **epoch amplitude** rejection (e.g. ``dict(eeg=100e-6)``): whole
-        fixed-length epochs exceeding the threshold are dropped *before* fitting.
+        fixed-length epochs (for ``Raw``) or bad epochs (for ``Epochs``)
+        exceeding the threshold are dropped *before* fitting.
         Distinct from AMICA's likelihood-based sample rejection (see Notes).
     flat : dict | None
-        Flat channel rejection parameters.
+        Flat channel rejection parameters (applied to both ``Raw`` and ``Epochs``).
     decim : int | None
-        Decimation factor.
+        Increment for selecting every ``decim``-th sample (strided slicing,
+        matching ``mne.preprocessing.ICA.fit``).
     fit_params : dict | None
         Additional parameters forwarded to :class:`~jamica.config.AmicaConfig`,
         e.g. ``dict(do_reject=True, rejsig=3.0)`` to enable AMICA's per-sample
         likelihood rejection (see Notes).
-    reject_by_annotation : bool
+    reject_by_annotation : bool | str | None
         Whether to omit bad segments from the data before fitting. If ``True``
-        (default), annotated segments whose description begins with ``'bad'`` are
-        omitted. If ``False``, no rejection based on annotations is performed.
+        (default) or ``'omit'``, annotated segments whose description begins with
+        ``'bad'`` are omitted. If ``False`` or ``None``, no rejection based on
+        annotations is performed.
 
         Has no effect if ``inst`` is not a :class:`mne.io.Raw` object.
     verbose : bool | None
@@ -406,6 +412,7 @@ class _MnePrep:
         "pca_mean",
         "picks_idx",
         "pre_whitener",
+        "valid_sample_mask",
     )
 
     def __init__(
@@ -421,6 +428,7 @@ class _MnePrep:
         n_samples,
         fit_sample_mask=None,
         decim=None,
+        valid_sample_mask=None,
     ):
         self.data_for_amica = data_for_amica
         self.pre_whitener = pre_whitener
@@ -433,6 +441,7 @@ class _MnePrep:
         self.n_samples = n_samples
         self.fit_sample_mask = fit_sample_mask
         self.decim = decim
+        self.valid_sample_mask = fit_sample_mask if valid_sample_mask is None else valid_sample_mask
 
     def project(self, data):
         """Apply the fitted pre-whitening/PCA/scaling to new sensor-space data.
@@ -450,6 +459,65 @@ class _MnePrep:
         data_pre = np.asarray(data, dtype=np.float64) / self.pre_whitener
         centered = data_pre - self.pca_mean[:, None]
         return (self.pca_components[: self.n_comp] @ centered) / self.comp_stds
+
+
+def _resolve_picks(info, picks) -> np.ndarray:
+    """Resolve MNE-style ``picks`` to a 1D integer index array."""
+    import mne
+
+    ch_names = list(info["ch_names"])
+    if picks is None:
+        # Default: all data channels (eeg, meg, etc.) excluding bads — same as MNE ICA
+        picks_idx = np.asarray(
+            mne.pick_types(info, meg=True, eeg=True, ref_meg=False, exclude="bads"),
+            dtype=int,
+        )
+    elif isinstance(picks, str):
+        if picks in ch_names:
+            picks_idx = np.array([ch_names.index(picks)], dtype=int)
+        else:
+            picks_idx = np.asarray(mne.pick_types(info, **{picks: True}, exclude="bads"), dtype=int)
+    else:
+        picks_list = list(picks)
+        if picks_list and all(isinstance(p, str) for p in picks_list):
+            ch_set = set(ch_names)
+            if all(p in ch_set for p in picks_list):
+                picks_idx = np.array([ch_names.index(p) for p in picks_list], dtype=int)
+            elif any(p in ch_set for p in picks_list):
+                missing = [p for p in picks_list if p not in ch_set]
+                raise ValueError(f"Channel(s) not found in info: {missing}")
+            else:
+                try:
+                    picks_idx = np.asarray(
+                        mne.pick_types(info, **dict.fromkeys(picks_list, True), exclude="bads"),
+                        dtype=int,
+                    )
+                except TypeError as err:
+                    raise ValueError(
+                        f"Unknown channel name(s) or type(s) in picks: {picks_list}"
+                    ) from err
+        else:
+            arr = np.asarray(picks)
+            picks_idx = np.flatnonzero(arr) if arr.dtype == bool else np.asarray(arr, dtype=int)
+
+    if picks_idx.size < 2:
+        raise ValueError(
+            f"ICA needs at least 2 selected channels, got {picks_idx.size} from picks={picks!r}."
+        )
+    return picks_idx
+
+
+def _normalize_reject_by_annotation(reject_by_annotation) -> bool:
+    """Normalize MNE-style ``reject_by_annotation`` (bool | 'omit' | None)."""
+    if isinstance(reject_by_annotation, bool):
+        return reject_by_annotation
+    if reject_by_annotation is None:
+        return False
+    if reject_by_annotation == "omit":
+        return True
+    raise ValueError(
+        f"reject_by_annotation must be True, False, None, or 'omit', got {reject_by_annotation!r}."
+    )
 
 
 def _prepare_mne_input(
@@ -474,19 +542,21 @@ def _prepare_mne_input(
         ``mne.preprocessing.ICA``.
     """
     import mne
-
-    # Resolve picks using public MNE API
-    if picks is None:
-        # Default: all data channels (eeg, meg, etc.) excluding bads — same as MNE ICA
-        picks_idx = mne.pick_types(inst.info, meg=True, eeg=True, ref_meg=False, exclude="bads")
-    elif isinstance(picks, str):
-        picks_idx = mne.pick_types(inst.info, **{picks: True}, exclude="bads")
-    else:
-        picks_idx = np.asarray(picks, dtype=int)
-
-    # Extract data, applying reject/flat if provided for Raw
+    from mne.epochs import BaseEpochs as _BaseEpochs
     from mne.io import BaseRaw as _BaseRaw
 
+    rba = _normalize_reject_by_annotation(reject_by_annotation)
+
+    if decim is not None:
+        if isinstance(decim, bool) or not isinstance(decim, (int, np.integer)) or int(decim) < 1:
+            raise ValueError(f"decim must be a positive integer or None, got {decim!r}.")
+        decim = int(decim)
+    step = decim if (decim is not None and decim > 1) else 1
+
+    picks_idx = _resolve_picks(inst.info, picks)
+
+    # Extract data, applying reject/flat/reject_by_annotation and MNE-style
+    # strided decimation (no FIR filtering across epoch or BAD-span cuts).
     if isinstance(inst, _BaseRaw) and (reject is not None or flat is not None):
         # Create fixed-length epochs to apply rejection (matches MNE ICA behavior)
         events = mne.make_fixed_length_events(inst, duration=1.0)
@@ -499,13 +569,16 @@ def _prepare_mne_input(
             reject=reject,
             flat=flat,
             baseline=None,
-            reject_by_annotation=reject_by_annotation,
+            reject_by_annotation=rba,
             preload=True,
             verbose=verbose,
         )
-        raw_data = np.concatenate(epochs.get_data(), axis=-1)
-        # picks_idx already applied inside Epochs
-        raw_data = raw_data.reshape(len(picks_idx), -1) if raw_data.ndim == 3 else raw_data
+        if isinstance(epochs, _BaseEpochs) and len(epochs) == 0:
+            raise ValueError("All epochs were dropped by reject/flat criteria.")
+        ep_data = epochs.get_data()
+        if step > 1:
+            ep_data = ep_data[:, :, ::step] if ep_data.ndim == 3 else ep_data[:, ::step]
+        raw_data = np.concatenate(ep_data, axis=-1) if ep_data.ndim == 3 else ep_data
 
         # Record which points of the ORIGINAL timeline entered the fit. Epoching
         # excludes two disjoint sets: epochs dropped by reject/flat, and any tail
@@ -518,65 +591,104 @@ def _prepare_mne_input(
         if n_orig is None:
             # No timeline exposed (e.g. a lightweight test double). Claim no
             # exclusions rather than guess at a grid we cannot see.
-            fit_sample_mask = np.ones(raw_data.shape[1], dtype=bool)
+            valid_sample_mask = np.ones(raw_data.shape[1], dtype=bool)
+            fit_sample_mask = valid_sample_mask.copy()
         else:
+            valid_sample_mask = np.zeros(int(n_orig), dtype=bool)
             fit_sample_mask = np.zeros(int(n_orig), dtype=bool)
             epoch_len = len(epochs.times)
             first_samp = int(getattr(inst, "first_samp", 0) or 0)
             for onset in events[np.asarray(epochs.selection, dtype=int), 0]:
                 start = int(onset) - first_samp
-                fit_sample_mask[start : start + epoch_len] = True
-    elif isinstance(inst, _BaseRaw) and reject_by_annotation:
+                valid_sample_mask[start : start + epoch_len] = True
+                fit_sample_mask[start : start + epoch_len : step] = True
+    elif isinstance(inst, _BaseRaw) and rba:
         raw_data = inst.get_data(picks_idx, reject_by_annotation="omit")
-        fit_sample_mask = ~np.isnan(inst.get_data(picks_idx[:1], reject_by_annotation="NaN")[0])
+        if raw_data.shape[1] == 0:
+            raise ValueError("All samples were excluded by BAD annotations.")
+        valid_sample_mask = ~np.isnan(inst.get_data(picks_idx[:1], reject_by_annotation="NaN")[0])
+        if step > 1:
+            raw_data = raw_data[:, ::step]
+            fit_sample_mask = np.zeros_like(valid_sample_mask, dtype=bool)
+            fit_sample_mask[np.flatnonzero(valid_sample_mask)[::step]] = True
+        else:
+            fit_sample_mask = valid_sample_mask.copy()
+    elif isinstance(inst, _BaseRaw):
+        raw_data = inst.get_data(picks_idx)
+        valid_sample_mask = np.ones(raw_data.shape[1], dtype=bool)
+        if step > 1:
+            raw_data = raw_data[:, ::step]
+            fit_sample_mask = np.zeros_like(valid_sample_mask, dtype=bool)
+            fit_sample_mask[::step] = True
+        else:
+            fit_sample_mask = valid_sample_mask.copy()
+    elif isinstance(inst, _BaseEpochs):
+        if reject is not None or flat is not None:
+            epochs_clean = inst.copy().drop_bad(reject=reject, flat=flat, verbose=verbose)
+            if len(epochs_clean) == 0:
+                raise ValueError("All epochs were dropped by reject/flat criteria.")
+            ep_data = epochs_clean.get_data()[:, picks_idx, :]
+            n_ep_orig = len(inst)
+            n_ep_times = ep_data.shape[2]
+            kept_sel = set(np.asarray(epochs_clean.selection, dtype=int).tolist())
+            kept_ep = np.array(
+                [int(s) in kept_sel for s in np.asarray(inst.selection, dtype=int)],
+                dtype=bool,
+            )
+            valid_sample_mask = np.broadcast_to(kept_ep[:, None], (n_ep_orig, n_ep_times)).copy()
+        else:
+            ep_data = inst.get_data()[:, picks_idx, :]
+            valid_sample_mask = np.ones((ep_data.shape[0], ep_data.shape[2]), dtype=bool)
+        if step > 1:
+            ep_data = ep_data[:, :, ::step]
+            fit_sample_mask = np.zeros_like(valid_sample_mask, dtype=bool)
+            fit_sample_mask[:, ::step] = valid_sample_mask[:, ::step]
+        else:
+            fit_sample_mask = valid_sample_mask.copy()
+        raw_data = np.concatenate(ep_data, axis=-1)
     else:
-        raw_data = _extract_data(inst, picks_idx)
-        fit_sample_mask = np.ones(raw_data.shape[1], dtype=bool)
+        raise TypeError(f"inst must be Raw or Epochs, got {type(inst)}")
 
     n_channels, n_samples = raw_data.shape
 
-    # Resolve n_components
-    if n_components is None:
-        n_comp = n_channels
-    else:
-        if n_components > n_channels:
+    # Validate n_components upfront before running SVD
+    if isinstance(n_components, bool):
+        raise TypeError("n_components must be an int, float in (0, 1), or None, not bool.")
+    is_float_nc = isinstance(n_components, (float, np.floating))
+    n_comp_req: int | None = None
+    if is_float_nc:
+        if not 0.0 < float(n_components) < 1.0:
             raise ValueError(
-                f"n_components={n_components} exceeds the number of selected channels "
+                f"float n_components must be strictly between 0 and 1, got {n_components}."
+            )
+    elif n_components is not None:
+        n_comp_req = int(n_components)
+        if n_comp_req > n_channels:
+            raise ValueError(
+                f"n_components={n_comp_req} exceeds the number of selected channels "
                 f"({n_channels}). Pass n_components<={n_channels}."
             )
-        if n_components < 2:
+        if n_comp_req < 2:
             # Validate the lower bound here so 0 and negative values fail with a clear
             # message rather than an IndexError on an empty array or a negative slice,
             # and so n_components=1 is not misreported as a rank-1 dataset.
             raise ValueError(
-                f"n_components={n_components} is invalid; ICA needs at least 2 components."
+                f"n_components={n_comp_req} is invalid; ICA needs at least 2 components."
             )
-        n_comp = n_components
-
-    # Decimation
-    if decim is not None and decim > 1:
-        import scipy.signal
-
-        logger.info("Decimating data by factor %d using FIR anti-aliasing filter.", decim)
-        raw_data = scipy.signal.decimate(raw_data, decim, axis=-1, ftype="fir")
-        n_samples = raw_data.shape[1]
 
     # Step 1: Pre-whiten (per-channel-type std normalization)
     pre_whitener = _compute_pre_whitener(raw_data, inst.info, picks_idx)
     data_pre = raw_data / pre_whitener
 
     # Step 2: PCA
-    pca_components, pca_mean, pca_explained_variance = _compute_pca(data_pre, n_comp)
+    pca_components, pca_mean, pca_explained_variance = _compute_pca(data_pre, n_channels)
 
-    # Step 3: Project to PCA space (truncated to n_components)
+    # Step 3: Project to full PCA space and determine numerical rank
     data_centered = data_pre - pca_mean[:, None]
-    pca_data = pca_components[:n_comp] @ data_centered
-    # pca_data shape: (n_comp, n_samples)
+    pca_data_full = pca_components @ data_centered
+    comp_stds_full = np.std(pca_data_full, axis=1, keepdims=True)
 
-    # Normalize to unit variance per component to stabilize AMICA's gradient.
-    comp_stds = np.std(pca_data, axis=1, keepdims=True)
-
-    # Drop rank-deficient PCA directions before the division below. Average-referenced
+    # Drop rank-deficient PCA directions before dividing by comp_stds. Average-referenced
     # EEG has rank n_channels - 1, so its trailing direction carries only numerical
     # noise (std ~1e-16). Dividing by that std inflates the corresponding column of W
     # by ~1e16; np.linalg.pinv then uses a cutoff of rcond * sigma_max that exceeds
@@ -589,8 +701,8 @@ def _prepare_mne_input(
     # np.linalg.matrix_rank): sigma_max * max(matrix shape) * eps. A looser
     # threshold would discard genuine low-variance components; a tighter one would
     # leave the ill-conditioned column in place.
-    stds_flat = comp_stds.ravel()
-    rank_tol = stds_flat[0] * max(data_centered.shape) * np.finfo(pca_data.dtype).eps
+    stds_flat = comp_stds_full.ravel()
+    rank_tol = stds_flat[0] * max(data_centered.shape) * np.finfo(pca_data_full.dtype).eps
     n_keep = int(np.count_nonzero(stds_flat > rank_tol))  # SVD order makes this a prefix
 
     if n_keep < 2:
@@ -598,27 +710,44 @@ def _prepare_mne_input(
             f"Estimated data rank is {n_keep}; ICA needs at least 2 components. The "
             "input appears constant or degenerate after pre-whitening."
         )
-    if n_keep < n_comp:
-        if n_components is not None:
+
+    if is_float_nc:
+        ev_valid = pca_explained_variance[:n_keep]
+        cum_var = np.cumsum(ev_valid) / np.sum(ev_valid)
+        n_comp = int(np.searchsorted(cum_var, float(n_components)) + 1)
+        if n_comp < 2:
+            raise ValueError(
+                f"One PCA component captures >= {100.0 * float(n_components):.1f}% of the "
+                "explained variance; select a higher float n_components so at least 2 "
+                "components are retained."
+            )
+        n_comp = min(n_comp, n_keep)
+    elif n_comp_req is None:
+        if n_keep < n_channels:
+            warnings.warn(
+                f"Estimated data rank is {n_keep} from {n_channels} selected channels; "
+                f"fitting {n_keep} components instead of {n_channels}. Rank deficiency is "
+                "expected after average referencing or channel interpolation. Pass "
+                f"n_components={n_keep} to select this explicitly.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            n_comp = n_keep
+        else:
+            n_comp = n_channels
+    else:
+        if n_comp_req > n_keep:
             # An explicit request we cannot honour is an error, not something to
             # silently reinterpret.
             raise ValueError(
-                f"n_components={n_components} exceeds the estimated rank of the data "
+                f"n_components={n_comp_req} exceeds the estimated rank of the data "
                 f"({n_keep} from {n_channels} selected channels). Average referencing "
-                "reduces rank by one. Pass n_components<=" + f"{n_keep}."
+                f"reduces rank by one. Pass n_components<={n_keep}."
             )
-        warnings.warn(
-            f"Estimated data rank is {n_keep} from {n_channels} selected channels; "
-            f"fitting {n_keep} components instead of {n_comp}. Rank deficiency is "
-            "expected after average referencing or channel interpolation. Pass "
-            f"n_components={n_keep} to select this explicitly.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-        n_comp = n_keep
-        pca_data = pca_data[:n_comp]
-        comp_stds = comp_stds[:n_comp]
+        n_comp = n_comp_req
 
+    pca_data = pca_data_full[:n_comp]
+    comp_stds = comp_stds_full[:n_comp]
     data_for_amica = pca_data / comp_stds
 
     return _MnePrep(
@@ -633,4 +762,5 @@ def _prepare_mne_input(
         n_samples=n_samples,
         fit_sample_mask=fit_sample_mask,
         decim=decim,
+        valid_sample_mask=valid_sample_mask,
     )

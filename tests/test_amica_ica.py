@@ -373,18 +373,30 @@ def test_raw_decim_keeps_full_posterior_grid():
     assert np.allclose(amica.model_posteriors_.sum(axis=0), 1.0, atol=1e-8)
 
 
-def test_raw_decim_mask_is_all_true():
-    """Anti-aliased decimation filters every sample into the retained ones.
-
-    ``scipy.signal.decimate`` applies an FIR filter before downsampling, so no
-    input sample is truly absent from the optimisation; marking the dropped
-    grid points False would misdescribe the fit.
-    """
+def test_raw_decim_mask_marks_strided_samples():
+    """Strided decimation marks only the kept samples True while posteriors stay finite."""
     raw = _make_raw(seed=22)
     amica = AmicaICA(n_models=2, n_components=4, max_iter=40, random_state=0, decim=2).fit(raw)
 
-    assert amica.fit_sample_mask_.shape == (len(raw.times),)
-    assert amica.fit_sample_mask_.all()
+    mask = amica.fit_sample_mask_
+    assert mask.shape == (len(raw.times),)
+    assert mask[::2].all()
+    assert not mask[1::2].any()
+    assert int(mask.sum()) == amica._prep.n_samples
+    assert np.isfinite(amica.model_posteriors_).all()
+
+    # Strided decim + BAD annotations: mask skips BAD and odd good samples,
+    # posteriors are NaN only on BAD.
+    sfreq = int(raw.info["sfreq"])
+    raw_bad = raw.copy()
+    raw_bad.set_annotations(mne.Annotations(onset=2.0, duration=1.0, description="BAD_seg"))
+    amica_bad = AmicaICA(n_models=2, n_components=4, max_iter=20, random_state=0, decim=2).fit(
+        raw_bad
+    )
+    assert int(amica_bad.fit_sample_mask_.sum()) == amica_bad._prep.n_samples
+    assert not amica_bad.fit_sample_mask_[2 * sfreq : 3 * sfreq].any()
+    assert np.isnan(amica_bad.model_posteriors_[:, 2 * sfreq : 3 * sfreq]).all()
+    assert np.isfinite(amica_bad.model_posteriors_[:, : 2 * sfreq]).all()
 
 
 def test_raw_amplitude_rejection_masks_and_nans_excluded_samples():
@@ -445,14 +457,45 @@ def test_raw_bad_annotations_masked_and_excluded_from_fit():
 
 
 def test_epochs_decim_keeps_public_epoch_shape():
-    """Epochs + decim must still report (M, n_epochs, n_times)."""
+    """Epochs + strided decim keeps (M, n_epochs, n_times) posteriors and strided mask."""
     epochs = _make_epochs(seed=24)
     amica = AmicaICA(n_models=2, n_components=4, max_iter=40, random_state=0, decim=2).fit(epochs)
 
     assert amica.model_posteriors_.shape == (2, len(epochs), len(epochs.times))
-    assert amica.fit_sample_mask_.shape == (len(epochs), len(epochs.times))
-    assert amica.fit_sample_mask_.all()
+    assert np.isfinite(amica.model_posteriors_).all()
     assert np.allclose(amica.model_posteriors_.sum(axis=0), 1.0, atol=1e-8)
+    mask = amica.fit_sample_mask_
+    assert mask.shape == (len(epochs), len(epochs.times))
+    assert mask[:, ::2].all()
+    assert not mask[:, 1::2].any()
+    assert int(mask.sum()) == amica._prep.n_samples
+
+
+def test_epochs_amplitude_rejection_masks_and_nans_dropped_epochs():
+    """Epochs reject/flat drops bad epochs, marks them False in mask and NaN in posteriors."""
+    epochs = _make_epochs(seed=25)
+    data = epochs.get_data()
+    data[2] *= 500.0
+    epochs_bad = mne.EpochsArray(data, epochs.info, tmin=epochs.tmin, verbose="ERROR")
+
+    amica = AmicaICA(
+        n_models=2, n_components=4, max_iter=30, random_state=0, reject={"eeg": 5e-4}
+    ).fit(epochs_bad)
+
+    mask = amica.fit_sample_mask_
+    post = amica.model_posteriors_
+    assert mask.shape == (len(epochs_bad), len(epochs_bad.times))
+    assert not mask[2].any()
+    assert mask[0].all() and mask[1].all()
+    assert int(mask.sum()) == amica._prep.n_samples
+    assert np.isnan(post[:, 2, :]).all()
+    assert np.isfinite(post[:, 0, :]).all()
+    assert np.allclose(post[:, 0, :].sum(axis=0), 1.0, atol=1e-8)
+
+    with pytest.raises(ValueError, match="All epochs were dropped"):
+        AmicaICA(
+            n_models=1, n_components=4, max_iter=5, reject={"eeg": 1e-12}, verbose="ERROR"
+        ).fit(epochs_bad)
 
 
 def test_posteriors_match_recomputation_on_fit_data(fitted_mm):

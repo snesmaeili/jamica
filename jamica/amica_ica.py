@@ -94,16 +94,16 @@ class AmicaICA:
     def __init__(
         self,
         n_models: int = 1,
-        n_components: int | None = None,
+        n_components: int | float | None = None,
         max_iter: int = 2000,
         num_mix: int = 3,
-        random_state: int | None = None,
+        random_state=None,
         picks=None,
         reject=None,
         flat=None,
         decim=None,
         fit_params: dict | None = None,
-        reject_by_annotation: bool = True,
+        reject_by_annotation: bool | str | None = True,
         verbose=None,
     ):
         if int(n_models) < 1:
@@ -251,37 +251,31 @@ class AmicaICA:
         ``True`` where the sample contributed. Epoch rejection (``reject`` /
         ``flat``) sets ``False`` on the dropped epochs and on any trailing
         segment shorter than one epoch. ``reject_by_annotation`` sets ``False``
-        on bad-annotated spans.
-
-        Decimation does **not** clear the mask. ``scipy.signal.decimate`` applies
-        an anti-aliasing FIR filter before downsampling, so each retained point
-        is a weighted combination of its neighbours and every input sample
-        contributes to the fit. Marking the non-retained grid points ``False``
-        would misdescribe that.
+        on bad-annotated spans. Strided decimation (``decim > 1``) marks only
+        the kept strided samples ``True`` so ``fit_sample_mask_.sum()`` equals
+        the number of samples passed to AMICA.
         """
         mask = prep.fit_sample_mask
-        if self._inst_kind == "raw":
-            out = np.ones(len(inst.times), dtype=bool)
-            if mask is not None and mask.shape[0] == out.shape[0]:
-                out = np.asarray(mask, dtype=bool).copy()
-            return out
-        n_epochs, n_times = len(inst), len(inst.times)
-        return np.ones((n_epochs, n_times), dtype=bool)
+        expected_shape = (
+            (len(inst.times),) if self._inst_kind == "raw" else (len(inst), len(inst.times))
+        )
+        if mask is not None and mask.shape == expected_shape:
+            return np.asarray(mask, dtype=bool).copy()
+        return np.ones(expected_shape, dtype=bool)
 
     def _posteriors_on_input_grid(self, inst):
         """``p(h|x_t)`` for every point of the input timeline.
 
-        Samples excluded from the fit by epoch or annotation rejection are returned as ``NaN``
-        rather than as a value the fit never saw.
+        Samples excluded from the fit by epoch or annotation rejection are
+        returned as ``NaN`` rather than as a value the fit never saw. Strided
+        decimation does not introduce ``NaN`` because posteriors are evaluated
+        across the full non-rejected grid.
         """
         post = self.get_model_probabilities(inst)
-        mask = self.fit_sample_mask_
-        if mask is not None and not mask.all():
+        valid_mask = getattr(self._prep, "valid_sample_mask", self.fit_sample_mask_)
+        if valid_mask is not None and valid_mask.shape == post.shape[1:] and not valid_mask.all():
             post = np.array(post, dtype=float, copy=True)
-            if post.ndim == 2:
-                post[:, ~mask] = np.nan
-            else:
-                post[:, ~mask] = np.nan
+            post[:, ~valid_mask] = np.nan
         return post
 
     def get_model_probabilities(self, inst):
