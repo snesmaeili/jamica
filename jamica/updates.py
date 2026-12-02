@@ -184,12 +184,14 @@ def update_mu(
         numer = jnp.sum(ufp)
 
         # dmu_denom depends on rho
-        # For rho <= 2.0: sbeta * sum(ufp / y)
+        # For rho <= 2.0: sbeta * sum(u * |fp| / max(|y|, 1e-12))
+        #   (fp / y_scaled == |fp| / |y_scaled| >= 0; clamping |y_scaled| avoids
+        #   flipping sign for -1e-12 < y_scaled < 0).
         # For rho > 2.0: sbeta * sum(ufp * fp)
-        safe_y_scaled = jnp.where(jnp.abs(y_scaled) < 1e-12, 1e-12, y_scaled)
+        safe_abs_y = jnp.maximum(abs_y_scaled, 1e-12)
         denom = jnp.where(
             r <= 2.0,
-            b * jnp.sum(ufp / safe_y_scaled),
+            b * jnp.sum(u * jnp.abs(fp) / safe_abs_y),
             b * jnp.sum(ufp * fp),
         )
         safe_denom = jnp.where(jnp.abs(denom) > 1e-12, denom, 1e-12)
@@ -859,3 +861,47 @@ def compute_newton_terms_from_stats(
     lambda_ = jnp.sum(baralpha * (dlambda + dkap * mu**2), axis=0)  # (n_comp,)
 
     return sigma2, kappa, lambda_
+
+
+def _update_A_W(
+    A: jnp.ndarray,
+    W: jnp.ndarray,
+    dAk: jnp.ndarray,
+    lrate: jnp.ndarray,
+) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    """Step mixing matrix ``A`` along ``dAk``, invert to ``W``, and check finiteness.
+
+    Masks non-finite ``A_new`` with identity before calling ``pinv`` so the
+    NumPy backend never raises ``LinAlgError`` on an overflowed step.
+    """
+    dtype = W.dtype
+    A_new = A - lrate * dAk
+    A_ok = jnp.all(jnp.isfinite(A_new))
+    A_safe = jnp.where(A_ok, A_new, jnp.eye(W.shape[0], dtype=dtype))
+    W_new = jnp.where(A_ok, jnp.linalg.pinv(A_safe).astype(dtype), W)
+    ok = A_ok & jnp.all(jnp.isfinite(W_new))
+    return A_new, W_new, ok
+
+
+def _rescale_columns(
+    A: jnp.ndarray,
+    W: jnp.ndarray,
+    mu: jnp.ndarray,
+    beta: jnp.ndarray,
+) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    """Normalize columns of ``A`` to unit norm and rescale ``W``, ``mu``, ``beta``.
+
+    Avoids a 2nd ``pinv``: column-scaling ``A`` by ``diag(1/col_norms)``
+    row-scales its inverse by ``diag(col_norms)``. For the square invertible
+    ``A`` maintained here, ``pinv == inv``, so this is exact (up to FP
+    reassociation) and skips an SVD::
+
+        inv(A · diag(1/c)) = diag(c) · inv(A)
+    """
+    col_norms = jnp.linalg.norm(A, axis=0)
+    col_norms = jnp.where(col_norms > 0.0, col_norms, 1.0)
+    A = A / col_norms
+    mu = mu * col_norms[None, :]
+    beta = beta / col_norms[None, :]
+    W = W * col_norms[:, None]
+    return A, W, mu, beta

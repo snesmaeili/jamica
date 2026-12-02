@@ -145,10 +145,11 @@ def _chunk_stats_one_component(i, y_chunk, alpha, mu, beta, rho, sample_weight=N
         #   g_i = Σ_j β_j · u_j · fp_j  (matches compute_weighted_score exactly)
         g_contrib = b * ufp  # (n_chunk,)
 
-        # mu numer/denom
+        # mu numer/denom: fp / y_scaled = |fp| / |y_scaled| >= 0 everywhere;
+        # clamping |y_scaled| avoids flipping the sign for -1e-12 < y_scaled < 0.
         mu_n = jnp.sum(ufp)
-        safe_y = jnp.where(jnp.abs(y_scaled) < 1e-12, 1e-12, y_scaled)
-        mu_d_le2 = b * jnp.sum(ufp / safe_y)
+        safe_abs_y = jnp.maximum(abs_y, 1e-12)
+        mu_d_le2 = b * jnp.sum(u * jnp.abs(fp) / safe_abs_y)
         mu_d_gt2 = b * jnp.sum(ufp * fp)
 
         # beta numer/denom
