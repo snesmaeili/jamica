@@ -667,3 +667,49 @@ def test_rejects_unknown_file_format(fitted_mm, tmp_path):
 
     with pytest.raises(ValueError, match="format"):
         read_amica_ica(bogus)
+
+
+def test_get_model_probabilities_channel_matching_and_chunking(fitted_mm):
+    """get_model_probabilities matches channels by name and chunks identically."""
+    amica, raw = fitted_mm
+    want = amica.model_posteriors_
+
+    # Reordered channels produce identical posteriors
+    reordered = raw.copy().reorder_channels(list(reversed(raw.ch_names)))
+    np.testing.assert_allclose(amica.get_model_probabilities(reordered), want, atol=1e-12)
+
+    # Extra non-fitted channel is ignored cleanly
+    extra_data = np.vstack([raw.get_data(), np.zeros((1, raw.n_times))])
+    extra_info = mne.create_info([*raw.ch_names, "EXTRA0"], sfreq=raw.info["sfreq"], ch_types="eeg")
+    extra_raw = mne.io.RawArray(extra_data, extra_info, verbose="ERROR")
+    np.testing.assert_allclose(amica.get_model_probabilities(extra_raw), want, atol=1e-12)
+
+    # Missing fitted channel raises a clear ValueError
+    dropped = raw.copy().drop_channels([raw.ch_names[0]])
+    with pytest.raises(ValueError, match="missing"):
+        amica.get_model_probabilities(dropped)
+
+    # Chunked evaluation matches unchunked evaluation identically
+    chunked = amica.get_model_probabilities(raw, chunk_size=333)
+    np.testing.assert_allclose(chunked, want, atol=1e-12)
+    with pytest.raises(ValueError, match="positive integer"):
+        amica.get_model_probabilities(raw, chunk_size=0)
+
+
+@pytest.mark.parametrize(
+    "rng_obj",
+    [np.random.default_rng(7), np.random.RandomState(7)],
+)
+def test_save_load_with_rng_object(tmp_path, rng_obj):
+    """AmicaICA.save() succeeds when fitted with a NumPy Generator or RandomState."""
+    raw = _make_raw(seed=41)
+    amica = AmicaICA(n_models=2, n_components=4, max_iter=15, random_state=rng_obj).fit(raw)
+    fname = tmp_path / "rng_fit.h5"
+    amica.save(fname)
+    back = read_amica_ica(fname)
+    assert back.random_state is None
+    np.testing.assert_allclose(
+        back.models_[0].get_sources(raw).get_data(),
+        amica.models_[0].get_sources(raw).get_data(),
+        atol=1e-12,
+    )

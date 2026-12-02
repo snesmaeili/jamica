@@ -278,16 +278,20 @@ class AmicaICA:
             post[:, ~valid_mask] = np.nan
         return post
 
-    def get_model_probabilities(self, inst):
+    def get_model_probabilities(self, inst, *, chunk_size: int | None = None):
         """Model posteriors ``p(h | x_t)`` evaluated on new data.
 
         Recomputed from the fitted parameters, not resampled from the fit-time
-        posterior array.
+        posterior array. Channels are matched by name against ``self.ch_names``,
+        and long recordings are evaluated in bounded time chunks.
 
         Parameters
         ----------
         inst : mne.io.Raw | mne.Epochs
-            Data with the same channels as the fit.
+            Data containing all channels in ``self.ch_names`` (in any order).
+        chunk_size : int | None
+            Optional number of samples per evaluation chunk. When ``None``
+            (default), chosen automatically from available memory.
 
         Returns
         -------
@@ -299,12 +303,22 @@ class AmicaICA:
 
         from .mne_integration import _extract_data
         from .multimodel import compute_model_posteriors
+        from .solver import _choose_chunk_size
 
         if self._models is None:
             raise RuntimeError("AmicaICA is not fitted; call fit() first.")
 
+        inst_ch_names = list(inst.info["ch_names"])
+        ch_to_idx = {name: i for i, name in enumerate(inst_ch_names)}
+        missing = [name for name in self.ch_names if name not in ch_to_idx]
+        if missing:
+            raise ValueError(
+                f"Input data is missing {len(missing)} channel(s) used during fit: {missing[:5]}"
+            )
+        picks_idx = np.array([ch_to_idx[name] for name in self.ch_names], dtype=int)
+
         prep = self._prep
-        data_white = prep.project(_extract_data(inst, prep.picks_idx))
+        data_white = prep.project(_extract_data(inst, picks_idx))
 
         res = self.amica_result_
         # ``sbeta_`` stores verbatim the array the solver passes as ``beta`` to
@@ -318,21 +332,54 @@ class AmicaICA:
         if alpha.ndim == 2:
             alpha, mu, beta, rho = alpha[None], mu[None], beta[None], rho[None]
 
+        n_samples = data_white.shape[1]
+        if chunk_size is None:
+            eff_chunk = _choose_chunk_size(
+                n_samples,
+                self.n_components_,
+                alpha.shape[1] * max(1, self.n_models_),
+                dtype=np.float64,
+            )
+        else:
+            if isinstance(chunk_size, bool) or int(chunk_size) < 1:
+                raise ValueError(f"chunk_size must be a positive integer, got {chunk_size!r}.")
+            eff_chunk = int(chunk_size)
+
+        gm = np.asarray(self.model_weights_)
         # log_det_sphere is identical across models, so it cancels in the
         # softmax over h and can be left at zero here.
-        post = np.asarray(
-            compute_model_posteriors(
-                data_white,
-                self._W_all,
-                self._c_all,
-                alpha,
-                mu,
-                beta,
-                rho,
-                np.asarray(self.model_weights_),
-                log_det_sphere=0.0,
+        if n_samples <= eff_chunk:
+            post = np.asarray(
+                compute_model_posteriors(
+                    data_white,
+                    self._W_all,
+                    self._c_all,
+                    alpha,
+                    mu,
+                    beta,
+                    rho,
+                    gm,
+                    log_det_sphere=0.0,
+                )
             )
-        )
+        else:
+            chunks = [
+                np.asarray(
+                    compute_model_posteriors(
+                        data_white[:, start : start + eff_chunk],
+                        self._W_all,
+                        self._c_all,
+                        alpha,
+                        mu,
+                        beta,
+                        rho,
+                        gm,
+                        log_det_sphere=0.0,
+                    )
+                )
+                for start in range(0, n_samples, eff_chunk)
+            ]
+            post = np.concatenate(chunks, axis=1)
 
         if not isinstance(inst, BaseRaw):
             n_epochs, n_times = len(inst), len(inst.times)
@@ -421,6 +468,13 @@ class AmicaICA:
         import dataclasses
 
         prep = self._prep
+        serializable_rs = (
+            int(self.random_state)
+            if isinstance(self.random_state, (int, np.integer))
+            and not isinstance(self.random_state, bool)
+            else None
+        )
+        valid_mask = getattr(prep, "valid_sample_mask", prep.fit_sample_mask)
         return {
             "jamica_format": 1,
             "params": {
@@ -428,7 +482,7 @@ class AmicaICA:
                 "n_components": self.n_components,
                 "max_iter": self.max_iter,
                 "num_mix": self.num_mix,
-                "random_state": self.random_state,
+                "random_state": serializable_rs,
                 "reject": self.reject,
                 "flat": self.flat,
                 "decim": self.decim,
@@ -462,6 +516,7 @@ class AmicaICA:
                 "fit_sample_mask": (
                     None if prep.fit_sample_mask is None else np.asarray(prep.fit_sample_mask)
                 ),
+                "valid_sample_mask": None if valid_mask is None else np.asarray(valid_mask),
                 "decim": prep.decim,
             },
             "result": dataclasses.asdict(self.amica_result_),
@@ -573,6 +628,7 @@ def read_amica_ica(fname):
         n_samples=int(prep_d["n_samples"]),
         fit_sample_mask=prep_d["fit_sample_mask"],
         decim=prep_d["decim"],
+        valid_sample_mask=prep_d.get("valid_sample_mask", prep_d["fit_sample_mask"]),
     )
     out.amica_result_ = AmicaResult(**state["result"])
     out._inst_kind = fitted["inst_kind"]
