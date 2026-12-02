@@ -442,3 +442,127 @@ def test_fit_ica_rejects_out_of_range_n_components(mne, bad):
 
     with pytest.raises(ValueError, match="at least 2 components"):
         fit_ica(raw, n_components=bad, max_iter=3, fit_params={"do_newton": False})
+
+
+def test_result_to_mne_exact_sources_and_reconstruction(mne):
+    """AmicaResult.to_mne matches Amica.transform, reconstructs Raw, and supports M>1."""
+    from jamica import Amica, AmicaConfig
+
+    rng = np.random.default_rng(19)
+    n_ch, n_samp = 6, 1200
+    A_mix = rng.standard_normal((n_ch, n_ch))
+    shift = np.linspace(0.5, 2.0, n_ch)[:, None]
+    data = (A_mix @ rng.laplace(size=(n_ch, n_samp)) + shift) * 500.0  # triggers data_scale < 1
+    info = mne.create_info([f"EEG{i:03d}" for i in range(n_ch)], sfreq=250.0, ch_types="eeg")
+    raw = mne.io.RawArray(data, info, verbose="ERROR")
+
+    # Single-model with PCA reduction, nonzero c_, and non-unit data_scale
+    m1 = Amica(
+        AmicaConfig(
+            pcakeep=4,
+            max_iter=15,
+            do_mean=False,
+            update_c=True,
+            do_newton=False,
+            chunk_size=None,
+        ),
+        random_state=0,
+    )
+    res1 = m1.fit(data)
+    assert res1.data_scale < 1.0
+    assert np.linalg.norm(res1.c_) > 0.05
+
+    ica1 = res1.to_mne(raw.info)
+    src_mne = ica1.get_sources(raw).get_data()
+    src_native = m1.transform(data)
+    np.testing.assert_allclose(src_mne, src_native, rtol=1e-8, atol=1e-10)
+
+    recon = ica1.apply(raw.copy(), exclude=[], verbose="ERROR").get_data()
+    np.testing.assert_allclose(recon, data, rtol=1e-8, atol=1e-8)
+
+    # Removing one component matches subtracting its sensor-space projection
+    cleaned = ica1.apply(raw.copy(), exclude=[0], verbose="ERROR").get_data()
+    expected_cleaned = data - np.outer(
+        res1.mixing_matrix_sensor_[:, 0] / res1.data_scale, src_native[0]
+    )
+    np.testing.assert_allclose(cleaned, expected_cleaned, rtol=1e-7, atol=1e-7)
+
+    # Extra channels in info are sliced cleanly; too few channels or bad model_idx raise
+    extra_info = mne.create_info(
+        [f"EEG{i:03d}" for i in range(n_ch + 1)], sfreq=250.0, ch_types="eeg"
+    )
+    assert len(res1.to_mne(extra_info).ch_names) == n_ch
+    short_info = mne.create_info(["EEG000", "EEG001"], sfreq=250.0, ch_types="eeg")
+    with pytest.raises(ValueError, match="fewer than"):
+        res1.to_mne(short_info)
+    with pytest.raises(IndexError):
+        res1.to_mne(raw.info, model_idx=1)
+
+    # Multi-model with PCA reduction and nonzero per-model centers
+    m2 = Amica(
+        AmicaConfig(num_models=2, pcakeep=4, max_iter=15, do_newton=False, chunk_size=None),
+        random_state=1,
+    )
+    res2 = m2.fit(data)
+    for h in range(2):
+        ica_h = res2.to_mne(raw.info, model_idx=h)
+        np.testing.assert_allclose(
+            ica_h.get_sources(raw).get_data(),
+            m2.transform(data, model_idx=h),
+            rtol=1e-8,
+            atol=1e-10,
+        )
+        np.testing.assert_allclose(
+            ica_h.apply(raw.copy(), exclude=[], verbose="ERROR").get_data(),
+            data,
+            rtol=1e-8,
+            atol=1e-8,
+        )
+    with pytest.raises(IndexError):
+        res2.to_mne(raw.info, model_idx=2)
+
+
+def test_fit_ica_and_get_model_ica_fold_model_center(mne):
+    """fit_ica and get_model_ica fold per-model c_h identically to AmicaICA."""
+    from jamica import AmicaICA, fit_ica, get_model_ica
+
+    rng = np.random.default_rng(5)
+    n_ch, tseg = 6, 800
+    u = np.zeros(n_ch)
+    u[0] = 6.0
+    x1 = rng.standard_normal((n_ch, n_ch)) @ rng.laplace(size=(n_ch, tseg)) + u[:, None]
+    x2 = rng.standard_normal((n_ch, n_ch)) @ rng.laplace(size=(n_ch, tseg)) - u[:, None]
+    data = np.concatenate([x1, x2], axis=1) * 1e-6
+    info = mne.create_info([f"EEG{i:03d}" for i in range(n_ch)], sfreq=100.0, ch_types="eeg")
+    raw = mne.io.RawArray(data, info, verbose="ERROR")
+
+    amica = AmicaICA(n_models=2, n_components=4, max_iter=40, random_state=0).fit(raw)
+    ica = fit_ica(
+        raw,
+        n_components=4,
+        max_iter=40,
+        random_state=0,
+        fit_params={"num_models": 2},
+    )
+    assert np.max(np.abs(np.asarray(ica.amica_result_.c_))) > 1e-6
+
+    np.testing.assert_allclose(
+        ica.get_sources(raw).get_data(),
+        amica.models_[ica._amica_model_index].get_sources(raw).get_data(),
+        rtol=1e-8,
+        atol=1e-10,
+    )
+    for h in range(2):
+        ica_h = get_model_ica(ica, h)
+        np.testing.assert_allclose(
+            ica_h.get_sources(raw).get_data(),
+            amica.models_[h].get_sources(raw).get_data(),
+            rtol=1e-8,
+            atol=1e-10,
+        )
+        np.testing.assert_allclose(
+            ica_h.apply(raw.copy(), exclude=[], verbose="ERROR").get_data(),
+            data,
+            rtol=1e-6,
+            atol=1e-12,
+        )

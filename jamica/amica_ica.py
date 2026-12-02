@@ -13,35 +13,13 @@ level above them, on the parent.
 
 from __future__ import annotations
 
-import contextlib
-
 import numpy as np
 
+from ._mne_common import build_mne_ica
+from ._mne_common import fold_center_into_pca_mean as _fold_center_into_pca_mean
 from .mne_integration import _prepare_mne_input
 
 __all__ = ["AmicaICA", "read_amica_ica"]
-
-
-def _fold_center_into_pca_mean(pca_mean, pca_components, comp_stds, c_h, n_comp):
-    """Express an AMICA model centre as an offset to MNE's ``pca_mean_``.
-
-    AMICA's sources for model ``h`` are ``W_h @ (x_white - c_h)``, where
-    ``x_white`` is what the fit was given: the PCA projection scaled to unit
-    variance per component. MNE instead computes
-    ``unmixing_matrix_ @ pca_components_[:n] @ (x_prewhitened - pca_mean_)``.
-
-    Writing ``P`` for ``pca_components[:n_comp]`` and ``D`` for
-    ``diag(comp_stds)``, matching the two expressions requires
-    ``D^-1 P delta = c_h``, i.e. ``P delta = D c_h``. ``P`` has orthonormal
-    rows, so ``delta = P.T @ (comp_stds * c_h)``.
-
-    Returns
-    -------
-    np.ndarray, shape (n_channels,)
-        The per-model ``pca_mean_``. Equals ``pca_mean`` when ``c_h`` is zero.
-    """
-    scaled = np.asarray(comp_stds).ravel()[:n_comp] * np.asarray(c_h).ravel()[:n_comp]
-    return np.asarray(pca_mean) + pca_components[:n_comp].T @ scaled
 
 
 class AmicaICA:
@@ -230,58 +208,32 @@ class AmicaICA:
     # children
     # ------------------------------------------------------------------
     def _build_child(self, picked_info, model_index, prep):
-        """Materialise model ``model_index`` as an ordinary ``ICA``.
-
-        Constructed by assignment rather than by calling ``ICA.fit()``: MNE's
-        fit sorts components by explained variance afterwards, which would
-        break the correspondence between an AMICA component and its density
-        parameters (``alpha`` / ``mu`` / ``beta`` / ``rho``) in
-        ``amica_result_``.
-        """
-        from mne.preprocessing import ICA
-
+        """Materialise model ``model_index`` as an ordinary ``ICA``."""
         n_comp = prep.n_comp
         w_h = self._W_all[model_index]
         c_h = self._c_all[model_index] if self._c_all.shape[0] > model_index else None
-
-        # MNE validates ``method`` at __init__; set a known value and override.
-        ica = ICA(n_components=n_comp, method="infomax", max_iter=self.max_iter)
-
-        ica.info = picked_info.copy()
-        ica.ch_names = list(self.ch_names)
-        ica.pre_whitener_ = prep.pre_whitener
-        ica.pca_components_ = prep.pca_components
-        ica.pca_explained_variance_ = prep.pca_explained_variance
-
-        # Per-model centre, folded in. Its own array per child, never shared.
-        if c_h is None or not np.any(c_h):
-            ica.pca_mean_ = np.array(prep.pca_mean, copy=True)
-        else:
-            ica.pca_mean_ = _fold_center_into_pca_mean(
-                prep.pca_mean, prep.pca_components, prep.comp_stds, c_h, n_comp
-            )
-
-        ica.n_components_ = n_comp
-        ica.unmixing_matrix_ = w_h / prep.comp_stds.squeeze()[np.newaxis, :]
-        ica.mixing_matrix_ = np.linalg.pinv(ica.unmixing_matrix_)
-
-        ica.n_iter_ = self.n_iter_
-        ica.n_samples_ = prep.n_samples
-        ica.current_fit = self._inst_kind
-        ica.method = "amica"
-        ica.labels_ = {}
-        ica.exclude = []
-        ica.reject_ = self.reject
-        ica.drop_inds_ = np.array([], dtype=int)
-        with contextlib.suppress(Exception):
-            ica._ica_names = [f"ICA{ii:03d}" for ii in range(n_comp)]
-
-        # Identify which AMICA model this view came from, and keep the full fit
-        # reachable from any child.
-        ica._amica_model_index = int(model_index)
-        ica.amica_result_ = self.amica_result_
-        ica._amica_comp_stds = prep.comp_stds
-        return ica
+        pca_mean_folded = _fold_center_into_pca_mean(
+            prep.pca_mean, prep.pca_components, prep.comp_stds, c_h, n_comp
+        )
+        return build_mne_ica(
+            info=picked_info,
+            ch_names=list(self.ch_names),
+            pre_whitener=prep.pre_whitener,
+            pca_components=prep.pca_components,
+            pca_mean=pca_mean_folded,
+            pca_explained_variance=prep.pca_explained_variance,
+            unmixing_matrix=w_h / prep.comp_stds.squeeze()[np.newaxis, :],
+            n_components=n_comp,
+            max_iter=self.max_iter,
+            n_iter=self.n_iter_,
+            n_samples=prep.n_samples,
+            current_fit=self._inst_kind,
+            reject=self.reject,
+            amica_result=self.amica_result_,
+            model_index=model_index,
+            comp_stds=prep.comp_stds,
+            base_pca_mean=prep.pca_mean,
+        )
 
     @property
     def models_(self):

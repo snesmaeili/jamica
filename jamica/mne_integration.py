@@ -12,11 +12,12 @@ Usage
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import warnings
 
 import numpy as np
+
+from ._mne_common import build_mne_ica, fold_center_into_pca_mean
 
 logger = logging.getLogger(__name__)
 
@@ -215,7 +216,7 @@ def fit_ica(
     >>> ica.apply(raw)
     """
     try:
-        from mne.preprocessing import ICA
+        from mne.preprocessing import ICA as _ICA  # noqa: F401
     except ImportError as err:
         raise ImportError(
             "MNE-Python is required for fit_ica(). Install with: pip install mne"
@@ -227,7 +228,6 @@ def fit_ica(
     # model's decomposition as the primary mne.preprocessing.ICA, with the full
     # multi-model AmicaResult attached (ica.amica_result_) and any model
     # retrievable via jamica.get_model_ica(ica, h).
-    _fit_params = fit_params or {}
 
     # ================================================================
     # Direct MNE ICA construction (no throwaway Infomax)
@@ -270,15 +270,26 @@ def fit_ica(
     result = solver.fit(data_for_amica)
 
     W_white = np.asarray(result.unmixing_matrix_white_)
+    c_raw = getattr(result, "c_", None)
     if W_white.ndim == 3:
         # Multi-model: the primary decomposition is the highest-weight model.
         _primary = int(np.argmax(np.asarray(result.gm_)))
         W = W_white[_primary]
+        c_h = (
+            np.asarray(c_raw, dtype=np.float64)[_primary]
+            if isinstance(c_raw, np.ndarray) or hasattr(c_raw, "__array__")
+            else None
+        )
     else:
         _primary = 0
         W = W_white  # (n_comp, n_comp), operates on data_for_amica
+        c_h = (
+            np.asarray(c_raw, dtype=np.float64)
+            if isinstance(c_raw, np.ndarray) or hasattr(c_raw, "__array__")
+            else None
+        )
 
-    # Step 5: undo per-component unit-variance normalisation applied at line ~269.
+    # Step 5: undo per-component unit-variance normalisation applied in _prepare_mne_input.
     # AMICA was fed pca_data / comp_stds; recovering the unmixer for unwhitened
     # pca_data requires dividing each column j of W by comp_stds[j].
     # MNE's _transform computes sources = unmixing_matrix_ @ pca_components_ @ centered_data
@@ -287,52 +298,28 @@ def fit_ica(
     # unmixing_matrix_ at fit time only for backends that receive whitened input,
     # which AMICA does not).
     W_corrected = W / comp_stds.squeeze()[np.newaxis, :]
+    pca_mean_folded = fold_center_into_pca_mean(pca_mean, pca_components, comp_stds, c_h, n_comp)
 
-    # Step 6: Construct MNE ICA object with all required attributes
-    # MNE validates method at __init__ — use 'infomax' placeholder, override below
-    ica = ICA(n_components=n_comp, method="infomax", max_iter=max_iter)
-
-    # Channel info
-    ica.info = mne.pick_info(inst.info, picks_idx)
-    ica.ch_names = [inst.info["ch_names"][i] for i in picks_idx]
-
-    # Pre-whitening
-    ica.pre_whitener_ = pre_whitener
-
-    # PCA
-    ica.pca_components_ = pca_components
-    ica.pca_mean_ = pca_mean
-    ica.pca_explained_variance_ = pca_explained_variance
-
-    # ICA decomposition (W_corrected operates on unwhitened X_pca — same convention
-    # as MNE's stored unmixing_matrix_ for picard/fastica/infomax post-fit).
-    ica.n_components_ = n_comp
-    ica.unmixing_matrix_ = W_corrected
-    ica.mixing_matrix_ = np.linalg.pinv(ica.unmixing_matrix_)
-
-    # Metadata
-    ica.n_iter_ = result.n_iter
-    ica.n_samples_ = n_samples
-    ica.current_fit = "raw" if isinstance(inst, _BaseRaw) else "epochs"
-    ica.method = "amica"
-    ica.labels_ = {}
-    ica.exclude = []
-    ica.reject_ = reject
-    ica.drop_inds_ = np.array([], dtype=int)
-
-    # Internal naming
-    with contextlib.suppress(Exception):
-        ica._ica_names = [f"ICA{ii:03d}" for ii in range(n_comp)]
-
-    # Attach full AMICA result for viz module
-    ica.amica_result_ = result
-
-    # Bookkeeping so any model of a multi-model fit can be materialised later
-    # (get_model_ica): the per-component normalisation and the primary index.
-    ica._amica_comp_stds = comp_stds
-    ica._amica_model_index = _primary
-
-    return ica
+    # Step 6: Construct MNE ICA object with all required attributes via shared builder
+    return build_mne_ica(
+        info=mne.pick_info(inst.info, picks_idx),
+        ch_names=[inst.info["ch_names"][i] for i in picks_idx],
+        pre_whitener=pre_whitener,
+        pca_components=pca_components,
+        pca_mean=pca_mean_folded,
+        pca_explained_variance=pca_explained_variance,
+        unmixing_matrix=W_corrected,
+        n_components=n_comp,
+        max_iter=max_iter,
+        n_iter=result.n_iter,
+        n_samples=n_samples,
+        current_fit="raw" if isinstance(inst, _BaseRaw) else "epochs",
+        reject=reject,
+        amica_result=result,
+        model_index=_primary,
+        comp_stds=comp_stds,
+        base_pca_mean=pca_mean,
+    )
 
 
 def get_model_ica(ica, model):
@@ -353,28 +340,50 @@ def get_model_ica(ica, model):
     Returns
     -------
     mne.preprocessing.ICA
-        A copy of ``ica`` whose unmixing/mixing matrices are model ``model``'s.
+        A copy of ``ica`` whose unmixing/mixing matrices and folded
+        ``pca_mean_`` correspond to model ``model``.
     """
-    import copy
-
     result = getattr(ica, "amica_result_", None)
     W_white = None if result is None else np.asarray(result.unmixing_matrix_white_)
     if W_white is None or W_white.ndim != 3:
         raise ValueError("get_model_ica() requires an ICA returned by fit_ica(num_models>1).")
     n_models = W_white.shape[0]
-    if not 0 <= int(model) < n_models:
+    model_idx = int(model)
+    if not 0 <= model_idx < n_models:
         raise IndexError(f"model {model} out of range [0, {n_models}).")
 
-    comp_stds = np.asarray(ica._amica_comp_stds).squeeze()[np.newaxis, :]
-    W_corrected = W_white[int(model)] / comp_stds
+    comp_stds = np.asarray(ica._amica_comp_stds)
+    W_corrected = W_white[model_idx] / comp_stds.squeeze()[np.newaxis, :]
+    c_raw = getattr(result, "c_", None)
+    c_h = (
+        np.asarray(c_raw, dtype=np.float64)[model_idx]
+        if isinstance(c_raw, np.ndarray) or hasattr(c_raw, "__array__")
+        else None
+    )
+    base_pca_mean = getattr(ica, "_amica_base_pca_mean", ica.pca_mean_)
+    pca_mean_folded = fold_center_into_pca_mean(
+        base_pca_mean, ica.pca_components_, comp_stds, c_h, ica.n_components_
+    )
 
-    out = copy.copy(ica)  # shares pca/pre_whitener/info/amica_result_ (read-only)
-    out.unmixing_matrix_ = W_corrected
-    out.mixing_matrix_ = np.linalg.pinv(W_corrected)
-    out.exclude = []
-    out.labels_ = {}
-    out._amica_model_index = int(model)
-    return out
+    return build_mne_ica(
+        info=ica.info,
+        ch_names=list(ica.ch_names),
+        pre_whitener=ica.pre_whitener_,
+        pca_components=ica.pca_components_,
+        pca_mean=pca_mean_folded,
+        pca_explained_variance=ica.pca_explained_variance_,
+        unmixing_matrix=W_corrected,
+        n_components=ica.n_components_,
+        max_iter=getattr(ica, "max_iter", 2000),
+        n_iter=getattr(ica, "n_iter_", result.n_iter),
+        n_samples=getattr(ica, "n_samples_", 0),
+        current_fit=getattr(ica, "current_fit", "raw"),
+        reject=getattr(ica, "reject_", None),
+        amica_result=result,
+        model_index=model_idx,
+        comp_stds=comp_stds,
+        base_pca_mean=base_pca_mean,
+    )
 
 
 class _MnePrep:
