@@ -104,9 +104,7 @@ def _ggd_scaled_and_power(
 
     if rho_mode == "laplace":
         tmpy = jnp.abs(y_scaled)
-        log_abs = (
-            jnp.log(jnp.maximum(tmpy, tiny)) if need_log_abs else jnp.zeros((), dtype=dtype)
-        )
+        log_abs = jnp.log(jnp.maximum(tmpy, tiny)) if need_log_abs else jnp.zeros((), dtype=dtype)
     elif rho_mode == "gaussian":
         tmpy = y_scaled * y_scaled
         log_abs = (
@@ -151,9 +149,7 @@ def ggd_source_loglik(
     n_mix = alpha.shape[0]
     a_t, m_t, b_t, r_t = alpha.T, mu.T, beta.T, rho.T
     log_coeff = _ggd_log_coeff(a_t, b_t, r_t, dtype)
-    _, _, tmpy = _ggd_scaled_and_power(
-        y, m_t, b_t, r_t, rho_mode=rho_mode, need_log_abs=False
-    )
+    _, _, tmpy = _ggd_scaled_and_power(y, m_t, b_t, r_t, rho_mode=rho_mode, need_log_abs=False)
     log_w = log_coeff - tmpy
     if n_mix == 1:
         comp_ll = log_w[:, 0, :]
@@ -325,10 +321,7 @@ def accumulate_from_ggd_terms(
         lambda_tmp = r_tmpy - one
         lambda_n = jnp.sum(u * lambda_tmp * lambda_tmp, axis=2).T
 
-    if compute_rho:
-        rho_n = (r_t * jnp.sum(u * tmpy * log_abs, axis=2)).T
-    else:
-        rho_n = jnp.zeros_like(u_sum)
+    rho_n = (r_t * jnp.sum(u * tmpy * log_abs, axis=2)).T if compute_rho else jnp.zeros_like(u_sum)
 
     return (u_sum, mu_n, mu_d_le2, beta_d_le2, rho_n, kappa_n, lambda_n), g
 
