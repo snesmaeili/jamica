@@ -446,6 +446,8 @@ class AmicaICA:
         :class:`~mne.preprocessing.EOGRegression` uses it, and through the same
         MNE helper. Pair this with :meth:`export_model_fifs` when the
         individual models should also be readable without jamica installed.
+        If ``random_state`` is a NumPy :class:`~numpy.random.Generator` or
+        :class:`~numpy.random.RandomState`, it is saved as ``None``.
 
         Parameters
         ----------
