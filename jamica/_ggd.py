@@ -99,6 +99,11 @@ def _ggd_scaled_and_power(
     """Compute ``(y_scaled, log_abs, tmpy)`` on the ``(C, J, B)`` grid."""
     _validate_rho_mode(rho_mode)
     dtype = y.dtype
+    # The floor must be representable in the working dtype: a literal 1e-300
+    # underflows to 0.0 in float32, so log_abs becomes -inf and (rho - 1) * log_abs
+    # is 0 * -inf = NaN at rho = 1 (and tmpy * log_abs NaNs likewise). finfo.tiny is
+    # the smallest normal in the array's dtype, keeping log_abs finite in both
+    # float32 and float64.
     tiny = jnp.asarray(jnp.finfo(dtype).tiny, dtype=dtype)
     y_scaled = beta_t[:, :, None] * (y[:, None, :] - mu_t[:, :, None])
 
@@ -278,6 +283,9 @@ def accumulate_from_ggd_terms(
     u = resp if sample_weight is None else resp * sample_weight[None, None, :]
     u_sum = jnp.sum(u, axis=2).T
 
+    # For mu_d_le2 in all branches: fp / y_scaled = |fp| / |y_scaled| >= 0
+    # everywhere; clamping |y_scaled| at 1e-12 prevents a sign flip for
+    # -1e-12 < y_scaled < 0.
     if rho_mode == "laplace":
         abs_y = tmpy
         sign_y = jnp.where(y_scaled >= 0.0, one, neg_one)
@@ -306,7 +314,8 @@ def accumulate_from_ggd_terms(
         safe_abs = jnp.maximum(abs_y, tiny)
         # For rho == 1, |y|^(rho - 1) = 0**0 = 1 even at y_scaled == 0.
         # Otherwise tmpy / safe_abs = |y|^rho / |y| = |y|^(rho - 1), avoiding a
-        # second exp((rho - 1) * log_abs) pass.
+        # second exp((rho - 1) * log_abs) pass (and giving fp = 0 at y == 0
+        # for rho > 1).
         abs_y_rm1 = jnp.where(r3 == one, one, tmpy / safe_abs)
         abs_fp = r3 * abs_y_rm1
         sign_y = jnp.where(y_scaled >= 0.0, one, neg_one)
