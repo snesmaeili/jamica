@@ -1644,7 +1644,7 @@ def test_save_load_pca_scaled_and_multimodel(tmp_path):
     np.testing.assert_allclose(m_mm_loaded.transform(X_big), m_mm.transform(X_big), atol=1e-12)
     np.testing.assert_allclose(m_mm_loaded.result_.gm_, m_mm.result_.gm_, atol=1e-12)
 
-    # Without jamica_meta.json (e.g. plain Fortran output), shapes still infer from binaries
+    # Without jamica_meta.json, shapes still infer from the binary files
     (tmp_path / "mm" / "jamica_meta.json").unlink()
     m_mm_nometa = Amica.load(tmp_path / "mm")
     assert m_mm_nometa.result_.unmixing_matrix_white_.shape == (2, 4, 4)
@@ -1654,97 +1654,3 @@ def test_save_load_pca_scaled_and_multimodel(tmp_path):
     # Shared benchmark peak_rss_gib helper returns finite positive GiB
     rss = peak_rss_gib()
     assert np.isfinite(rss) and rss > 0.0
-
-
-def test_load_and_save_fortran_layout_multimodel_and_pca(tmp_path):
-    """Amica.load/save match Fortran amica17 model-slowest layout with PCA and M>1."""
-    from jamica import Amica, AmicaConfig
-
-    rng = np.random.default_rng(123)
-    J = 3
-
-    for nx, nw, M in [(4, 4, 1), (5, 4, 1), (4, 4, 2), (5, 4, 2)]:
-        d = tmp_path / f"fort_{nx}_{nw}_{M}"
-        d.mkdir()
-        W_f = rng.normal(size=(nw, nw, M))
-        A_f = rng.normal(size=(nw, nw, M))
-        S_f = rng.normal(size=(nx, nx))
-        c_f = rng.normal(size=(nw, M))
-        gm_f = np.linspace(1.0, float(M), M)
-        gm_f /= gm_f.sum()
-        mean_f = rng.normal(size=nx)
-        alpha_f = rng.random(size=(J, nw * M))
-        mu_f = rng.normal(size=(J, nw * M))
-        sbeta_f = rng.random(size=(J, nw * M)) + 0.5
-        rho_f = rng.uniform(1.1, 1.9, size=(J, nw * M))
-        LL_f = rng.normal(size=6)
-
-        def write_f(name: str, arr: np.ndarray, out_dir=d) -> None:
-            np.asarray(arr, dtype="<f8").ravel(order="F").tofile(out_dir / name)
-
-        write_f("W", W_f)
-        write_f("A", A_f.reshape((nw, nw * M), order="F"))
-        write_f("S", S_f)
-        write_f("c", c_f)
-        write_f("gm", gm_f)
-        write_f("mean", mean_f)
-        write_f("alpha", alpha_f)
-        write_f("mu", mu_f)
-        write_f("sbeta", sbeta_f)
-        write_f("rho", rho_f)
-        write_f("LL", LL_f)
-
-        res = Amica.load(d).result_
-        S_exp = S_f[:nw, :]
-        desphere_exp = np.linalg.pinv(S_exp)
-        np.testing.assert_allclose(res.whitener_, S_exp)
-        np.testing.assert_allclose(res.mean_, mean_f)
-        np.testing.assert_allclose(res.gm_, gm_f)
-        np.testing.assert_allclose(res.log_likelihood, LL_f)
-
-        if M == 1:
-            np.testing.assert_allclose(res.unmixing_matrix_white_, W_f[:, :, 0])
-            np.testing.assert_allclose(res.mixing_matrix_white_, A_f[:, :, 0])
-            np.testing.assert_allclose(res.mixing_matrix_sensor_, desphere_exp @ A_f[:, :, 0])
-            np.testing.assert_allclose(res.c_, c_f[:, 0])
-            np.testing.assert_allclose(res.alpha_, alpha_f)
-            np.testing.assert_allclose(res.mu_, mu_f)
-            np.testing.assert_allclose(res.sbeta_, sbeta_f)
-            np.testing.assert_allclose(res.rho_, rho_f)
-        else:
-            for h in range(M):
-                sl = slice(h * nw, (h + 1) * nw)
-                np.testing.assert_allclose(res.unmixing_matrix_white_[h], W_f[:, :, h])
-                np.testing.assert_allclose(res.mixing_matrix_white_[h], A_f[:, :, h])
-                np.testing.assert_allclose(
-                    res.mixing_matrix_sensor_[h], desphere_exp @ A_f[:, :, h]
-                )
-                np.testing.assert_allclose(res.c_[h], c_f[:, h])
-                np.testing.assert_allclose(res.alpha_[h], alpha_f[:, sl])
-                np.testing.assert_allclose(res.mu_[h], mu_f[:, sl])
-                np.testing.assert_allclose(res.sbeta_[h], sbeta_f[:, sl])
-                np.testing.assert_allclose(res.rho_[h], rho_f[:, sl])
-
-    # Verify Amica.save() writes Fortran model-slowest layout, whitened A, and full (nx, nx) S
-    X = rng.laplace(size=(6, 300))
-    m = Amica(
-        AmicaConfig(num_models=2, pcakeep=4, max_iter=2, do_newton=False, chunk_size=None),
-        random_state=7,
-    )
-    m.fit(X)
-    out = tmp_path / "saved_fort"
-    m.save(out)
-    res = m.result_
-
-    W_disk = np.fromfile(out / "W", dtype="<f8").reshape((4, 4, 2), order="F")
-    A_disk = np.fromfile(out / "A", dtype="<f8").reshape((4, 4, 2), order="F")
-    S_disk = np.fromfile(out / "S", dtype="<f8").reshape((6, 6), order="F")
-    c_disk = np.fromfile(out / "c", dtype="<f8").reshape((4, 2), order="F")
-    alpha_disk = np.fromfile(out / "alpha", dtype="<f8").reshape((3, 8), order="F")
-
-    np.testing.assert_allclose(S_disk[:4, :], res.whitener_)
-    for h in range(2):
-        np.testing.assert_allclose(W_disk[:, :, h], res.unmixing_matrix_white_[h])
-        np.testing.assert_allclose(A_disk[:, :, h], res.mixing_matrix_white_[h])
-        np.testing.assert_allclose(c_disk[:, h], res.c_[h])
-        np.testing.assert_allclose(alpha_disk[:, h * 4 : (h + 1) * 4], res.alpha_[h])

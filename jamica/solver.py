@@ -2139,10 +2139,12 @@ class Amica:
         return (A_sensor @ sources + offsets) / data_scale
 
     def save(self, outdir: str | Path) -> None:
-        """Save model to directory in AMICA-compatible format.
+        """Save model in jamica binary directory format.
 
-        Writes standard column-major float64 AMICA binary arrays plus a small
-        ``jamica_meta.json`` sidecar storing ``data_scale`` and fit metadata.
+        Writes little-endian column-major float64 arrays plus a
+        ``jamica_meta.json`` sidecar storing ``data_scale`` and fit metadata
+        in jamica binary directory format; not readable by Fortran AMICA or
+        EEGLAB tools.
 
         Parameters
         ----------
@@ -2154,44 +2156,25 @@ class Amica:
 
         outdir = Path(outdir)
         outdir.mkdir(parents=True, exist_ok=True)
-        n_models = int(self.result_.gm_.size)
 
-        # Save in Fortran AMICA column-major layout (model axis varies slowest):
-        #   W, A (whitened): (nw, nw, M)
-        #   c              : (nw, M)
-        #   alpha/mu/sbeta/rho: (J, nw, M)  [i.e. (J, nw*M), col = h*nw + i]
-        #   S              : (nx, nx) with whitener in S[:nw, :]
-        def save_binary(name: str, arr: np.ndarray, *, has_model_axis: bool = False):
-            a = np.asarray(arr, dtype="<f8")
-            if has_model_axis and n_models > 1:
-                if a.ndim == 2:
-                    a = a.T
-                elif a.ndim == 3:
-                    a = np.transpose(a, (1, 2, 0))
-            a.ravel(order="F").tofile(outdir / name)
+        # Save in jamica binary directory format (column-major float64)
+        def save_binary(name: str, arr: np.ndarray):
+            np.asarray(arr, dtype="<f8").ravel(order="F").tofile(outdir / name)
 
-        S = np.asarray(self.result_.whitener_, dtype="<f8")
-        nw, nx = S.shape
-        if nw < nx:
-            S_full = np.zeros((nx, nx), dtype="<f8")
-            S_full[:nw, :] = S
-        else:
-            S_full = S
-
-        save_binary("A", self.result_.mixing_matrix_white_, has_model_axis=True)
-        save_binary("W", self.result_.unmixing_matrix_white_, has_model_axis=True)
-        save_binary("S", S_full)
+        save_binary("A", self.result_.mixing_matrix_sensor_)
+        save_binary("W", self.result_.unmixing_matrix_white_)
+        save_binary("S", self.result_.whitener_)
         save_binary("mean", self.result_.mean_)
-        save_binary("alpha", self.result_.alpha_, has_model_axis=True)
-        save_binary("mu", self.result_.mu_, has_model_axis=True)
-        save_binary("rho", self.result_.rho_, has_model_axis=True)
-        save_binary("sbeta", self.result_.sbeta_, has_model_axis=True)
-        save_binary("c", self.result_.c_, has_model_axis=True)
+        save_binary("alpha", self.result_.alpha_)
+        save_binary("mu", self.result_.mu_)
+        save_binary("rho", self.result_.rho_)
+        save_binary("sbeta", self.result_.sbeta_)
+        save_binary("c", self.result_.c_)
         save_binary("gm", self.result_.gm_)
         save_binary("LL", self.result_.log_likelihood)
 
         meta = {
-            "n_models": n_models,
+            "n_models": int(self.result_.gm_.size),
             "n_components": int(self.result_.unmixing_matrix_white_.shape[-1]),
             "n_channels": int(self.result_.whitener_.shape[1]),
             "n_mix": int(self.result_.alpha_.shape[-2]),
@@ -2205,18 +2188,18 @@ class Amica:
 
     @classmethod
     def load(cls, outdir: str | Path) -> Amica:
-        """Load model from AMICA-compatible directory.
+        """Load model from jamica binary directory format.
 
-        Supports Fortran AMICA output directories and jamica checkpoints for
-        both single-model and multi-model fits, including PCA-reduced fits
-        (both Fortran's full ``(n_channels, n_channels)`` ``S`` and jamica's
-        compact ``(n_components, n_channels)`` ``S``), whitened-space ``A``,
-        and optional ``jamica_meta.json`` metadata (restoring ``data_scale``).
+        Reads checkpoints written by :meth:`Amica.save` in jamica binary
+        directory format; not readable by Fortran AMICA or EEGLAB tools.
+        Supports single-model and multi-model checkpoints, rectangular PCA
+        reduction (``pcakeep < n_channels``), and optional ``jamica_meta.json``
+        metadata (restoring ``data_scale``).
 
         Parameters
         ----------
         outdir : str or Path
-            Input directory containing AMICA binary files.
+            Input directory created by :meth:`Amica.save`.
 
         Returns
         -------
@@ -2232,29 +2215,22 @@ class Amica:
             json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
         )
 
-        def read_raw(name: str) -> np.ndarray | None:
+        # Helper to read binary double files in column-major order
+        def read_bin(name: str, shape: tuple[int, ...] | None = None):
             p = outdir / name
             if not p.exists():
                 return None
-            return np.fromfile(p, dtype="<f8")
-
-        # Unpack Fortran column-major arrays where the model axis varies slowest
-        # into jamica's leading-model-axis convention.
-        def unpack_model_array(
-            raw: np.ndarray, inner_shape: tuple[int, ...], n_models: int
-        ) -> np.ndarray:
-            if n_models == 1:
-                return raw.reshape(inner_shape, order="F")
-            if len(inner_shape) == 1:
-                return raw.reshape((inner_shape[0], n_models), order="F").T
-            return raw.reshape((*inner_shape, n_models), order="F").transpose(2, 0, 1)
+            data = np.fromfile(p, dtype="<f8")
+            if shape is not None:
+                data = data.reshape(shape, order="F")
+            return data
 
         # Load W and infer n_models / n_components
-        W_raw = read_raw("W")
+        W_raw = read_bin("W")
         if W_raw is None:
             raise FileNotFoundError(f"Could not find W in {outdir}")
 
-        gm_raw = read_raw("gm")
+        gm_raw = read_bin("gm")
         if gm_raw is not None:
             n_models = int(gm_raw.size)
             gm = gm_raw
@@ -2266,96 +2242,65 @@ class Amica:
         n_components = round(float(np.sqrt(n_comp_sq)))
         if rem != 0 or n_components * n_components != n_comp_sq:
             raise ValueError(f"W file size {W_raw.size} is incompatible with {n_models} models")
-        W = unpack_model_array(W_raw, (n_components, n_components), n_models)
+        W_shape: tuple[int, ...] = (
+            (n_components, n_components)
+            if n_models == 1
+            else (n_models, n_components, n_components)
+        )
+        W = W_raw.reshape(W_shape, order="F")
 
-        # Infer n_channels from present sensor-space files (handles both
-        # Fortran's full (nx, nx) S and jamica's compact (nw, nx) S).
-        mean_raw = read_raw("mean")
-        S_raw = read_raw("S")
-        A_raw = read_raw("A")
+        # Infer n_channels from present sensor-space files (handles pcakeep < n_channels)
+        mean_raw = read_bin("mean")
+        S_raw = read_bin("S")
+        A_raw = read_bin("A")
         if mean_raw is not None:
             n_channels = int(mean_raw.size)
-        elif "n_channels" in meta and S_raw is not None:
-            n_channels = int(meta["n_channels"])
-        elif S_raw is not None:
-            s_side = round(float(np.sqrt(int(S_raw.size))))
-            if S_raw.size % n_components == 0 and s_side * s_side != S_raw.size:
-                n_channels = int(S_raw.size // n_components)
-            elif s_side * s_side == S_raw.size:
-                n_channels = s_side
-            else:
-                n_channels = int(S_raw.size // n_components)
+        elif S_raw is not None and S_raw.size % n_components == 0:
+            n_channels = int(S_raw.size // n_components)
+        elif A_raw is not None and A_raw.size % (n_models * n_components) == 0:
+            n_channels = int(A_raw.size // (n_models * n_components))
         else:
             n_channels = n_components
 
-        if S_raw is None:
-            S = np.eye(n_components, n_channels, dtype=np.float64)
-        elif S_raw.size == n_components * n_channels:
-            S = S_raw.reshape((n_components, n_channels), order="F")
-        elif S_raw.size == n_channels * n_channels:
-            # Fortran amica17 writes full (n_channels, n_channels) S; keep first n_components rows
-            S = S_raw.reshape((n_channels, n_channels), order="F")[:n_components, :]
-        else:
-            raise ValueError(
-                f"S file size {S_raw.size} does not match ({n_components}, {n_channels}) "
-                f"or ({n_channels}, {n_channels})"
-            )
+        S = (
+            S_raw.reshape((n_components, n_channels), order="F")
+            if S_raw is not None
+            else np.eye(n_components, n_channels, dtype=np.float64)
+        )
         desphere = np.linalg.pinv(S)
-
-        # Fortran writes A in whitened space, shape (nw, nw, M). Also accept
-        # older sensor-space A of shape (nx, nw, M) when nx != nw.
-        if A_raw is not None and A_raw.size == n_models * n_components * n_components:
-            A_white = unpack_model_array(A_raw, (n_components, n_components), n_models)
-            A_sensor = desphere @ A_white if n_models == 1 else desphere[None, :, :] @ A_white
-        elif (
-            A_raw is not None
-            and n_channels != n_components
-            and A_raw.size == n_models * n_channels * n_components
-        ):
-            A_white = np.linalg.pinv(W)
-            A_sensor = unpack_model_array(A_raw, (n_channels, n_components), n_models)
+        A_white = np.linalg.pinv(W)
+        A_shape: tuple[int, ...] = (
+            (n_channels, n_components) if n_models == 1 else (n_models, n_channels, n_components)
+        )
+        if A_raw is not None:
+            A = A_raw.reshape(A_shape, order="F")
         else:
-            A_white = np.linalg.pinv(W)
-            A_sensor = desphere @ A_white if n_models == 1 else desphere[None, :, :] @ A_white
+            A = desphere @ A_white if n_models == 1 else desphere[None, :, :] @ A_white
 
         mean = mean_raw if mean_raw is not None else np.zeros(n_channels, dtype=np.float64)
 
-        c_raw = read_raw("c")
-        if c_raw is not None:
-            c = unpack_model_array(c_raw, (n_components,), n_models)
-        else:
-            c_shape: tuple[int, ...] = (
-                (n_components,) if n_models == 1 else (n_models, n_components)
-            )
+        c_shape: tuple[int, ...] = (n_components,) if n_models == 1 else (n_models, n_components)
+        c = read_bin("c", c_shape)
+        if c is None:
             c = np.zeros(c_shape, dtype=np.float64)
 
-        # Density parameters: Fortran layout is (n_mix, n_components * n_models)
-        alpha_raw = read_raw("alpha")
+        # Check size of alpha to infer n_mix
+        alpha_raw = read_bin("alpha")
         if alpha_raw is not None:
             n_mix = int(alpha_raw.size // (n_models * n_components))
-            mix_inner = (n_mix, n_components)
             mix_shape: tuple[int, ...] = (
-                mix_inner if n_models == 1 else (n_models, n_mix, n_components)
+                (n_mix, n_components) if n_models == 1 else (n_models, n_mix, n_components)
             )
-            alpha = unpack_model_array(alpha_raw, mix_inner, n_models)
-            mu_raw = read_raw("mu")
-            mu = (
-                unpack_model_array(mu_raw, mix_inner, n_models)
-                if mu_raw is not None
-                else np.zeros(mix_shape, dtype=np.float64)
-            )
-            sbeta_raw = read_raw("sbeta")
-            sbeta = (
-                unpack_model_array(sbeta_raw, mix_inner, n_models)
-                if sbeta_raw is not None
-                else np.ones(mix_shape, dtype=np.float64)
-            )
-            rho_raw = read_raw("rho")
-            rho = (
-                unpack_model_array(rho_raw, mix_inner, n_models)
-                if rho_raw is not None
-                else np.full(mix_shape, 1.5, dtype=np.float64)
-            )
+            alpha = alpha_raw.reshape(mix_shape, order="F")
+            mu = read_bin("mu", mix_shape)
+            if mu is None:
+                mu = np.zeros(mix_shape, dtype=np.float64)
+            sbeta = read_bin("sbeta", mix_shape)
+            if sbeta is None:
+                sbeta = np.ones(mix_shape, dtype=np.float64)
+            rho = read_bin("rho", mix_shape)
+            if rho is None:
+                rho = np.full(mix_shape, 1.5, dtype=np.float64)
         else:
             n_mix = 1
             mix_shape = (1, n_components) if n_models == 1 else (n_models, 1, n_components)
@@ -2364,7 +2309,7 @@ class Amica:
             sbeta = np.ones(mix_shape, dtype=np.float64)
             rho = np.full(mix_shape, 1.5, dtype=np.float64)
 
-        LL = read_raw("LL")
+        LL = read_bin("LL")
         if LL is None:
             LL = np.array([])
 
@@ -2376,7 +2321,7 @@ class Amica:
             unmixing_matrix_white_=W,
             mixing_matrix_white_=A_white,
             unmixing_matrix_sensor_=W @ S,
-            mixing_matrix_sensor_=A_sensor,
+            mixing_matrix_sensor_=A,
             whitener_=S,
             dewhitener_=desphere,
             mean_=mean,

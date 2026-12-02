@@ -10,8 +10,8 @@ explicit `JAX_ENABLE_X64=0` (and raising `RuntimeError` in `Amica.fit` if
 `dtype="float64"` is requested when x64 is disabled), made `mineig` scale-aware
 so Volt EEG and Tesla MEG data whiten without false flat-channel errors, fixed
 `Amica.transform` / `inverse_transform` for nonzero `c_` and multi-model fits,
-fixed `Amica.save` / `load` to match Fortran `amica17` column-major
-model-slowest layout (including whitened-space `A`, full `(n_channels, n_channels)` `S` with PCA reduction, `data_scale != 1`, and `num_models > 1`),
+fixed `Amica.save` / `load` round-trip persistence in jamica's binary directory
+format for `pcakeep < n_channels`, `data_scale != 1`, and `num_models > 1`,
 fixed `source_kurtosis` (`axis=-1`) and multi-model / `data_scale` handling in
 `jamica.viz`, repaired malformed docstrings in `jamica.likelihood` and
 `jamica.config`, and consolidated `peak_rss_gib()` in
