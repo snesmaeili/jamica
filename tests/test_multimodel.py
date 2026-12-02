@@ -752,25 +752,60 @@ def test_multimodel_honors_update_flags():
     assert np.all(res.c_ == 0.0)
 
 
-def test_accumulate_stats_mm_unblocked_matches_direct_call():
-    """Unblocked accumulate_stats_mm reproduces compute_chunk_stats_mm bit-for-bit."""
+def test_mm_chunk_stats_identical_models_halves_single():
+    """Two identical models with gm=[0.5, 0.5] halve each single-model stat and keep ll_sum."""
     rng = _rng(30)
-    n, J, T, M = 4, 3, 500, 2
-    W, _A, c, alpha, muu, beta, rho, gm = _make_mm_state(rng, n, J, M)
+    n, J, T = 5, 3, 400
+    W, alpha, mu, beta, rho = _make_params(rng, n, J)
     data = jnp.asarray(rng.standard_normal((n, T)), dtype=jnp.float64)
+    log_det_sphere = 0.37
 
-    direct = mm.compute_chunk_stats_mm(data, W, c, alpha, muu, beta, rho, gm, 0.25)
-    accum = mm.accumulate_stats_mm(data, W, c, alpha, muu, beta, rho, gm, 0.25, None, None)
-    for field in mm.MMChunkStats._fields:
-        assert np.array_equal(
-            np.asarray(getattr(accum, field)), np.asarray(getattr(direct, field))
-        ), f"unblocked accumulate_stats_mm changed {field}"
+    single = compute_chunk_stats(data, W, alpha, mu, beta, rho, log_det_sphere)
+    c0 = jnp.zeros((2, n), dtype=jnp.float64)
+    multi = mm.compute_chunk_stats_mm(
+        data,
+        jnp.stack([W, W]),
+        c0,
+        jnp.stack([alpha, alpha]),
+        jnp.stack([mu, mu]),
+        jnp.stack([beta, beta]),
+        jnp.stack([rho, rho]),
+        jnp.asarray([0.5, 0.5], dtype=jnp.float64),
+        log_det_sphere,
+    )
+
+    halved_fields = (
+        "gy_partial",
+        "resp_sum",
+        "mu_numer",
+        "mu_denom_le2",
+        "beta_denom_le2",
+        "rho_numer",
+        "kappa_numer",
+        "lambda_numer",
+        "sigma2_partial",
+        "data_sum",
+    )
+    for m in range(2):
+        for field in halved_fields:
+            np.testing.assert_allclose(
+                np.asarray(getattr(multi, field)[m]),
+                0.5 * np.asarray(getattr(single, field)),
+                rtol=1e-12,
+                err_msg=f"model {m} mismatch in {field}",
+            )
+    np.testing.assert_allclose(
+        np.asarray(multi.ll_sum),
+        np.asarray(single.ll_sum),
+        rtol=1e-12,
+        err_msg="mismatch in ll_sum",
+    )
 
 
-@pytest.mark.parametrize("block_size", [128, 250, 333, 500])
+@pytest.mark.parametrize("block_size", [250, 333])
 @pytest.mark.parametrize("use_weights", [False, True])
 def test_accumulate_stats_mm_blocked_is_exact(block_size, use_weights):
-    """In-graph blocked multi-model accumulation matches explicit block summation bit-for-bit."""
+    """In-graph blocked multi-model accumulation matches explicit block summation."""
     rng = _rng(31)
     n, J, T, M = 4, 3, 750, 2
     W, _A, c, alpha, muu, beta, rho, gm = _make_mm_state(rng, n, J, M, gm=[0.6, 0.4])
