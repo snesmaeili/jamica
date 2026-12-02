@@ -373,32 +373,6 @@ def test_raw_decim_keeps_full_posterior_grid():
     assert np.allclose(amica.model_posteriors_.sum(axis=0), 1.0, atol=1e-8)
 
 
-def test_raw_decim_mask_marks_strided_samples():
-    """Strided decimation marks only the kept samples True while posteriors stay finite."""
-    raw = _make_raw(seed=22)
-    amica = AmicaICA(n_models=2, n_components=4, max_iter=40, random_state=0, decim=2).fit(raw)
-
-    mask = amica.fit_sample_mask_
-    assert mask.shape == (len(raw.times),)
-    assert mask[::2].all()
-    assert not mask[1::2].any()
-    assert int(mask.sum()) == amica._prep.n_samples
-    assert np.isfinite(amica.model_posteriors_).all()
-
-    # Strided decim + BAD annotations: mask skips BAD and odd good samples,
-    # posteriors are NaN only on BAD.
-    sfreq = int(raw.info["sfreq"])
-    raw_bad = raw.copy()
-    raw_bad.set_annotations(mne.Annotations(onset=2.0, duration=1.0, description="BAD_seg"))
-    amica_bad = AmicaICA(n_models=2, n_components=4, max_iter=20, random_state=0, decim=2).fit(
-        raw_bad
-    )
-    assert int(amica_bad.fit_sample_mask_.sum()) == amica_bad._prep.n_samples
-    assert not amica_bad.fit_sample_mask_[2 * sfreq : 3 * sfreq].any()
-    assert np.isnan(amica_bad.model_posteriors_[:, 2 * sfreq : 3 * sfreq]).all()
-    assert np.isfinite(amica_bad.model_posteriors_[:, : 2 * sfreq]).all()
-
-
 def test_raw_amplitude_rejection_masks_and_nans_excluded_samples():
     """Rejected epochs are False in the mask and NaN in the posteriors."""
     raw = _make_raw(n_ch=6, tseg=800, seed=23)
@@ -433,27 +407,19 @@ def test_raw_amplitude_rejection_masks_and_nans_excluded_samples():
     assert not mask[3 * sfreq : 4 * sfreq].all()
 
 
-def test_raw_bad_annotations_masked_and_excluded_from_fit():
-    """BAD-annotated samples are False in the mask and do not enter the fit."""
-    raw = _make_raw(n_ch=6, tseg=800, seed=23)
-    data = raw.get_data()
-    sfreq = int(raw.info["sfreq"])
-    data[:, 3 * sfreq : 4 * sfreq] *= 500.0
-    raw._data = data
-    raw.set_annotations(mne.Annotations(onset=3.0, duration=1.0, description="BAD_segment"))
-    kwargs = {"n_models": 2, "n_components": 4, "max_iter": 40, "random_state": 0}
+def test_cropped_raw_bad_annotation_mask():
+    """Cropped Raw (first_samp != 0) aligns fit_sample_mask_ with MNE NaN rejection."""
+    raw = _make_raw(n_ch=6, tseg=800, seed=26)
+    raw.set_annotations(mne.Annotations(onset=5.0, duration=1.5, description="BAD_segment"))
+    cropped = raw.copy().crop(tmin=2.0, tmax=12.0)
+    assert cropped.first_samp > 0
 
-    amica = AmicaICA(**kwargs).fit(raw)
-    mask = amica.fit_sample_mask_
-    assert not mask[3 * sfreq : 4 * sfreq].any()
-    assert mask.sum() == amica._prep.n_samples == len(raw.times) - sfreq
+    expected_mask = ~np.isnan(cropped.get_data(reject_by_annotation="NaN")[0])
+    assert not expected_mask.all() and expected_mask.any()
 
-    good = mne.io.RawArray(raw.get_data(reject_by_annotation="omit"), raw.info, verbose="ERROR")
-    np.testing.assert_allclose(amica._W_all, AmicaICA(**kwargs).fit(good)._W_all)
-
-    kept = AmicaICA(**kwargs, reject_by_annotation=False).fit(raw)
-    assert kept.fit_sample_mask_.all()
-    assert kept._prep.n_samples == len(raw.times)
+    amica = AmicaICA(n_models=2, n_components=4, max_iter=15, random_state=0).fit(cropped)
+    np.testing.assert_array_equal(amica.fit_sample_mask_, expected_mask)
+    assert int(amica.fit_sample_mask_.sum()) == amica.models_[0].n_samples_
 
 
 def test_epochs_decim_keeps_public_epoch_shape():
@@ -468,7 +434,7 @@ def test_epochs_decim_keeps_public_epoch_shape():
     assert mask.shape == (len(epochs), len(epochs.times))
     assert mask[:, ::2].all()
     assert not mask[:, 1::2].any()
-    assert int(mask.sum()) == amica._prep.n_samples
+    assert int(mask.sum()) == amica.models_[0].n_samples_
 
 
 def test_epochs_amplitude_rejection_masks_and_nans_dropped_epochs():
@@ -487,7 +453,7 @@ def test_epochs_amplitude_rejection_masks_and_nans_dropped_epochs():
     assert mask.shape == (len(epochs_bad), len(epochs_bad.times))
     assert not mask[2].any()
     assert mask[0].all() and mask[1].all()
-    assert int(mask.sum()) == amica._prep.n_samples
+    assert int(mask.sum()) == amica.models_[0].n_samples_
     assert np.isnan(post[:, 2, :]).all()
     assert np.isfinite(post[:, 0, :]).all()
     assert np.allclose(post[:, 0, :].sum(axis=0), 1.0, atol=1e-8)
