@@ -13,35 +13,13 @@ level above them, on the parent.
 
 from __future__ import annotations
 
-import contextlib
-
 import numpy as np
 
+from ._mne_common import build_mne_ica
+from ._mne_common import fold_center_into_pca_mean as _fold_center_into_pca_mean
 from .mne_integration import _prepare_mne_input
 
 __all__ = ["AmicaICA", "read_amica_ica"]
-
-
-def _fold_center_into_pca_mean(pca_mean, pca_components, comp_stds, c_h, n_comp):
-    """Express an AMICA model centre as an offset to MNE's ``pca_mean_``.
-
-    AMICA's sources for model ``h`` are ``W_h @ (x_white - c_h)``, where
-    ``x_white`` is what the fit was given: the PCA projection scaled to unit
-    variance per component. MNE instead computes
-    ``unmixing_matrix_ @ pca_components_[:n] @ (x_prewhitened - pca_mean_)``.
-
-    Writing ``P`` for ``pca_components[:n_comp]`` and ``D`` for
-    ``diag(comp_stds)``, matching the two expressions requires
-    ``D^-1 P delta = c_h``, i.e. ``P delta = D c_h``. ``P`` has orthonormal
-    rows, so ``delta = P.T @ (comp_stds * c_h)``.
-
-    Returns
-    -------
-    np.ndarray, shape (n_channels,)
-        The per-model ``pca_mean_``. Equals ``pca_mean`` when ``c_h`` is zero.
-    """
-    scaled = np.asarray(comp_stds).ravel()[:n_comp] * np.asarray(c_h).ravel()[:n_comp]
-    return np.asarray(pca_mean) + pca_components[:n_comp].T @ scaled
 
 
 class AmicaICA:
@@ -69,6 +47,12 @@ class AmicaICA:
         Decimation factor applied before fitting. See Notes on posteriors.
     fit_params : dict | None
         Extra keywords forwarded to :class:`~jamica.config.AmicaConfig`.
+    reject_by_annotation : bool
+        Whether to omit bad segments from the data before fitting. If ``True``
+        (default), annotated segments whose description begins with ``'bad'`` are
+        omitted. If ``False``, no rejection based on annotations is performed.
+
+        Has no effect if ``inst`` is not a :class:`mne.io.Raw` object.
     verbose : bool | None
         Verbosity.
 
@@ -86,7 +70,7 @@ class AmicaICA:
         ``p(h | x_t)`` on the ORIGINAL input sampling grid: ``(n_models,
         n_times)`` for Raw and ``(n_models, n_epochs, n_times)`` for Epochs,
         regardless of any decimation used while fitting. Points excluded from
-        the fit by epoch rejection are ``NaN``.
+        the fit by epoch or annotation rejection are ``NaN``.
     fit_sample_mask_ : np.ndarray of bool
         Which points of that same grid entered the optimisation --
         ``(n_times,)`` for Raw, ``(n_epochs, n_times)`` for Epochs. See
@@ -110,15 +94,16 @@ class AmicaICA:
     def __init__(
         self,
         n_models: int = 1,
-        n_components: int | None = None,
+        n_components: int | float | None = None,
         max_iter: int = 2000,
         num_mix: int = 3,
-        random_state: int | None = None,
+        random_state=None,
         picks=None,
         reject=None,
         flat=None,
         decim=None,
         fit_params: dict | None = None,
+        reject_by_annotation: bool | str | None = True,
         verbose=None,
     ):
         if int(n_models) < 1:
@@ -133,6 +118,7 @@ class AmicaICA:
         self.flat = flat
         self.decim = decim
         self.fit_params = fit_params
+        self.reject_by_annotation = reject_by_annotation
         self.verbose = verbose
         self._models = None
 
@@ -165,6 +151,7 @@ class AmicaICA:
             reject=self.reject,
             flat=self.flat,
             decim=self.decim,
+            reject_by_annotation=self.reject_by_annotation,
             verbose=self.verbose,
         )
 
@@ -221,58 +208,32 @@ class AmicaICA:
     # children
     # ------------------------------------------------------------------
     def _build_child(self, picked_info, model_index, prep):
-        """Materialise model ``model_index`` as an ordinary ``ICA``.
-
-        Constructed by assignment rather than by calling ``ICA.fit()``: MNE's
-        fit sorts components by explained variance afterwards, which would
-        break the correspondence between an AMICA component and its density
-        parameters (``alpha`` / ``mu`` / ``beta`` / ``rho``) in
-        ``amica_result_``.
-        """
-        from mne.preprocessing import ICA
-
+        """Materialise model ``model_index`` as an ordinary ``ICA``."""
         n_comp = prep.n_comp
         w_h = self._W_all[model_index]
         c_h = self._c_all[model_index] if self._c_all.shape[0] > model_index else None
-
-        # MNE validates ``method`` at __init__; set a known value and override.
-        ica = ICA(n_components=n_comp, method="infomax", max_iter=self.max_iter)
-
-        ica.info = picked_info.copy()
-        ica.ch_names = list(self.ch_names)
-        ica.pre_whitener_ = prep.pre_whitener
-        ica.pca_components_ = prep.pca_components
-        ica.pca_explained_variance_ = prep.pca_explained_variance
-
-        # Per-model centre, folded in. Its own array per child, never shared.
-        if c_h is None or not np.any(c_h):
-            ica.pca_mean_ = np.array(prep.pca_mean, copy=True)
-        else:
-            ica.pca_mean_ = _fold_center_into_pca_mean(
-                prep.pca_mean, prep.pca_components, prep.comp_stds, c_h, n_comp
-            )
-
-        ica.n_components_ = n_comp
-        ica.unmixing_matrix_ = w_h / prep.comp_stds.squeeze()[np.newaxis, :]
-        ica.mixing_matrix_ = np.linalg.pinv(ica.unmixing_matrix_)
-
-        ica.n_iter_ = self.n_iter_
-        ica.n_samples_ = prep.n_samples
-        ica.current_fit = self._inst_kind
-        ica.method = "amica"
-        ica.labels_ = {}
-        ica.exclude = []
-        ica.reject_ = self.reject
-        ica.drop_inds_ = np.array([], dtype=int)
-        with contextlib.suppress(Exception):
-            ica._ica_names = [f"ICA{ii:03d}" for ii in range(n_comp)]
-
-        # Identify which AMICA model this view came from, and keep the full fit
-        # reachable from any child.
-        ica._amica_model_index = int(model_index)
-        ica.amica_result_ = self.amica_result_
-        ica._amica_comp_stds = prep.comp_stds
-        return ica
+        pca_mean_folded = _fold_center_into_pca_mean(
+            prep.pca_mean, prep.pca_components, prep.comp_stds, c_h, n_comp
+        )
+        return build_mne_ica(
+            info=picked_info,
+            ch_names=list(self.ch_names),
+            pre_whitener=prep.pre_whitener,
+            pca_components=prep.pca_components,
+            pca_mean=pca_mean_folded,
+            pca_explained_variance=prep.pca_explained_variance,
+            unmixing_matrix=w_h / prep.comp_stds.squeeze()[np.newaxis, :],
+            n_components=n_comp,
+            max_iter=self.max_iter,
+            n_iter=self.n_iter_,
+            n_samples=prep.n_samples,
+            current_fit=self._inst_kind,
+            reject=self.reject,
+            amica_result=self.amica_result_,
+            model_index=model_index,
+            comp_stds=prep.comp_stds,
+            base_pca_mean=prep.pca_mean,
+        )
 
     @property
     def models_(self):
@@ -289,49 +250,48 @@ class AmicaICA:
 
         ``True`` where the sample contributed. Epoch rejection (``reject`` /
         ``flat``) sets ``False`` on the dropped epochs and on any trailing
-        segment shorter than one epoch.
-
-        Decimation does **not** clear the mask. ``scipy.signal.decimate`` applies
-        an anti-aliasing FIR filter before downsampling, so each retained point
-        is a weighted combination of its neighbours and every input sample
-        contributes to the fit. Marking the non-retained grid points ``False``
-        would misdescribe that.
+        segment shorter than one epoch. ``reject_by_annotation`` sets ``False``
+        on bad-annotated spans. Strided decimation (``decim > 1``) marks only
+        the kept strided samples ``True`` so ``fit_sample_mask_.sum()`` equals
+        the number of samples passed to AMICA.
         """
         mask = prep.fit_sample_mask
-        if self._inst_kind == "raw":
-            out = np.ones(len(inst.times), dtype=bool)
-            if mask is not None and mask.shape[0] == out.shape[0]:
-                out = np.asarray(mask, dtype=bool).copy()
-            return out
-        n_epochs, n_times = len(inst), len(inst.times)
-        return np.ones((n_epochs, n_times), dtype=bool)
+        expected_shape = (
+            (len(inst.times),) if self._inst_kind == "raw" else (len(inst), len(inst.times))
+        )
+        if mask is not None and mask.shape == expected_shape:
+            return np.asarray(mask, dtype=bool).copy()
+        return np.ones(expected_shape, dtype=bool)
 
     def _posteriors_on_input_grid(self, inst):
         """``p(h|x_t)`` for every point of the input timeline.
 
-        Samples excluded from the fit by epoch rejection are returned as ``NaN``
-        rather than as a value the fit never saw.
+        Samples excluded from the fit by epoch or annotation rejection are
+        returned as ``NaN`` rather than as a value the fit never saw. Strided
+        decimation does not introduce ``NaN`` because posteriors are evaluated
+        across the full non-rejected grid.
         """
         post = self.get_model_probabilities(inst)
-        mask = self.fit_sample_mask_
-        if mask is not None and not mask.all():
+        valid_mask = getattr(self._prep, "valid_sample_mask", self.fit_sample_mask_)
+        if valid_mask is not None and valid_mask.shape == post.shape[1:] and not valid_mask.all():
             post = np.array(post, dtype=float, copy=True)
-            if post.ndim == 2:
-                post[:, ~mask] = np.nan
-            else:
-                post[:, ~mask] = np.nan
+            post[:, ~valid_mask] = np.nan
         return post
 
-    def get_model_probabilities(self, inst):
+    def get_model_probabilities(self, inst, *, chunk_size: int | None = None):
         """Model posteriors ``p(h | x_t)`` evaluated on new data.
 
         Recomputed from the fitted parameters, not resampled from the fit-time
-        posterior array.
+        posterior array. Channels are matched by name against ``self.ch_names``,
+        and long recordings are evaluated in bounded time chunks.
 
         Parameters
         ----------
         inst : mne.io.Raw | mne.Epochs
-            Data with the same channels as the fit.
+            Data containing all channels in ``self.ch_names`` (in any order).
+        chunk_size : int | None
+            Optional number of samples per evaluation chunk. When ``None``
+            (default), chosen automatically from available memory.
 
         Returns
         -------
@@ -343,12 +303,22 @@ class AmicaICA:
 
         from .mne_integration import _extract_data
         from .multimodel import compute_model_posteriors
+        from .solver import _choose_chunk_size
 
         if self._models is None:
             raise RuntimeError("AmicaICA is not fitted; call fit() first.")
 
+        inst_ch_names = list(inst.info["ch_names"])
+        ch_to_idx = {name: i for i, name in enumerate(inst_ch_names)}
+        missing = [name for name in self.ch_names if name not in ch_to_idx]
+        if missing:
+            raise ValueError(
+                f"Input data is missing {len(missing)} channel(s) used during fit: {missing[:5]}"
+            )
+        picks_idx = np.array([ch_to_idx[name] for name in self.ch_names], dtype=int)
+
         prep = self._prep
-        data_white = prep.project(_extract_data(inst, prep.picks_idx))
+        data_white = prep.project(_extract_data(inst, picks_idx))
 
         res = self.amica_result_
         # ``sbeta_`` stores verbatim the array the solver passes as ``beta`` to
@@ -362,21 +332,54 @@ class AmicaICA:
         if alpha.ndim == 2:
             alpha, mu, beta, rho = alpha[None], mu[None], beta[None], rho[None]
 
+        n_samples = data_white.shape[1]
+        if chunk_size is None:
+            eff_chunk = _choose_chunk_size(
+                n_samples,
+                self.n_components_,
+                alpha.shape[1] * max(1, self.n_models_),
+                dtype=np.float64,
+            )
+        else:
+            if isinstance(chunk_size, bool) or int(chunk_size) < 1:
+                raise ValueError(f"chunk_size must be a positive integer, got {chunk_size!r}.")
+            eff_chunk = int(chunk_size)
+
+        gm = np.asarray(self.model_weights_)
         # log_det_sphere is identical across models, so it cancels in the
         # softmax over h and can be left at zero here.
-        post = np.asarray(
-            compute_model_posteriors(
-                data_white,
-                self._W_all,
-                self._c_all,
-                alpha,
-                mu,
-                beta,
-                rho,
-                np.asarray(self.model_weights_),
-                log_det_sphere=0.0,
+        if n_samples <= eff_chunk:
+            post = np.asarray(
+                compute_model_posteriors(
+                    data_white,
+                    self._W_all,
+                    self._c_all,
+                    alpha,
+                    mu,
+                    beta,
+                    rho,
+                    gm,
+                    log_det_sphere=0.0,
+                )
             )
-        )
+        else:
+            chunks = [
+                np.asarray(
+                    compute_model_posteriors(
+                        data_white[:, start : start + eff_chunk],
+                        self._W_all,
+                        self._c_all,
+                        alpha,
+                        mu,
+                        beta,
+                        rho,
+                        gm,
+                        log_det_sphere=0.0,
+                    )
+                )
+                for start in range(0, n_samples, eff_chunk)
+            ]
+            post = np.concatenate(chunks, axis=1)
 
         if not isinstance(inst, BaseRaw):
             n_epochs, n_times = len(inst), len(inst.times)
@@ -443,6 +446,8 @@ class AmicaICA:
         :class:`~mne.preprocessing.EOGRegression` uses it, and through the same
         MNE helper. Pair this with :meth:`export_model_fifs` when the
         individual models should also be readable without jamica installed.
+        If ``random_state`` is a NumPy :class:`~numpy.random.Generator` or
+        :class:`~numpy.random.RandomState`, it is saved as ``None``.
 
         Parameters
         ----------
@@ -465,6 +470,13 @@ class AmicaICA:
         import dataclasses
 
         prep = self._prep
+        serializable_rs = (
+            int(self.random_state)
+            if isinstance(self.random_state, (int, np.integer))
+            and not isinstance(self.random_state, bool)
+            else None
+        )
+        valid_mask = getattr(prep, "valid_sample_mask", prep.fit_sample_mask)
         return {
             "jamica_format": 1,
             "params": {
@@ -472,11 +484,12 @@ class AmicaICA:
                 "n_components": self.n_components,
                 "max_iter": self.max_iter,
                 "num_mix": self.num_mix,
-                "random_state": self.random_state,
+                "random_state": serializable_rs,
                 "reject": self.reject,
                 "flat": self.flat,
                 "decim": self.decim,
                 "fit_params": self.fit_params,
+                "reject_by_annotation": self.reject_by_annotation,
             },
             "fitted": {
                 "n_models_": int(self.n_models_),
@@ -505,6 +518,7 @@ class AmicaICA:
                 "fit_sample_mask": (
                     None if prep.fit_sample_mask is None else np.asarray(prep.fit_sample_mask)
                 ),
+                "valid_sample_mask": None if valid_mask is None else np.asarray(valid_mask),
                 "decim": prep.decim,
             },
             "result": dataclasses.asdict(self.amica_result_),
@@ -616,6 +630,7 @@ def read_amica_ica(fname):
         n_samples=int(prep_d["n_samples"]),
         fit_sample_mask=prep_d["fit_sample_mask"],
         decim=prep_d["decim"],
+        valid_sample_mask=prep_d.get("valid_sample_mask", prep_d["fit_sample_mask"]),
     )
     out.amica_result_ = AmicaResult(**state["result"])
     out._inst_kind = fitted["inst_kind"]

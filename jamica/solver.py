@@ -1032,102 +1032,117 @@ class AmicaResult:
     sample_mask_: np.ndarray | None = None
     n_rejected_: int = 0
 
-    def to_mne(self, info):
-        """Convert results to MNE ICA object.
+    def to_mne(self, info, model_idx: int = 0):
+        """Convert results to an MNE ``ICA`` object.
 
-        AMICA decomposes as: ``sources = W @ S @ (x - mean)``
-        where W is the unmixing matrix in whitened space and S is the
-        sphering/whitening matrix.
+        AMICA decomposes sensor data ``x`` for model ``h`` as::
 
-        MNE's ICA reconstructs via:
-        ``unmixing_full = unmixing_ @ pca_components_[:n_comp]``
-        ``mixing_full = pca_components_.T @ mixing_``
+            sources = W_h @ (S @ (data_scale * x - mean) - c_h)
+                    = (W_h @ S) @ (data_scale * x - (mean + dewhitener @ c_h))
 
-        To make these equivalent we use QR decomposition on the combined
-        transform ``W @ S`` to extract an orthonormal ``pca_components_``
-        (Q.T) and a square ``unmixing_matrix_`` (R), satisfying MNE's
-        requirement that ``pca_components_`` has orthonormal rows.
+        MNE's ``ICA._transform`` computes::
+
+            sources = unmixing_matrix_ @ pca_components_[:n_comp] @ (x / pre_whitener_ - pca_mean_)
+
+        We set ``pre_whitener_ = 1 / data_scale``, fold ``dewhitener @ c_h``
+        into ``pca_mean_``, and use reduced QR on ``(W_h @ S).T = Q @ R`` so
+        ``pca_components_[:n_comp] = Q.T`` (orthonormal rows) and
+        ``unmixing_matrix_ = R.T`` satisfy ``R.T @ Q.T == W_h @ S`` exactly.
 
         Parameters
         ----------
         info : mne.Info
             Measurement info (from the Raw/Epochs used for fitting).
+        model_idx : int
+            Model index to export when ``self`` is a multi-model fit. Must be
+            ``0`` for single-model results. Default is ``0``.
 
         Returns
         -------
         ica : mne.preprocessing.ICA
-            Fitted MNE ICA object compatible with plot_components(),
-            get_sources(), apply(), and ICLabel.
+            Fitted MNE ICA object compatible with ``plot_components()``,
+            ``get_sources()``, ``apply()``, and ICLabel.
         """
-        try:
-            from mne.preprocessing import ICA
-        except ImportError as err:
-            raise ImportError("MNE-Python is required for to_mne().") from err
+        from ._mne_common import build_mne_ica
 
-        W = np.asarray(self.unmixing_matrix_white_)  # (n_comp, n_comp)
-        S = np.asarray(self.whitener_)  # (n_comp, n_ch)
+        W_all = np.asarray(self.unmixing_matrix_white_, dtype=np.float64)
+        c_all = np.asarray(self.c_, dtype=np.float64)
+        if W_all.ndim == 3:
+            n_models = W_all.shape[0]
+            if not -n_models <= model_idx < n_models:
+                raise IndexError(f"model_idx={model_idx} out of range for {n_models} models")
+            model_idx = int(model_idx % n_models)
+            W = W_all[model_idx]
+            c_h = c_all[model_idx]
+        else:
+            if model_idx != 0:
+                raise IndexError(f"model_idx={model_idx} out of range for single-model result")
+            W = W_all
+            c_h = c_all
+
+        S = np.asarray(self.whitener_, dtype=np.float64)  # (n_comp, n_ch)
+        desphere = np.asarray(self.dewhitener_, dtype=np.float64)  # (n_ch, n_comp)
+        mean = np.asarray(self.mean_, dtype=np.float64)  # (n_ch,)
+        data_scale = float(self.data_scale)
+
         n_components = W.shape[0]
         n_channels = S.shape[1]
 
-        # Combined transform: sources = WS @ (x - mean)
+        info_ch_names = list(info["ch_names"])
+        if len(info_ch_names) < n_channels:
+            raise ValueError(
+                f"info has {len(info_ch_names)} channels, fewer than the {n_channels} "
+                "channels in the AMICA result."
+            )
+        ch_names = info_ch_names[:n_channels]
+        if len(info_ch_names) > n_channels:
+            try:
+                import mne
+
+                picked_info = (
+                    mne.pick_info(info, np.arange(n_channels))
+                    if isinstance(info, mne.Info)
+                    else info
+                )
+            except ImportError:
+                picked_info = info
+        else:
+            picked_info = info
+
+        # Combined transform: sources = (W @ S) @ (data_scale * x - (mean + desphere @ c_h))
         WS = W @ S  # (n_comp, n_ch)
 
-        # QR decomposition: WS.T = Q @ R  =>  WS = R.T @ Q.T
-        # Q.T is orthonormal (n_comp, n_ch) — use as pca_components_
-        # R.T is square (n_comp, n_comp) — use as unmixing_matrix_ (before norms)
+        # Reduced QR: WS.T = Q @ R  =>  WS = R.T @ Q.T
         Q, R = np.linalg.qr(WS.T, mode="reduced")  # Q: (n_ch, n_comp), R: (n_comp, n_comp)
-        pca_components = Q.T  # (n_comp, n_ch) — orthonormal rows
-        unmixing_raw = R.T  # (n_comp, n_comp) — square
+        pca_components = Q.T  # (n_comp, n_ch) orthonormal rows
+        unmixing = R.T  # (n_comp, n_comp), operates directly on Q.T @ x_centered
 
-        # Verify: WS ≈ unmixing_raw @ pca_components
-        # (this is exact by QR construction)
+        # Complete Q.T to a full (n_ch, n_ch) orthonormal basis so MNE's apply()
+        # preserves the orthogonal PCA residual when n_components < n_channels.
+        if n_components < n_channels:
+            U_full, _, _ = np.linalg.svd(Q, full_matrices=True)
+            pca_full = np.vstack([pca_components, U_full[:, n_components:].T])
+        else:
+            pca_full = pca_components
 
-        ica = ICA(n_components=n_components, method="infomax")
+        pca_mean = mean + desphere @ c_h
+        pre_whitener = np.full((n_channels, 1), 1.0 / data_scale, dtype=np.float64)
+        pca_explained_variance = np.ones(n_channels, dtype=np.float64)
 
-        # Build full orthonormal pca_components (n_ch, n_ch).
-        # First n_comp rows = Q.T from QR. Complete to orthonormal basis
-        # using SVD of Q to get its orthogonal complement.
-        U_full, _, _Vt_full = np.linalg.svd(Q, full_matrices=True)
-        # U_full: (n_ch, n_ch) orthonormal columns
-        # First n_comp columns span same space as Q
-        # Remaining columns span the null space
-        pca_full = U_full.T  # (n_ch, n_ch) — orthonormal rows
-        # But we need the first n_comp rows to be exactly Q.T (= pca_components)
-        # SVD may reorder/flip signs. Use Q directly and append null space.
-        null_space = U_full[:, n_components:]  # (n_ch, n_ch - n_comp)
-        pca_full = np.vstack([pca_components, null_space.T])
-        ica.pca_components_ = pca_full
-
-        ica.pca_mean_ = np.asarray(self.mean_)
-        ica.pre_whitener_ = np.ones((n_channels, 1))
-
-        # pca_explained_variance_ — MNE divides unmixing by sqrt(variance)
-        # during fit(). We need to match that convention.
-        # Since our pca_components are orthonormal, the "variance" each
-        # component explains is the squared column norm of unmixing_raw.
-        col_var = np.sum(unmixing_raw**2, axis=0)
-        col_var[col_var == 0] = 1.0
-        pca_explained_variance = np.ones(n_channels)
-        pca_explained_variance[:n_components] = col_var
-        ica.pca_explained_variance_ = pca_explained_variance
-
-        # Apply MNE's normalization: unmixing /= sqrt(variance)
-        norms = np.sqrt(col_var)
-        ica.unmixing_matrix_ = unmixing_raw / norms
-        ica.mixing_matrix_ = np.linalg.pinv(ica.unmixing_matrix_)
-
-        # Metadata
-        ica.n_components_ = n_components
-        ica.n_pca_components = n_channels
-        ica.info = info
-        ica.ch_names = info["ch_names"][:n_channels]
-        ica.n_iter_ = self.n_iter
-        ica.current_fit = "raw"
-        ica.method = "amica"
-        ica._is_fitted = True
-        ica._ica_names = [f"ICA{ii:03d}" for ii in range(n_components)]
-
-        return ica
+        return build_mne_ica(
+            info=picked_info,
+            ch_names=ch_names,
+            pre_whitener=pre_whitener,
+            pca_components=pca_full,
+            pca_mean=pca_mean,
+            pca_explained_variance=pca_explained_variance,
+            unmixing_matrix=unmixing,
+            n_components=n_components,
+            n_iter=self.n_iter,
+            current_fit="raw",
+            amica_result=self,
+            model_index=model_idx,
+        )
 
 
 def _gpu_memory_budget_bytes(memory_fraction: float) -> float | None:

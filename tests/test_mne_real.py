@@ -421,3 +421,369 @@ def test_fit_ica_rejects_out_of_range_n_components(mne, bad):
 
     with pytest.raises(ValueError, match="at least 2 components"):
         fit_ica(raw, n_components=bad, max_iter=3, fit_params={"do_newton": False})
+
+
+def test_result_to_mne_exact_sources_and_reconstruction(mne):
+    """AmicaResult.to_mne matches Amica.transform, reconstructs Raw, and supports M>1."""
+    from jamica import Amica, AmicaConfig
+
+    rng = np.random.default_rng(19)
+    n_ch, n_samp = 6, 1200
+    A_mix = rng.standard_normal((n_ch, n_ch))
+    shift = np.linspace(0.5, 2.0, n_ch)[:, None]
+    data = (A_mix @ rng.laplace(size=(n_ch, n_samp)) + shift) * 500.0  # triggers data_scale < 1
+    info = mne.create_info([f"EEG{i:03d}" for i in range(n_ch)], sfreq=250.0, ch_types="eeg")
+    raw = mne.io.RawArray(data, info, verbose="ERROR")
+
+    # Single-model with PCA reduction, nonzero c_, and non-unit data_scale
+    m1 = Amica(
+        AmicaConfig(
+            pcakeep=4,
+            max_iter=15,
+            do_mean=False,
+            update_c=True,
+            do_newton=False,
+            chunk_size=None,
+        ),
+        random_state=0,
+    )
+    res1 = m1.fit(data)
+    assert res1.data_scale < 1.0
+    assert np.linalg.norm(res1.c_) > 0.05
+
+    ica1 = res1.to_mne(raw.info)
+    src_mne = ica1.get_sources(raw).get_data()
+    src_native = m1.transform(data)
+    np.testing.assert_allclose(src_mne, src_native, rtol=1e-8, atol=1e-10)
+
+    recon = ica1.apply(raw.copy(), exclude=[], verbose="ERROR").get_data()
+    np.testing.assert_allclose(recon, data, rtol=1e-8, atol=1e-8)
+
+    # Removing one component matches subtracting its sensor-space projection
+    cleaned = ica1.apply(raw.copy(), exclude=[0], verbose="ERROR").get_data()
+    expected_cleaned = data - np.outer(
+        res1.mixing_matrix_sensor_[:, 0] / res1.data_scale, src_native[0]
+    )
+    np.testing.assert_allclose(cleaned, expected_cleaned, rtol=1e-7, atol=1e-7)
+
+    # Extra channels in info are sliced cleanly; too few channels or bad model_idx raise
+    extra_info = mne.create_info(
+        [f"EEG{i:03d}" for i in range(n_ch + 1)], sfreq=250.0, ch_types="eeg"
+    )
+    assert len(res1.to_mne(extra_info).ch_names) == n_ch
+    short_info = mne.create_info(["EEG000", "EEG001"], sfreq=250.0, ch_types="eeg")
+    with pytest.raises(ValueError, match="fewer than"):
+        res1.to_mne(short_info)
+    with pytest.raises(IndexError):
+        res1.to_mne(raw.info, model_idx=1)
+
+    # Multi-model with PCA reduction and nonzero per-model centers
+    m2 = Amica(
+        AmicaConfig(num_models=2, pcakeep=4, max_iter=15, do_newton=False, chunk_size=None),
+        random_state=1,
+    )
+    res2 = m2.fit(data)
+    for h in range(2):
+        ica_h = res2.to_mne(raw.info, model_idx=h)
+        np.testing.assert_allclose(
+            ica_h.get_sources(raw).get_data(),
+            m2.transform(data, model_idx=h),
+            rtol=1e-8,
+            atol=1e-10,
+        )
+        np.testing.assert_allclose(
+            ica_h.apply(raw.copy(), exclude=[], verbose="ERROR").get_data(),
+            data,
+            rtol=1e-8,
+            atol=1e-8,
+        )
+    with pytest.raises(IndexError):
+        res2.to_mne(raw.info, model_idx=2)
+
+
+def test_fit_ica_and_get_model_ica_fold_model_center(mne):
+    """fit_ica and get_model_ica fold per-model c_h identically to AmicaICA."""
+    from jamica import AmicaICA, fit_ica, get_model_ica
+
+    rng = np.random.default_rng(5)
+    n_ch, tseg = 6, 800
+    u = np.zeros(n_ch)
+    u[0] = 6.0
+    x1 = rng.standard_normal((n_ch, n_ch)) @ rng.laplace(size=(n_ch, tseg)) + u[:, None]
+    x2 = rng.standard_normal((n_ch, n_ch)) @ rng.laplace(size=(n_ch, tseg)) - u[:, None]
+    data = np.concatenate([x1, x2], axis=1) * 1e-6
+    info = mne.create_info([f"EEG{i:03d}" for i in range(n_ch)], sfreq=100.0, ch_types="eeg")
+    raw = mne.io.RawArray(data, info, verbose="ERROR")
+
+    amica = AmicaICA(n_models=2, n_components=4, max_iter=40, random_state=0).fit(raw)
+    ica = fit_ica(
+        raw,
+        n_components=4,
+        max_iter=40,
+        random_state=0,
+        fit_params={"num_models": 2},
+    )
+    assert np.max(np.abs(np.asarray(ica.amica_result_.c_))) > 1e-6
+
+    primary_idx = int(np.argmax(np.asarray(ica.amica_result_.gm_)))
+    np.testing.assert_allclose(
+        ica.get_sources(raw).get_data(),
+        amica.models_[primary_idx].get_sources(raw).get_data(),
+        rtol=1e-8,
+        atol=1e-10,
+    )
+    for h in range(2):
+        ica_h = get_model_ica(ica, h)
+        np.testing.assert_allclose(
+            ica_h.get_sources(raw).get_data(),
+            amica.models_[h].get_sources(raw).get_data(),
+            rtol=1e-8,
+            atol=1e-10,
+        )
+        np.testing.assert_allclose(
+            ica_h.apply(raw.copy(), exclude=[], verbose="ERROR").get_data(),
+            data,
+            rtol=1e-8,
+            atol=1e-14,
+        )
+
+
+@pytest.mark.parametrize(
+    "picks",
+    [
+        ["EEG000", "EEG001", "EEG002", "EEG003"],
+        ["eeg"],
+        np.array([True, True, True, True, False, False]),
+    ],
+    ids=["name-list", "type-list", "bool-mask"],
+)
+def test_fit_ica_picks_equivalent_forms(mne, picks):
+    """Equivalent name-list, type-list, and boolean-mask picks select the same channels."""
+    from jamica import fit_ica
+
+    rng = np.random.default_rng(17)
+    info = mne.create_info(
+        ["EEG000", "EEG001", "EEG002", "EEG003", "MISC000", "MISC001"],
+        sfreq=256.0,
+        ch_types=["eeg", "eeg", "eeg", "eeg", "misc", "misc"],
+    )
+    raw = mne.io.RawArray(rng.standard_normal((6, 2000)) * 1e-6, info, verbose="ERROR")
+    expected_names = ["EEG000", "EEG001", "EEG002", "EEG003"]
+
+    ica = fit_ica(
+        raw,
+        n_components=3,
+        picks=picks,
+        max_iter=10,
+        random_state=0,
+        fit_params={"do_newton": False},
+    )
+    ref = fit_ica(
+        raw,
+        n_components=3,
+        picks=[0, 1, 2, 3],
+        max_iter=10,
+        random_state=0,
+        fit_params={"do_newton": False},
+    )
+    assert ica.ch_names == expected_names
+    np.testing.assert_allclose(ica.unmixing_matrix_, ref.unmixing_matrix_, atol=1e-12)
+
+
+def test_fit_ica_picks_validation(mne):
+    """Invalid channel names, unknown channel types, or <2 channels raise ValueError."""
+    from jamica import fit_ica
+
+    raw = _make_raw(mne, n_ch=6, n_samp=1000, seed=17)
+    with pytest.raises(ValueError, match="not found"):
+        fit_ica(raw, picks=["EEG000", "NO_SUCH_CH"], max_iter=2)
+    with pytest.raises(ValueError, match="Unknown channel"):
+        fit_ica(raw, picks=["not_a_type"], max_iter=2)
+    with pytest.raises(ValueError, match="at least 2 selected channels"):
+        fit_ica(raw, picks="EEG000", max_iter=2)
+
+
+def test_fit_ica_float_n_components(mne):
+    """float n_components in (0, 1) matches MNE ICA's variance-selected component count."""
+    from jamica import fit_ica
+
+    rng = np.random.default_rng(31)
+    scales = np.array([10.0, 5.0, 2.0, 0.5, 0.1, 0.05])[:, None]
+    info = mne.create_info([f"EEG{i:03d}" for i in range(6)], sfreq=256.0, ch_types="eeg")
+    raw_var = mne.io.RawArray(rng.standard_normal((6, 3000)) * scales * 1e-6, info, verbose="ERROR")
+
+    mne_ica = mne.preprocessing.ICA(n_components=0.8, method="fastica", random_state=0)
+    mne_ica.fit(raw_var, verbose="ERROR")
+    ica_var = fit_ica(
+        raw_var,
+        n_components=0.8,
+        max_iter=10,
+        random_state=0,
+        fit_params={"do_newton": False},
+    )
+    assert ica_var.n_components_ == mne_ica.n_components_
+
+    with pytest.raises(ValueError, match="strictly between 0 and 1"):
+        fit_ica(raw_var, n_components=1.5, max_iter=2)
+    with pytest.raises(TypeError, match="not bool"):
+        fit_ica(raw_var, n_components=True, max_iter=2)
+
+    raw_dom = mne.io.RawArray(
+        rng.standard_normal((4, 1000)) * np.array([100.0, 1.0, 1.0, 1.0])[:, None] * 1e-6,
+        mne.create_info([f"EEG{i:03d}" for i in range(4)], sfreq=256.0, ch_types="eeg"),
+        verbose="ERROR",
+    )
+    with pytest.raises(ValueError, match="One PCA component"):
+        fit_ica(raw_dom, n_components=0.5, max_iter=2)
+
+
+@pytest.mark.parametrize("entry_point", ["fit_ica", "AmicaICA"])
+def test_strided_decim(mne, entry_point):
+    """Strided decim matches pre-strided Raw across fit_ica and AmicaICA."""
+    from jamica import AmicaICA, fit_ica
+
+    raw = _make_raw(mne, n_ch=6, n_samp=3000, seed=17)
+    raw_strided = mne.io.RawArray(raw.get_data()[:, ::3], raw.info, verbose="ERROR")
+    common = {
+        "n_components": 4,
+        "max_iter": 15,
+        "random_state": 0,
+        "fit_params": {"do_newton": False},
+    }
+
+    if entry_point == "fit_ica":
+        obj = fit_ica(raw, decim=3, **common)
+        ref = fit_ica(raw_strided, **common)
+        n_samples = obj.n_samples_
+        with pytest.raises(ValueError, match="positive integer"):
+            fit_ica(raw, decim=0, max_iter=2)
+    else:
+        obj = AmicaICA(n_models=2, decim=3, **common).fit(raw)
+        ref = AmicaICA(n_models=2, **common).fit(raw_strided)
+        n_samples = obj.models_[0].n_samples_
+        mask = obj.fit_sample_mask_
+        assert mask.shape == (len(raw.times),)
+        assert mask[::3].all() and not mask[1::3].any() and not mask[2::3].any()
+        assert int(mask.sum()) == n_samples
+        assert np.isfinite(obj.model_posteriors_).all()
+        with pytest.raises(ValueError, match="positive integer"):
+            AmicaICA(n_models=2, decim=0, max_iter=2).fit(raw)
+
+    assert n_samples == raw_strided.n_times
+    np.testing.assert_allclose(
+        obj.amica_result_.unmixing_matrix_white_,
+        ref.amica_result_.unmixing_matrix_white_,
+        atol=1e-12,
+    )
+
+
+def test_fit_ica_reject_with_strided_decim(mne):
+    """Raw amplitude rejection combined with decim strides each surviving 1-s epoch."""
+    from jamica import fit_ica
+
+    raw = _make_raw(mne, n_ch=6, n_samp=3000, seed=17)
+    events = mne.make_fixed_length_events(raw, duration=1.0)
+    expected_n_samples = len(events) * len(range(0, int(raw.info["sfreq"]), 2))
+    ica = fit_ica(
+        raw,
+        n_components=4,
+        reject={"eeg": 1e-2},
+        decim=2,
+        max_iter=15,
+        random_state=0,
+        fit_params={"do_newton": False},
+        verbose="ERROR",
+    )
+    assert ica.n_samples_ == expected_n_samples
+
+    with pytest.raises(ValueError, match="All epochs were dropped"):
+        fit_ica(raw, n_components=4, reject={"eeg": 1e-12}, max_iter=2, verbose="ERROR")
+
+
+def test_amica_ica_bad_annotations_with_strided_decim(mne):
+    """BAD annotations + strided decim skips BAD and non-strided samples; NaNs only BAD."""
+    from jamica import AmicaICA
+
+    raw = _make_raw(mne, n_ch=6, n_samp=3000, seed=17)
+    sfreq = int(raw.info["sfreq"])
+    raw.set_annotations(mne.Annotations(onset=2.0, duration=1.0, description="BAD_seg"))
+    amica = AmicaICA(
+        n_models=2,
+        n_components=4,
+        decim=2,
+        max_iter=15,
+        random_state=0,
+        fit_params={"do_newton": False},
+    ).fit(raw)
+
+    assert int(amica.fit_sample_mask_.sum()) == amica.models_[0].n_samples_
+    assert not amica.fit_sample_mask_[2 * sfreq : 3 * sfreq].any()
+    assert np.isnan(amica.model_posteriors_[:, 2 * sfreq : 3 * sfreq]).all()
+    assert np.isfinite(amica.model_posteriors_[:, : 2 * sfreq]).all()
+
+
+@pytest.mark.parametrize("entry_point", ["fit_ica", "AmicaICA"])
+def test_bad_annotations_omitted(mne, entry_point):
+    """BAD-annotated spans are omitted for True/'omit' and retained for False/None."""
+    from jamica import AmicaICA, fit_ica
+
+    base = _make_raw(mne, n_ch=6, n_samp=3000, seed=23)
+    sfreq = int(base.info["sfreq"])
+    data = base.get_data()
+    data[:, 4 * sfreq : 6 * sfreq] *= 500.0
+    raw = mne.io.RawArray(data, base.info, verbose="ERROR")
+    raw.set_annotations(mne.Annotations(onset=4.0, duration=2.0, description="BAD_segment"))
+    good = mne.io.RawArray(raw.get_data(reject_by_annotation="omit"), raw.info, verbose="ERROR")
+    common = {
+        "n_components": 3,
+        "max_iter": 20,
+        "num_mix": 2,
+        "random_state": 42,
+        "fit_params": {"do_newton": False},
+    }
+
+    def _run(inst, rba=True):
+        if entry_point == "fit_ica":
+            ica = fit_ica(inst, reject_by_annotation=rba, **common)
+            return ica, ica.n_samples_
+        amica = AmicaICA(n_models=2, reject_by_annotation=rba, **common).fit(inst)
+        return amica, amica.models_[0].n_samples_
+
+    res_true, n_true = _run(raw, True)
+    res_omit, n_omit = _run(raw, "omit")
+    res_good, _ = _run(good, True)
+    res_false, n_false = _run(raw, False)
+    res_none, n_none = _run(raw, None)
+
+    assert n_true == n_omit == len(good.times) < len(raw.times)
+    assert n_false == n_none == len(raw.times)
+    np.testing.assert_allclose(
+        res_true.amica_result_.unmixing_matrix_white_,
+        res_good.amica_result_.unmixing_matrix_white_,
+    )
+    np.testing.assert_allclose(
+        res_omit.amica_result_.unmixing_matrix_white_,
+        res_true.amica_result_.unmixing_matrix_white_,
+    )
+    np.testing.assert_allclose(
+        res_none.amica_result_.unmixing_matrix_white_,
+        res_false.amica_result_.unmixing_matrix_white_,
+    )
+
+    if entry_point == "AmicaICA":
+        mask = res_true.fit_sample_mask_
+        assert not mask[4 * sfreq : 6 * sfreq].any()
+        assert int(mask.sum()) == n_true
+        assert np.isnan(res_true.model_posteriors_[:, 4 * sfreq : 6 * sfreq]).all()
+        assert res_false.fit_sample_mask_.all()
+        assert res_none.fit_sample_mask_.all()
+
+    with pytest.raises(ValueError, match="reject_by_annotation"):
+        _run(raw, "bad_opt")
+
+    raw_all_bad = raw.copy()
+    raw_all_bad.set_annotations(
+        mne.Annotations(onset=0.0, duration=raw.n_times / raw.info["sfreq"], description="BAD_all")
+    )
+    with pytest.raises(ValueError, match="All samples were excluded"):
+        _run(raw_all_bad, True)

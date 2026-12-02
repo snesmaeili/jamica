@@ -373,20 +373,6 @@ def test_raw_decim_keeps_full_posterior_grid():
     assert np.allclose(amica.model_posteriors_.sum(axis=0), 1.0, atol=1e-8)
 
 
-def test_raw_decim_mask_is_all_true():
-    """Anti-aliased decimation filters every sample into the retained ones.
-
-    ``scipy.signal.decimate`` applies an FIR filter before downsampling, so no
-    input sample is truly absent from the optimisation; marking the dropped
-    grid points False would misdescribe the fit.
-    """
-    raw = _make_raw(seed=22)
-    amica = AmicaICA(n_models=2, n_components=4, max_iter=40, random_state=0, decim=2).fit(raw)
-
-    assert amica.fit_sample_mask_.shape == (len(raw.times),)
-    assert amica.fit_sample_mask_.all()
-
-
 def test_raw_amplitude_rejection_masks_and_nans_excluded_samples():
     """Rejected epochs are False in the mask and NaN in the posteriors."""
     raw = _make_raw(n_ch=6, tseg=800, seed=23)
@@ -421,15 +407,61 @@ def test_raw_amplitude_rejection_masks_and_nans_excluded_samples():
     assert not mask[3 * sfreq : 4 * sfreq].all()
 
 
+def test_cropped_raw_bad_annotation_mask():
+    """Cropped Raw (first_samp != 0) aligns fit_sample_mask_ with MNE NaN rejection."""
+    raw = _make_raw(n_ch=6, tseg=800, seed=26)
+    raw.set_annotations(mne.Annotations(onset=5.0, duration=1.5, description="BAD_segment"))
+    cropped = raw.copy().crop(tmin=2.0, tmax=12.0)
+    assert cropped.first_samp > 0
+
+    expected_mask = ~np.isnan(cropped.get_data(reject_by_annotation="NaN")[0])
+    assert not expected_mask.all() and expected_mask.any()
+
+    amica = AmicaICA(n_models=2, n_components=4, max_iter=15, random_state=0).fit(cropped)
+    np.testing.assert_array_equal(amica.fit_sample_mask_, expected_mask)
+    assert int(amica.fit_sample_mask_.sum()) == amica.models_[0].n_samples_
+
+
 def test_epochs_decim_keeps_public_epoch_shape():
-    """Epochs + decim must still report (M, n_epochs, n_times)."""
+    """Epochs + strided decim keeps (M, n_epochs, n_times) posteriors and strided mask."""
     epochs = _make_epochs(seed=24)
     amica = AmicaICA(n_models=2, n_components=4, max_iter=40, random_state=0, decim=2).fit(epochs)
 
     assert amica.model_posteriors_.shape == (2, len(epochs), len(epochs.times))
-    assert amica.fit_sample_mask_.shape == (len(epochs), len(epochs.times))
-    assert amica.fit_sample_mask_.all()
+    assert np.isfinite(amica.model_posteriors_).all()
     assert np.allclose(amica.model_posteriors_.sum(axis=0), 1.0, atol=1e-8)
+    mask = amica.fit_sample_mask_
+    assert mask.shape == (len(epochs), len(epochs.times))
+    assert mask[:, ::2].all()
+    assert not mask[:, 1::2].any()
+    assert int(mask.sum()) == amica.models_[0].n_samples_
+
+
+def test_epochs_amplitude_rejection_masks_and_nans_dropped_epochs():
+    """Epochs reject/flat drops bad epochs, marks them False in mask and NaN in posteriors."""
+    epochs = _make_epochs(seed=25)
+    data = epochs.get_data()
+    data[2] *= 500.0
+    epochs_bad = mne.EpochsArray(data, epochs.info, tmin=epochs.tmin, verbose="ERROR")
+
+    amica = AmicaICA(
+        n_models=2, n_components=4, max_iter=30, random_state=0, reject={"eeg": 5e-4}
+    ).fit(epochs_bad)
+
+    mask = amica.fit_sample_mask_
+    post = amica.model_posteriors_
+    assert mask.shape == (len(epochs_bad), len(epochs_bad.times))
+    assert not mask[2].any()
+    assert mask[0].all() and mask[1].all()
+    assert int(mask.sum()) == amica.models_[0].n_samples_
+    assert np.isnan(post[:, 2, :]).all()
+    assert np.isfinite(post[:, 0, :]).all()
+    assert np.allclose(post[:, 0, :].sum(axis=0), 1.0, atol=1e-8)
+
+    with pytest.raises(ValueError, match="All epochs were dropped"):
+        AmicaICA(
+            n_models=1, n_components=4, max_iter=5, reject={"eeg": 1e-12}, verbose="ERROR"
+        ).fit(epochs_bad)
 
 
 def test_posteriors_match_recomputation_on_fit_data(fitted_mm):
@@ -601,3 +633,49 @@ def test_rejects_unknown_file_format(fitted_mm, tmp_path):
 
     with pytest.raises(ValueError, match="format"):
         read_amica_ica(bogus)
+
+
+def test_get_model_probabilities_channel_matching_and_chunking(fitted_mm):
+    """get_model_probabilities matches channels by name and chunks identically."""
+    amica, raw = fitted_mm
+    want = amica.model_posteriors_
+
+    # Reordered channels produce identical posteriors
+    reordered = raw.copy().reorder_channels(list(reversed(raw.ch_names)))
+    np.testing.assert_allclose(amica.get_model_probabilities(reordered), want, atol=1e-12)
+
+    # Extra non-fitted channel is ignored cleanly
+    extra_data = np.vstack([raw.get_data(), np.zeros((1, raw.n_times))])
+    extra_info = mne.create_info([*raw.ch_names, "EXTRA0"], sfreq=raw.info["sfreq"], ch_types="eeg")
+    extra_raw = mne.io.RawArray(extra_data, extra_info, verbose="ERROR")
+    np.testing.assert_allclose(amica.get_model_probabilities(extra_raw), want, atol=1e-12)
+
+    # Missing fitted channel raises a clear ValueError
+    dropped = raw.copy().drop_channels([raw.ch_names[0]])
+    with pytest.raises(ValueError, match="missing"):
+        amica.get_model_probabilities(dropped)
+
+    # Chunked evaluation matches unchunked evaluation identically
+    chunked = amica.get_model_probabilities(raw, chunk_size=333)
+    np.testing.assert_allclose(chunked, want, atol=1e-12)
+    with pytest.raises(ValueError, match="positive integer"):
+        amica.get_model_probabilities(raw, chunk_size=0)
+
+
+@pytest.mark.parametrize(
+    "rng_obj",
+    [np.random.default_rng(7), np.random.RandomState(7)],
+)
+def test_save_load_with_rng_object(tmp_path, rng_obj):
+    """AmicaICA.save() succeeds when fitted with a NumPy Generator or RandomState."""
+    raw = _make_raw(seed=41)
+    amica = AmicaICA(n_models=2, n_components=4, max_iter=15, random_state=rng_obj).fit(raw)
+    fname = tmp_path / "rng_fit.h5"
+    amica.save(fname)
+    back = read_amica_ica(fname)
+    assert back.random_state is None
+    np.testing.assert_allclose(
+        back.models_[0].get_sources(raw).get_data(),
+        amica.models_[0].get_sources(raw).get_data(),
+        atol=1e-12,
+    )
