@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ._ggd import ggd_source_loglik
 from .backend import HAS_JAX, jax, jnp
 
 if HAS_JAX:
@@ -181,41 +182,6 @@ def compute_responsibilities(
     return resp / jnp.sum(resp, axis=0, keepdims=True)
 
 
-def compute_responsibilities_with_loglik(
-    y: jnp.ndarray,
-    alpha: jnp.ndarray,
-    mu: jnp.ndarray,
-    beta: jnp.ndarray,
-    rho: jnp.ndarray,
-) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """Responsibilities AND the source log-likelihood in one pass.
-
-    Returns ``(resp, log_total)`` where ``resp`` is identical to
-    ``compute_responsibilities(...)`` and ``log_total`` equals
-    ``log_generalized_gaussian_mixture(...)`` — the per-sample mixture
-    log-density. Both fall out of the same ``log_weighted_pdfs`` /
-    ``logsumexp``, so callers needing both (the chunked E-step accumulator)
-    avoid a second pass over the generalized-Gaussian log-pdf.
-    """
-    log_weighted_pdfs = jax.vmap(
-        lambda a, m, b, r: jnp.log(a) + log_generalized_gaussian(y, m, b, r)
-    )(alpha, mu, beta, rho)
-
-    # One exponential serves both outputs. logsumexp would compute these shifted
-    # exponentials and throw them away, after which the responsibilities need a
-    # second exp over the same array; keeping them gives the normaliser by a
-    # sum and a log over (n_samples,) alone. Same reasoning as
-    # compute_responsibilities, and the same saving.
-    shift = jnp.max(log_weighted_pdfs, axis=0)
-    shifted = jnp.exp(log_weighted_pdfs - shift)
-    denom = jnp.sum(shifted, axis=0)
-    log_total = shift + jnp.log(denom)
-
-    resp = shifted / denom + 1e-15
-    resp = resp / jnp.sum(resp, axis=0, keepdims=True)
-    return resp, log_total
-
-
 @jax.jit
 def compute_score_function(
     y: jnp.ndarray,
@@ -378,12 +344,4 @@ def compute_source_loglikelihood(
         Sum of log-likelihoods across components.
     """
 
-    def component_loglik(y_c, alpha_c, mu_c, beta_c, rho_c):
-        return log_generalized_gaussian_mixture(y_c, alpha_c, mu_c, beta_c, rho_c)
-
-    # Vectorize over components.
-    # y is (n_comp, n_samples) -> axis 0
-    # others are (n_mix, n_comp) -> axis 1
-    log_liks = jax.vmap(component_loglik, in_axes=(0, 1, 1, 1, 1))(y, alpha, mu, beta, rho)
-
-    return jnp.sum(log_liks, axis=0)
+    return ggd_source_loglik(y, alpha, mu, beta, rho)

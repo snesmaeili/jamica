@@ -145,3 +145,20 @@ def test_compute_all_scores_and_likelihood():
     )
     assert np.asarray(ll_all).shape == (n_samp,)
     assert np.all(np.isfinite(np.asarray(ll_all)))
+
+
+def test_compute_source_loglikelihood_single_mixture():
+    """Single-mixture source log-likelihood equals the sum of component log-PDFs."""
+    from jamica.backend import jnp
+
+    y, alpha, mu, beta, rho = _make_mock_inputs(n_comp=4, n_mix=1, n_samp=200)
+    ll = np.asarray(
+        pdf.compute_source_loglikelihood(
+            jnp.asarray(y), jnp.asarray(alpha), jnp.asarray(mu), jnp.asarray(beta), jnp.asarray(rho)
+        )
+    )
+    expected = sum(
+        np.asarray(pdf.log_generalized_gaussian(jnp.asarray(y[c]), mu[0, c], beta[0, c], rho[0, c]))
+        for c in range(4)
+    )
+    np.testing.assert_allclose(ll, expected, rtol=1e-12, atol=1e-12)

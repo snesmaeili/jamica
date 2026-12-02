@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -228,3 +229,115 @@ def test_mu_denom_le2_positive_near_zero_negative():
     mu_new = np.asarray(update_mu(y[0], resp, mu[:, 0], beta[:, 0], rho[:, 0]))
     assert np.all(np.isfinite(mu_new))
     assert np.all(np.abs(mu_new) < 1.0)
+
+
+@pytest.mark.parametrize(("rho_val", "rho_mode"), [(1.0, "laplace"), (2.0, "gaussian")])
+@pytest.mark.parametrize("n_mix", [1, 3])
+def test_compute_chunk_stats_rho_mode_matches_general(rho_val, rho_mode, n_mix):
+    """Specialized laplace/gaussian rho_mode matches general on every stat field."""
+    from jamica.accumulators import ChunkStats, compute_chunk_stats
+    from jamica.backend import jnp
+
+    data_chunk, W, alpha, mu, beta, _, log_det_sphere = _make_mock_inputs(
+        n_comp=4, n_mix=n_mix, n_chunk=256
+    )
+    rho = np.full((n_mix, 4), rho_val, dtype=np.float64)
+    rng = np.random.default_rng(7)
+    weights = jnp.asarray((rng.random(256) > 0.15).astype(np.float64))
+
+    ref = compute_chunk_stats(
+        jnp.asarray(data_chunk),
+        jnp.asarray(W),
+        jnp.asarray(alpha),
+        jnp.asarray(mu),
+        jnp.asarray(beta),
+        jnp.asarray(rho),
+        log_det_sphere,
+        weights,
+        rho_mode="general",
+        compute_rho=True,
+    )
+    got = compute_chunk_stats(
+        jnp.asarray(data_chunk),
+        jnp.asarray(W),
+        jnp.asarray(alpha),
+        jnp.asarray(mu),
+        jnp.asarray(beta),
+        jnp.asarray(rho),
+        log_det_sphere,
+        weights,
+        rho_mode=rho_mode,
+        compute_rho=True,
+    )
+
+    for field in ChunkStats._fields:
+        np.testing.assert_allclose(
+            np.asarray(getattr(got, field)),
+            np.asarray(getattr(ref, field)),
+            rtol=1e-12,
+            atol=1e-12,
+            err_msg=f"mismatch in {field}",
+        )
+
+
+def test_compute_chunk_stats_compute_rho_false():
+    """compute_rho=False zeroes rho_numer and preserves every other stat field."""
+    from jamica.accumulators import ChunkStats, compute_chunk_stats
+    from jamica.backend import jnp
+
+    data_chunk, W, alpha, mu, beta, rho, log_det_sphere = _make_mock_inputs(
+        n_comp=4, n_mix=3, n_chunk=256
+    )
+    ref = compute_chunk_stats(
+        jnp.asarray(data_chunk),
+        jnp.asarray(W),
+        jnp.asarray(alpha),
+        jnp.asarray(mu),
+        jnp.asarray(beta),
+        jnp.asarray(rho),
+        log_det_sphere,
+        compute_rho=True,
+    )
+    got = compute_chunk_stats(
+        jnp.asarray(data_chunk),
+        jnp.asarray(W),
+        jnp.asarray(alpha),
+        jnp.asarray(mu),
+        jnp.asarray(beta),
+        jnp.asarray(rho),
+        log_det_sphere,
+        compute_rho=False,
+    )
+
+    assert np.array_equal(np.asarray(got.rho_numer), np.zeros((3, 4)))
+    for field in ChunkStats._fields:
+        if field == "rho_numer":
+            continue
+        np.testing.assert_allclose(
+            np.asarray(getattr(got, field)),
+            np.asarray(getattr(ref, field)),
+            rtol=1e-14,
+            atol=1e-14,
+            err_msg=f"compute_rho=False changed {field}",
+        )
+
+
+def test_compute_chunk_stats_invalid_rho_mode_raises():
+    """Unknown rho_mode fails loudly with ValueError."""
+    from jamica.accumulators import compute_chunk_stats
+    from jamica.backend import jnp
+
+    data_chunk, W, alpha, mu, beta, rho, log_det_sphere = _make_mock_inputs(
+        n_comp=3, n_mix=2, n_chunk=32
+    )
+    with pytest.raises(ValueError, match="Unknown rho_mode"):
+        compute_chunk_stats(
+            jnp.asarray(data_chunk),
+            jnp.asarray(W),
+            jnp.asarray(alpha),
+            jnp.asarray(mu),
+            jnp.asarray(beta),
+            jnp.asarray(rho),
+            log_det_sphere,
+            rho_mode="invalid",
+        )

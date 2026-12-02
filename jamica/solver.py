@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 
+from ._ggd import resolve_rho_mode
 from ._schedule import (
     ScheduleConfig,
     ScheduleState,
@@ -672,6 +673,7 @@ def _amica_step_chunked(
         "update_beta",
         "update_rho",
         "block_size",
+        "rho_mode",
         "sched_cfg",
     ],
 )
@@ -703,6 +705,7 @@ def _amica_step_fused(
     *,
     sample_weight=None,
     block_size=None,
+    rho_mode: str = "general",
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
 ):
@@ -732,7 +735,18 @@ def _amica_step_fused(
 
     n_samples = data_white.shape[1]
     totals = accumulate_stats(
-        data_white, c, W, alpha, mu, beta, rho, log_det_sphere, sample_weight, block_size
+        data_white,
+        c,
+        W,
+        alpha,
+        mu,
+        beta,
+        rho,
+        log_det_sphere,
+        sample_weight,
+        block_size,
+        rho_mode=rho_mode,
+        compute_rho=update_rho,
     )
     if sample_weight is None:
         n_total = float(n_samples)
@@ -771,6 +785,22 @@ def _amica_step_fused(
     )
 
 
+@partial(
+    jax.jit,
+    static_argnames=[
+        "do_newton",
+        "update_c",
+        "do_sphere",
+        "doscaling",
+        "update_alpha",
+        "update_mu",
+        "update_beta",
+        "update_rho",
+        "block_size",
+        "rho_mode",
+        "sched_cfg",
+    ],
+)
 def _amica_step_multimodel(
     W,
     A,
@@ -798,14 +828,28 @@ def _amica_step_multimodel(
     update_rho,
     *,
     sample_weight=None,
+    block_size=None,
+    rho_mode: str = "general",
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
 ):
-    """Full-batch multi-model step (num_models > 1)."""
-    from .multimodel import compute_chunk_stats_mm, m_step_mm
+    """Single-graph multi-model step (num_models > 1) with optional in-graph blocking."""
+    from .multimodel import accumulate_stats_mm, m_step_mm
 
-    totals = compute_chunk_stats_mm(
-        data_white, W, c, alpha, mu, beta, rho, gm, log_det_sphere, sample_weight
+    totals = accumulate_stats_mm(
+        data_white,
+        W,
+        c,
+        alpha,
+        mu,
+        beta,
+        rho,
+        gm,
+        log_det_sphere,
+        sample_weight,
+        block_size,
+        rho_mode=rho_mode,
+        compute_rho=update_rho,
     )
     # n_chunk now carries the effective good-sample count: == n_samples with no
     # rejection, == sum(sample_weight) when rejecting (so gm/ll normalize correctly).
@@ -1559,6 +1603,7 @@ class Amica:
         update_mu_static = self.config.update_mu
         update_beta_static = self.config.update_beta
         update_rho_static = self.config.update_rho
+        rho_mode_static = resolve_rho_mode(rho, update_rho_static)
 
         # Resolve effective chunk size once (avoids psutil call each iteration).
         # Pass the actual compute dtype so float32 gets a correspondingly larger
@@ -1571,16 +1616,15 @@ class Amica:
             # Multi-model multiplies the per-sample E-step tensors by num_models;
             # inflate the per-sample cost estimate so auto-chunking sizes against it.
             _eff_nmix = self.config.num_mix_comps * max(1, self.config.num_models)
-            # Only the single-model path blocks inside the compiled graph. The
-            # multi-model chunked step is still an eager Python loop, so for it a
-            # block is a real dispatch cost and is worth paying only under memory
-            # pressure — hence the CPU target applies to single-model alone.
+            # Both single-model and multi-model fused paths block inside a single
+            # compiled graph (fori_loop), so CPU cache blocking applies to both
+            # unless the eager classic escape hatch is requested.
             _eff_chunk_size = _choose_chunk_size(
                 n_samples,
                 n_components,
                 _eff_nmix,
                 dtype=_chunk_dtype,
-                prefer_blocking=(self.config.num_models == 1 and self.config.estep != "classic"),
+                prefer_blocking=(self.config.estep != "classic"),
             )
             if _eff_chunk_size >= n_samples:
                 _eff_chunk_size = None  # everything fits — full batch
@@ -1602,8 +1646,12 @@ class Amica:
         _step_fn: Callable[..., Any]
         if _eff_chunk_size is not None:
             if _multimodel:
-                _fn: Callable[..., Any] = _amica_step_multimodel_chunked
-                _extra: dict[str, Any] = {"chunk_size": _eff_chunk_size}
+                if self.config.estep == "classic":
+                    _fn: Callable[..., Any] = _amica_step_multimodel_chunked
+                    _extra: dict[str, Any] = {"chunk_size": _eff_chunk_size}
+                else:
+                    _fn = _amica_step_multimodel
+                    _extra = {"block_size": _eff_chunk_size, "rho_mode": rho_mode_static}
             elif self.config.estep == "classic":
                 # Escape hatch: the eager Python-loop chunked path, kept as the
                 # reference the blocked graph is checked against.
@@ -1616,12 +1664,14 @@ class Amica:
                 # bit-identical -- but one compiled program and one dispatch per
                 # iteration instead of one per block.
                 _fn = _amica_step_fused
-                _extra = {"block_size": _eff_chunk_size}
+                _extra = {"block_size": _eff_chunk_size, "rho_mode": rho_mode_static}
             _step_fn = partial(_fn, **_extra, sched_cfg=sched_cfg)
         elif _multimodel:
             # Full-batch multi-model: v-weighted per-model E/M-step; a rejection mask
             # is applied globally across models (folded into the per-sample posteriors).
-            _step_fn = partial(_amica_step_multimodel, sched_cfg=sched_cfg)
+            _step_fn = partial(
+                _amica_step_multimodel, rho_mode=rho_mode_static, sched_cfg=sched_cfg
+            )
         elif self.config.estep == "classic":
             # Full-batch single-model classic path: parity oracle / exact-reproduction
             # escape hatch. Rejects a non-None sample_weight mask explicitly.
@@ -1637,7 +1687,7 @@ class Amica:
             # Full-batch single-model fused ("auto" or "fused"): numerically
             # equivalent to classic (matches to ~1e-15 per step) but computes
             # responsibilities once.
-            _step_fn = partial(_amica_step_fused, sched_cfg=sched_cfg)
+            _step_fn = partial(_amica_step_fused, rho_mode=rho_mode_static, sched_cfg=sched_cfg)
 
         # Ensure initial state is JAX array with correct dtype
         W = jnp.asarray(W, dtype=dtype)

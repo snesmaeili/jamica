@@ -11,13 +11,14 @@ and every M-step sufficient statistic is weighted by v. The total log-likelihood
 is a log-sum-exp over models. This is the mechanism for non-stationary data
 (Palmer 2011; Hsu et al. 2018, NeuroImage).
 
-Design: this module reuses the single-model machinery wherever possible —
-``compute_model_loglikelihood`` for the per-model LL sweep, the
-``*_from_stats`` M-step helpers and ``apply_full_newton_correction`` (vmapped
-over the model axis), and a v-weighted copy of the per-component accumulator from
-``accumulators._chunk_stats_one_component`` (the only change is ``u = v_h * resp``
-instead of ``u = resp``). Every accumulator is linear in ``u``, so this single
-factor reproduces amica's joint responsibility ``u = v * z`` exactly.
+Design: this module shares the single-pass vectorized GGD primitives in
+:mod:`jamica._ggd` with the single-model accumulator, computing per-model GGD
+terms, mixture responsibilities, and per-model log-likelihoods in one forward
+sweep before weighting each model's statistics by its model posterior ``v_h``.
+It also reuses the ``*_from_stats`` M-step helpers and
+``apply_full_newton_correction`` (vmapped over the model axis). Every
+accumulator is linear in ``u = v * z``, reproducing AMICA's joint
+responsibility exactly.
 
 **M=1 reduction (the parity guarantee):** with one model, ``v ≡ 1`` and
 ``Nv = n_total``; the v-weighted means become ordinary means, the per-model
@@ -39,6 +40,7 @@ from __future__ import annotations
 from functools import partial
 from typing import NamedTuple
 
+from ._ggd import accumulate_from_ggd_terms, ggd_forward_terms, ggd_source_loglik
 from ._schedule import (
     ScheduleConfig,
     ScheduleState,
@@ -48,9 +50,8 @@ from ._schedule import (
     newton_active,
     select_schedule,
 )
-from .backend import jax, jnp
-from .likelihood import compute_log_det_W, compute_model_loglikelihood
-from .pdf import compute_responsibilities_with_loglik
+from .backend import HAS_JAX, jax, jnp
+from .likelihood import compute_log_det_W
 from .updates import (
     _rescale_columns,
     _update_A_W,
@@ -88,86 +89,18 @@ class MMChunkStats(NamedTuple):
     n_chunk: jnp.ndarray  # scalar      = n samples in chunk
 
 
-def _weighted_component_stats(i, y_chunk, w, alpha, mu, beta, rho):
-    """Per-component v-weighted accumulators for one model.
-
-    Identical to ``accumulators._chunk_stats_one_component`` except the joint
-    responsibility is ``u = w * resp[j]`` (w = model posterior v_h, shape
-    (n_chunk,)) instead of ``resp[j]``. Returns the 7 stat arrays (each (n_mix,))
-    plus the v-weighted score ``g_i`` (n_chunk,). Source-LL is NOT returned here —
-    the LL/v sweep is done separately via ``compute_model_loglikelihood``.
-    """
-    y_i = y_chunk[i]
-    alpha_i = alpha[:, i]
-    mu_i = mu[:, i]
-    beta_i = beta[:, i]
-    rho_i = rho[:, i]
-
-    resp, _ = compute_responsibilities_with_loglik(y_i, alpha_i, mu_i, beta_i, rho_i)
-    n_mix = alpha_i.shape[0]
-
-    def per_mix(j):
-        u = w * resp[j]  # (n_chunk,)  <-- the single multimodel change
-        m = mu_i[j]
-        b = beta_i[j]
-        r = rho_i[j]
-
-        y_scaled = b * (y_i - m)
-        abs_y = jnp.abs(y_scaled)
-        sign_y = jnp.where(y_scaled >= 0.0, 1.0, -1.0)
-        fp = r * sign_y * jnp.power(abs_y, r - 1.0)
-        ufp = u * fp
-        g_contrib = b * ufp
-
-        mu_n = jnp.sum(ufp)
-        safe_abs_y = jnp.maximum(abs_y, 1e-12)
-        mu_d_le2 = b * jnp.sum(u * jnp.abs(fp) / safe_abs_y)
-
-        u_sum = jnp.sum(u)
-        beta_d_le2 = jnp.sum(ufp * y_scaled)
-
-        safe_abs = jnp.maximum(abs_y, jnp.finfo(abs_y.dtype).tiny)
-        log_abs = jnp.log(safe_abs)
-        tmpy = jnp.exp(r * log_abs)
-        logab = r * log_abs
-        rho_n = jnp.sum(u * tmpy * logab)
-
-        kappa_n = jnp.sum(ufp * fp)
-        lambda_tmp = fp * y_scaled - 1.0
-        lambda_n = jnp.sum(u * lambda_tmp * lambda_tmp)
-
-        return (
-            u_sum,
-            mu_n,
-            mu_d_le2,
-            beta_d_le2,
-            rho_n,
-            kappa_n,
-            lambda_n,
-            g_contrib,
-        )
-
-    outs = jax.vmap(per_mix)(jnp.arange(n_mix))
-    stats7 = outs[:7]  # tuple of 7 arrays, each (n_mix,)
-    g_i = jnp.sum(outs[7], axis=0)  # (n_chunk,)
-    return stats7, g_i
-
-
-def _model_accumulate(y_h, v_h, alpha_h, mu_h, beta_h, rho_h):
-    """All per-component v-weighted accumulators for ONE model.
-
-    Returns ``(gy, resp_sum, mu_numer, mu_denom_le2, beta_denom_le2,
-    rho_numer, kappa_numer, lambda_numer)`` with ``gy`` shape (n, n) and the
-    rest (n_mix, n).
-    """
-    n_comp = y_h.shape[0]
-    stats7, g = jax.vmap(
-        lambda i: _weighted_component_stats(i, y_h, v_h, alpha_h, mu_h, beta_h, rho_h)
-    )(jnp.arange(n_comp))
-    # stats7: tuple of 7 arrays each (n_comp, n_mix) -> transpose to (n_mix, n_comp)
-    (u_sum, mu_n, mu_d_le2, beta_d_le2, rho_n, kappa_n, lambda_n) = [a.T for a in stats7]
-    gy = jnp.dot(g, y_h.T)  # (n_comp, n_comp), g already v-weighted
-    return (gy, u_sum, mu_n, mu_d_le2, beta_d_le2, rho_n, kappa_n, lambda_n)
+def _model_softmax(
+    model_ll: jnp.ndarray,
+    gm: jnp.ndarray,
+) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    """Compute ``(P, LL_t, v)`` over models using a single shifted exponential."""
+    P = model_ll + jnp.log(gm)[:, None]
+    shift_m = jnp.max(P, axis=0, keepdims=True)
+    shifted_m = jnp.exp(P - shift_m)
+    denom_m = jnp.sum(shifted_m, axis=0, keepdims=True)
+    LL_t = shift_m[0] + jnp.log(denom_m[0])
+    v = shifted_m / denom_m
+    return P, LL_t, v
 
 
 def _model_posteriors_from_data(
@@ -183,16 +116,13 @@ def _model_posteriors_from_data(
     """
     y_all = jax.vmap(lambda W, c: jnp.dot(W, data_white - c[:, None]))(W_all, c_all)
     log_det_W_all = jax.vmap(compute_log_det_W)(W_all)  # (M,)
-    model_ll = jax.vmap(
-        lambda y, a, m, b, r, ldW: compute_model_loglikelihood(y, a, m, b, r, ldW, log_det_sphere)
-    )(y_all, alpha_all, mu_all, beta_all, rho_all, log_det_W_all)  # (M, T)
-    P = model_ll + jnp.log(gm)[:, None]
-    LL_t = jax.scipy.special.logsumexp(P, axis=0)  # (T,)
-    v = jnp.exp(P - LL_t[None, :])  # (M, T)
+    src_ll_all = jax.vmap(ggd_source_loglik)(y_all, alpha_all, mu_all, beta_all, rho_all)
+    model_ll = src_ll_all + log_det_W_all[:, None] + log_det_sphere
+    P, LL_t, v = _model_softmax(model_ll, gm)
     return P, LL_t, v, y_all
 
 
-@jax.jit
+@partial(jax.jit, static_argnames=("rho_mode", "compute_rho"))
 def compute_chunk_stats_mm(
     data_white_chunk: jnp.ndarray,
     W_all: jnp.ndarray,
@@ -204,20 +134,32 @@ def compute_chunk_stats_mm(
     gm: jnp.ndarray,
     log_det_sphere: float,
     sample_weight: jnp.ndarray | None = None,
+    *,
+    rho_mode: str = "general",
+    compute_rho: bool = True,
 ) -> MMChunkStats:
     """Multimodel E-step sufficient statistics for one time-chunk.
 
-    Two sweeps: (1) per-model per-sample LL via ``compute_model_loglikelihood``
-    -> log-sum-exp over models -> posteriors v; (2) v-weighted per-model
-    accumulators. ``data_white_chunk`` is the UNCENTERED whitened data (each
-    model subtracts its own ``c_h``).
+    Evaluates the generalized-Gaussian forward terms once per model to obtain
+    per-model log-likelihoods and mixture responsibilities, computes model
+    posteriors ``v`` with a single shifted exponential, and derives every
+    v-weighted M-step accumulator from the cached forward terms without
+    repeating any ``log`` or ``exp`` pass. ``data_white_chunk`` is the
+    uncentered whitened data (each model subtracts its own ``c_h``).
     """
     n_chunk = data_white_chunk.shape[1]
     dtype = W_all.dtype
 
-    _P, LL_t, v, y_all = _model_posteriors_from_data(
-        data_white_chunk, W_all, c_all, alpha_all, mu_all, beta_all, rho_all, gm, log_det_sphere
+    y_all = jax.vmap(lambda W, c: jnp.dot(W, data_white_chunk - c[:, None]))(W_all, c_all)
+    log_det_W_all = jax.vmap(compute_log_det_W)(W_all)
+
+    fwd_fn = partial(ggd_forward_terms, rho_mode=rho_mode, need_log_abs=compute_rho)
+    y_sc_all, log_abs_all, tmpy_all, resp_all, src_ll_comp_all = jax.vmap(fwd_fn)(
+        y_all, alpha_all, mu_all, beta_all, rho_all
     )
+    model_ll = jnp.sum(src_ll_comp_all, axis=1) + log_det_W_all[:, None] + log_det_sphere
+    _P, LL_t, v = _model_softmax(model_ll, gm)
+
     # Likelihood sample rejection (single global mask across models): fold the 0/1
     # sample_weight into the model posteriors so rejected samples drop out of every
     # per-model M-step sum AND the effective counts (Nv / n_chunk / ll_sum). None on
@@ -233,12 +175,24 @@ def compute_chunk_stats_mm(
     Nv = jnp.sum(vw, axis=1)  # (M,) — effective per-model good count
 
     # v-weighted center numerator and second moment (per model)
-    data_sum = jax.vmap(lambda vh: jnp.sum(data_white_chunk * vh[None, :], axis=1))(vw)  # (M, n)
-    sigma2_partial = jax.vmap(lambda y, vh: jnp.sum(y * y * vh[None, :], axis=1))(
-        y_all, vw
-    )  # (M, n)
+    data_sum = jnp.dot(vw, data_white_chunk.T)  # (M, n)
+    sigma2_partial = jnp.einsum("mct,mt->mc", y_all * y_all, vw)  # (M, n)
 
-    accum = jax.vmap(_model_accumulate)(y_all, vw, alpha_all, mu_all, beta_all, rho_all)
+    def _accum_model(y_h, y_sc, log_abs_h, tmpy_h, resp_h, vw_h, beta_h, rho_h):
+        stats7, g = accumulate_from_ggd_terms(
+            y_sc,
+            log_abs_h,
+            tmpy_h,
+            resp_h,
+            beta_h,
+            rho_h,
+            vw_h,
+            rho_mode=rho_mode,
+            compute_rho=compute_rho,
+        )
+        gy = jnp.dot(g, y_h.T)
+        return (gy, *stats7)
+
     (
         gy,
         resp_sum,
@@ -248,7 +202,9 @@ def compute_chunk_stats_mm(
         rho_numer,
         kappa_numer,
         lambda_numer,
-    ) = accum
+    ) = jax.vmap(_accum_model)(
+        y_all, y_sc_all, log_abs_all, tmpy_all, resp_all, vw, beta_all, rho_all
+    )
 
     return MMChunkStats(
         gy_partial=gy,
@@ -294,6 +250,95 @@ def zero_stats_mm(n_models: int, n_comp: int, n_mix: int, dtype=jnp.float64) -> 
 def add_stats_mm(a: MMChunkStats, b: MMChunkStats) -> MMChunkStats:
     """Element-wise sum of two MMChunkStats (accumulate across chunks)."""
     return MMChunkStats(*(getattr(a, f) + getattr(b, f) for f in MMChunkStats._fields))
+
+
+def accumulate_stats_mm(
+    data_white: jnp.ndarray,
+    W_all: jnp.ndarray,
+    c_all: jnp.ndarray,
+    alpha_all: jnp.ndarray,
+    mu_all: jnp.ndarray,
+    beta_all: jnp.ndarray,
+    rho_all: jnp.ndarray,
+    gm: jnp.ndarray,
+    log_det_sphere: float,
+    sample_weight: jnp.ndarray | None = None,
+    block_size: int | None = None,
+    *,
+    rho_mode: str = "general",
+    compute_rho: bool = True,
+) -> MMChunkStats:
+    """Accumulate multi-model E-step statistics, optionally blocking the time axis.
+
+    Mirrors :func:`jamica.accumulators.accumulate_stats`: when ``block_size`` is
+    smaller than ``n_samples``, loops over fixed-size blocks with
+    ``jax.lax.fori_loop`` so the whole E-step stays inside one compiled XLA
+    program instead of paying per-chunk Python dispatch overhead.
+    """
+    n_samples = data_white.shape[1]
+    n_comp = W_all.shape[1]
+
+    if block_size is None or block_size >= n_samples:
+        return compute_chunk_stats_mm(
+            data_white,
+            W_all,
+            c_all,
+            alpha_all,
+            mu_all,
+            beta_all,
+            rho_all,
+            gm,
+            log_det_sphere,
+            sample_weight,
+            rho_mode=rho_mode,
+            compute_rho=compute_rho,
+        )
+
+    def _cols(arr, start, size):
+        if HAS_JAX:
+            return jax.lax.dynamic_slice(arr, (0, start), (n_comp, size))
+        return arr[:, start : start + size]
+
+    def _elems(arr, start, size):
+        if HAS_JAX:
+            return jax.lax.dynamic_slice(arr, (start,), (size,))
+        return arr[start : start + size]
+
+    def block_stats(start, size):
+        chunk = _cols(data_white, start, size)
+        w = None if sample_weight is None else _elems(sample_weight, start, size)
+        return compute_chunk_stats_mm(
+            chunk,
+            W_all,
+            c_all,
+            alpha_all,
+            mu_all,
+            beta_all,
+            rho_all,
+            gm,
+            log_det_sphere,
+            w,
+            rho_mode=rho_mode,
+            compute_rho=compute_rho,
+        )
+
+    n_full = n_samples // block_size
+    tail = n_samples - n_full * block_size
+
+    totals = block_stats(0, block_size)
+    if HAS_JAX:
+        totals = jax.lax.fori_loop(
+            1,
+            n_full,
+            lambda k, acc: add_stats_mm(acc, block_stats(k * block_size, block_size)),
+            totals,
+        )
+    else:
+        for k in range(1, n_full):
+            totals = add_stats_mm(totals, block_stats(k * block_size, block_size))
+    if tail:
+        totals = add_stats_mm(totals, block_stats(n_full * block_size, tail))
+    return totals
 
 
 @partial(

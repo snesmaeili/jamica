@@ -750,3 +750,159 @@ def test_multimodel_honors_update_flags():
     assert np.all(res.sbeta_ == 1.0)
     assert np.all(res.rho_ == cfg.rho0)
     assert np.all(res.c_ == 0.0)
+
+
+def test_mm_chunk_stats_identical_models_halves_single():
+    """Two identical models with gm=[0.5, 0.5] halve each single-model stat and keep ll_sum."""
+    rng = _rng(30)
+    n, J, T = 5, 3, 400
+    W, alpha, mu, beta, rho = _make_params(rng, n, J)
+    data = jnp.asarray(rng.standard_normal((n, T)), dtype=jnp.float64)
+    log_det_sphere = 0.37
+
+    single = compute_chunk_stats(data, W, alpha, mu, beta, rho, log_det_sphere)
+    c0 = jnp.zeros((2, n), dtype=jnp.float64)
+    multi = mm.compute_chunk_stats_mm(
+        data,
+        jnp.stack([W, W]),
+        c0,
+        jnp.stack([alpha, alpha]),
+        jnp.stack([mu, mu]),
+        jnp.stack([beta, beta]),
+        jnp.stack([rho, rho]),
+        jnp.asarray([0.5, 0.5], dtype=jnp.float64),
+        log_det_sphere,
+    )
+
+    halved_fields = (
+        "gy_partial",
+        "resp_sum",
+        "mu_numer",
+        "mu_denom_le2",
+        "beta_denom_le2",
+        "rho_numer",
+        "kappa_numer",
+        "lambda_numer",
+        "sigma2_partial",
+        "data_sum",
+    )
+    for m in range(2):
+        for field in halved_fields:
+            np.testing.assert_allclose(
+                np.asarray(getattr(multi, field)[m]),
+                0.5 * np.asarray(getattr(single, field)),
+                rtol=1e-12,
+                err_msg=f"model {m} mismatch in {field}",
+            )
+    np.testing.assert_allclose(
+        np.asarray(multi.ll_sum),
+        np.asarray(single.ll_sum),
+        rtol=1e-12,
+        err_msg="mismatch in ll_sum",
+    )
+
+
+@pytest.mark.parametrize("block_size", [250, 333])
+@pytest.mark.parametrize("use_weights", [False, True])
+def test_accumulate_stats_mm_blocked_is_exact(block_size, use_weights):
+    """In-graph blocked multi-model accumulation matches explicit block summation."""
+    rng = _rng(31)
+    n, J, T, M = 4, 3, 750, 2
+    W, _A, c, alpha, muu, beta, rho, gm = _make_mm_state(rng, n, J, M, gm=[0.6, 0.4])
+    data = jnp.asarray(rng.standard_normal((n, T)), dtype=jnp.float64)
+    weights = (
+        jnp.asarray((rng.random(T) > 0.1).astype(np.float64), dtype=jnp.float64)
+        if use_weights
+        else None
+    )
+
+    reference = None
+    for start in range(0, T, block_size):
+        stop = min(start + block_size, T)
+        w_chunk = None if weights is None else weights[start:stop]
+        chunk = mm.compute_chunk_stats_mm(
+            data[:, start:stop], W, c, alpha, muu, beta, rho, gm, 0.1, w_chunk
+        )
+        reference = chunk if reference is None else mm.add_stats_mm(reference, chunk)
+
+    blocked = mm.accumulate_stats_mm(
+        data, W, c, alpha, muu, beta, rho, gm, 0.1, weights, block_size
+    )
+    for field in mm.MMChunkStats._fields:
+        np.testing.assert_allclose(
+            np.asarray(getattr(blocked, field)),
+            np.asarray(getattr(reference, field)),
+            rtol=1e-14,
+            atol=1e-14,
+            err_msg=f"blocked accumulate_stats_mm differs from block-wise reference in {field}",
+        )
+    assert float(np.asarray(blocked.n_chunk)) == pytest.approx(float(np.asarray(reference.n_chunk)))
+
+
+def test_multimodel_in_graph_blocking_matches_classic_chunked():
+    """Chunked multi-model fit matches the eager classic chunked path."""
+    from jamica import Amica
+
+    rng = _rng(32)
+    X = rng.laplace(size=(4, 600))
+    common = {
+        "num_models": 2,
+        "num_mix_comps": 3,
+        "max_iter": 10,
+        "chunk_size": 128,
+        "do_newton": True,
+        "newt_start": 5,
+    }
+    res_fused = Amica(AmicaConfig(**common, estep="fused"), random_state=0).fit(X)
+    res_classic = Amica(AmicaConfig(**common, estep="classic"), random_state=0).fit(X)
+
+    np.testing.assert_allclose(res_fused.log_likelihood, res_classic.log_likelihood, rtol=1e-12)
+    np.testing.assert_allclose(
+        res_fused.unmixing_matrix_white_,
+        res_classic.unmixing_matrix_white_,
+        rtol=1e-10,
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(res_fused.gm_, res_classic.gm_, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("num_models", "rho0", "num_mix_comps"),
+    [
+        (1, 1.0, 1),
+        (1, 1.0, 3),
+        (1, 2.0, 3),
+        (1, 1.5, 3),
+        (2, 1.0, 3),
+        (2, 2.0, 3),
+    ],
+)
+def test_fixed_rho_fit_matches_classic_estep(num_models, rho0, num_mix_comps):
+    """Fixed-rho fits with laplace/gaussian specialization match the general classic path."""
+    from jamica import Amica
+
+    rng = _rng(33)
+    X = rng.laplace(size=(4, 500))
+    common = {
+        "num_models": num_models,
+        "num_mix_comps": num_mix_comps,
+        "rho0": rho0,
+        "update_rho": False,
+        "max_iter": 8,
+        "do_newton": True,
+        "newt_start": 4,
+        "chunk_size": 128 if num_models > 1 else None,
+    }
+    res_fused = Amica(AmicaConfig(**common, estep="fused"), random_state=0).fit(X)
+    res_classic = Amica(AmicaConfig(**common, estep="classic"), random_state=0).fit(X)
+
+    assert np.all(res_fused.rho_ == rho0)
+    np.testing.assert_allclose(
+        res_fused.log_likelihood, res_classic.log_likelihood, rtol=1e-10, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        res_fused.unmixing_matrix_white_,
+        res_classic.unmixing_matrix_white_,
+        rtol=1e-8,
+        atol=1e-10,
+    )
