@@ -41,7 +41,7 @@ class AmicaConfig:
     do_newton : bool
         Whether to use Newton updates for faster convergence. Default is True.
     newt_start : int
-        Iteration to start Newton updates. Default is 50.
+        1-based iteration to start Newton updates. Default is 50.
     newt_ramp : int
         Number of iterations to ramp up Newton. Default is 10.
     newtrate : float
@@ -63,7 +63,7 @@ class AmicaConfig:
     rejsig : float
         Rejection threshold in standard deviations. Default is 3.0.
     rejstart : int
-        Iteration to start rejection. Default is 2 (Klug et al. 2024).
+        1-based iteration to start rejection. Default is 2 (Klug et al. 2024).
     rejint : int
         Interval between rejection passes. Default is 3 (Klug et al. 2024).
     numrej : int
@@ -76,6 +76,12 @@ class AmicaConfig:
         Number of small LL increases before stopping. Default is 10.
     use_min_dll : bool
         Whether to use min_dll for convergence. Default is True.
+    min_grad_norm : float
+        Minimum root-mean-square mixing-matrix gradient norm for convergence.
+        Default is 1e-7.
+    use_grad_norm : bool
+        Whether to stop when the mixing-matrix gradient norm falls below
+        ``min_grad_norm``. Default is True.
     invsigmax : float
         Maximum inverse sigma for numerical stability. Default is 100.0.
     invsigmin : float
@@ -161,6 +167,8 @@ class AmicaConfig:
     # Convergence
     min_dll: float = 1e-9
     use_min_dll: bool = True
+    min_grad_norm: float = 1e-7
+    use_grad_norm: bool = True
     max_decs: int = 3  # Match Fortran amicadefs.param (was 5; see AMICA_AUDIT.md F1/F4)
     max_incs: int = 10
 
@@ -259,6 +267,8 @@ class AmicaConfig:
             raise ValueError("max_decs must be >= 0")
         if self.max_incs < 0:
             raise ValueError("max_incs must be >= 0")
+        if self.min_grad_norm < 0:
+            raise ValueError("min_grad_norm must be >= 0")
         if (
             self.chunk_size is not None
             and self.chunk_size != "auto"

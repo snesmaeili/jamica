@@ -189,3 +189,42 @@ def test_finite_at_zero_activation_all_dtypes():
                 assert np.all(np.isfinite(arr)), (
                     f"non-finite {field} at dtype={np.dtype(dtype).name}, rho={rho_val}"
                 )
+
+
+def test_mu_denom_le2_positive_near_zero_negative():
+    """Near-zero negative y_scaled must not flip mu_denom_le2 negative."""
+    from jamica.accumulators import compute_chunk_stats
+    from jamica.multimodel import compute_chunk_stats_mm
+    from jamica.updates import update_mu
+
+    rng = np.random.default_rng(0)
+    n_comp, n_mix, n_samp = 2, 2, 1000
+    y = rng.normal(size=(n_comp, n_samp))
+    y[0, 0] = -1e-13
+
+    W = np.eye(n_comp, dtype=np.float64)
+    alpha = np.full((n_mix, n_comp), 0.5, dtype=np.float64)
+    mu = np.zeros((n_mix, n_comp), dtype=np.float64)
+    beta = np.ones((n_mix, n_comp), dtype=np.float64)
+    rho = np.full((n_mix, n_comp), 1.35, dtype=np.float64)
+
+    stats = compute_chunk_stats(y, W, alpha, mu, beta, rho, 0.0)
+    assert np.all(np.asarray(stats.mu_denom_le2) > 0.0)
+
+    stats_mm = compute_chunk_stats_mm(
+        y,
+        W[None],
+        np.zeros((1, n_comp), dtype=np.float64),
+        alpha[None],
+        mu[None],
+        beta[None],
+        rho[None],
+        np.array([1.0], dtype=np.float64),
+        0.0,
+    )
+    assert np.all(np.asarray(stats_mm.mu_denom_le2) > 0.0)
+
+    resp = np.full((n_mix, n_samp), 0.5, dtype=np.float64)
+    mu_new = np.asarray(update_mu(y[0], resp, mu[:, 0], beta[:, 0], rho[:, 0]))
+    assert np.all(np.isfinite(mu_new))
+    assert np.all(np.abs(mu_new) < 1.0)

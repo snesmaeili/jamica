@@ -39,10 +39,21 @@ from __future__ import annotations
 from functools import partial
 from typing import NamedTuple
 
+from ._schedule import (
+    ScheduleConfig,
+    ScheduleState,
+    advance_schedule,
+    compute_grad_norm,
+    keep_old_unless,
+    newton_active,
+    select_schedule,
+)
 from .backend import jax, jnp
 from .likelihood import compute_log_det_W, compute_model_loglikelihood
 from .pdf import compute_responsibilities_with_loglik
 from .updates import (
+    _rescale_columns,
+    _update_A_W,
     apply_alpha_update_from_stats,
     apply_beta_update_from_stats,
     apply_full_newton_correction,
@@ -111,8 +122,8 @@ def _weighted_component_stats(i, y_chunk, w, alpha, mu, beta, rho):
         g_contrib = b * ufp
 
         mu_n = jnp.sum(ufp)
-        safe_y = jnp.where(jnp.abs(y_scaled) < 1e-12, 1e-12, y_scaled)
-        mu_d_le2 = b * jnp.sum(ufp / safe_y)
+        safe_abs_y = jnp.maximum(abs_y, 1e-12)
+        mu_d_le2 = b * jnp.sum(u * jnp.abs(fp) / safe_abs_y)
         mu_d_gt2 = b * jnp.sum(ufp * fp)
 
         u_sum = jnp.sum(u)
@@ -301,7 +312,16 @@ def add_stats_mm(a: MMChunkStats, b: MMChunkStats) -> MMChunkStats:
 
 @partial(
     jax.jit,
-    static_argnames=["do_newton", "update_c", "doscaling"],
+    static_argnames=[
+        "do_newton",
+        "update_c",
+        "doscaling",
+        "update_alpha",
+        "update_mu",
+        "update_beta",
+        "update_rho",
+        "sched_cfg",
+    ],
 )
 def m_step_mm(
     totals: MMChunkStats,
@@ -314,8 +334,6 @@ def m_step_mm(
     rho_all,
     gm,
     n_total,
-    lrate_step,
-    rholrate,
     iteration,
     newt_start_iter,
     invsigmin,
@@ -325,43 +343,34 @@ def m_step_mm(
     do_newton: bool,
     update_c: bool,
     doscaling: bool,
+    update_alpha: bool = True,
+    update_mu: bool = True,
+    update_beta: bool = True,
+    update_rho: bool = True,
+    *,
+    sched_state: ScheduleState,
+    sched_cfg: ScheduleConfig,
 ):
     """Multimodel M-step: per-model parameter update (vmapped) + gamma update.
 
     Per-model normalizer is ``Nv[h]`` (= n_total at M=1). Reuses the single-model
-    ``*_from_stats`` helpers and ``apply_full_newton_correction`` vmapped over M.
-    Returns updated per-model params plus ``gm``, the multimodel ``ll``, and
-    scalar ``is_good`` / ``newton_used`` flags.
+    ``*_from_stats`` helpers, ``apply_full_newton_correction``, and the shared
+    :mod:`jamica._schedule` state machine. Guards all state outputs on
+    ``is_good & ~should_stop`` so a NaN/Inf or converged exit never overwrites
+    the previous valid parameters.
     """
     n_comp = W_all.shape[1]
     dtype = W_all.dtype
     eye = jnp.eye(n_comp, dtype=dtype)
+    use_newton_now = newton_active(do_newton, iteration, newt_start_iter)
 
-    def per_model(
-        gy_h,
-        sig_h,
-        ds_h,
-        Nv_h,
-        rs_h,
-        mn_h,
-        mdle_h,
-        mdgt_h,
-        bdle_h,
-        bdgt_h,
-        rn_h,
-        kn_h,
-        ln_h,
-        W_h,
-        A_h,
-        c_h,
-        alpha_h,
-        mu_h,
-        beta_h,
-        rho_h,
-    ):
+    # Pass 1: compute per-model update directions dAk_h and Hessian PD flags
+    # before selecting the step learning rate (fall back to natural-gradient
+    # ceiling if any model's Hessian fails positive definiteness).
+    def _direction_per_model(gy_h, sig_h, Nv_h, rs_h, kn_h, ln_h, A_h, mu_h, beta_h):
         safe_Nv = jnp.maximum(Nv_h, 1e-30)
         gy = (gy_h / safe_Nv).astype(dtype)
-        dA_local = (eye - gy).astype(dtype)
+        dA_local = eye - gy
 
         def _apply_newton(_):
             sigma2, kappa, lambda_ = compute_newton_terms_from_stats(
@@ -373,46 +382,83 @@ def m_step_mm(
             return jnp.where(is_valid, Wtmp_n, dA_local).astype(dtype), is_valid
 
         def _skip(_):
-            return dA_local.astype(dtype), jnp.array(False)
+            return dA_local, jnp.array(False)
 
         if do_newton:
-            Wtmp, newton_used = jax.lax.cond(
-                iteration >= newt_start_iter, _apply_newton, _skip, None
-            )
+            Wtmp, newton_used_h = jax.lax.cond(use_newton_now, _apply_newton, _skip, None)
         else:
             Wtmp = dA_local
-            newton_used = jnp.array(False)
+            newton_used_h = jnp.array(False)
 
-        dAk = A_h @ Wtmp
-        A_new = A_h - lrate_step * dAk
-        A_ok = jnp.all(jnp.isfinite(A_new))
-        W_new = jnp.where(A_ok, jnp.linalg.pinv(A_new).astype(dtype), W_h)
-        is_good = A_ok & jnp.all(jnp.isfinite(W_new))
+        return A_h @ Wtmp, newton_used_h
 
-        alpha_new = apply_alpha_update_from_stats(rs_h, safe_Nv)
-        mu_new = apply_mu_update_from_stats(mu_h, mn_h, mdle_h, mdgt_h, rho_h)
-        beta_new = apply_beta_update_from_stats(
-            beta_h, rs_h, bdle_h, bdgt_h, rho_h, invsigmin, invsigmax
+    dAk_all, newton_all = jax.vmap(_direction_per_model)(
+        totals.gy_partial,
+        totals.sigma2_partial,
+        totals.Nv,
+        totals.resp_sum,
+        totals.kappa_numer,
+        totals.lambda_numer,
+        A_all,
+        mu_all,
+        beta_all,
+    )
+
+    ll = totals.ll_sum / n_total / n_comp
+    all_newton = jnp.all(newton_all)
+    grad_norm = compute_grad_norm(dAk_all)
+    sched_cand, lrate_eff, rholrate_eff, should_stop = advance_schedule(
+        sched_state, sched_cfg, ll, grad_norm, all_newton, iteration
+    )
+
+    # Pass 2: apply per-model updates with the resolved lrate_eff and rholrate_eff.
+    def _update_per_model(
+        dAk_h,
+        ds_h,
+        Nv_h,
+        rs_h,
+        mn_h,
+        mdle_h,
+        mdgt_h,
+        bdle_h,
+        bdgt_h,
+        rn_h,
+        W_h,
+        A_h,
+        c_h,
+        alpha_h,
+        mu_h,
+        beta_h,
+        rho_h,
+    ):
+        safe_Nv = jnp.maximum(Nv_h, 1e-30)
+        A_new, W_new, is_good_h = _update_A_W(A_h, W_h, dAk_h, lrate_eff)
+
+        alpha_new = apply_alpha_update_from_stats(rs_h, safe_Nv) if update_alpha else alpha_h
+        mu_new = (
+            apply_mu_update_from_stats(mu_h, mn_h, mdle_h, mdgt_h, rho_h) if update_mu else mu_h
         )
-        rho_new = apply_rho_update_from_stats(rho_h, rn_h, rs_h, rholrate, minrho, maxrho)
-
+        beta_new = (
+            apply_beta_update_from_stats(beta_h, rs_h, bdle_h, bdgt_h, rho_h, invsigmin, invsigmax)
+            if update_beta
+            else beta_h
+        )
+        rho_new = (
+            apply_rho_update_from_stats(rho_h, rn_h, rs_h, rholrate_eff, minrho, maxrho)
+            if update_rho
+            else rho_h
+        )
         c_new = ds_h / safe_Nv if update_c else c_h
 
         if doscaling:
-            col_norms = jnp.linalg.norm(A_new, axis=0)
-            col_norms = jnp.where(col_norms > 0.0, col_norms, 1.0)
-            A_new = A_new / col_norms
-            mu_new = mu_new * col_norms[None, :]
-            beta_new = beta_new / col_norms[None, :]
-            W_new = W_new * col_norms[:, None]
+            A_new, W_new, mu_new, beta_new = _rescale_columns(A_new, W_new, mu_new, beta_new)
 
-        return W_new, A_new, c_new, alpha_new, mu_new, beta_new, rho_new, is_good, newton_used
+        return W_new, A_new, c_new, alpha_new, mu_new, beta_new, rho_new, is_good_h
 
-    (W_new, A_new, c_new, alpha_new, mu_new, beta_new, rho_new, is_good_all, newton_all) = jax.vmap(
-        per_model
+    (W_new, A_new, c_new, alpha_new, mu_new, beta_new, rho_new, is_good_all) = jax.vmap(
+        _update_per_model
     )(
-        totals.gy_partial,
-        totals.sigma2_partial,
+        dAk_all,
         totals.data_sum,
         totals.Nv,
         totals.resp_sum,
@@ -422,8 +468,6 @@ def m_step_mm(
         totals.beta_denom_le2,
         totals.beta_denom_gt2,
         totals.rho_numer,
-        totals.kappa_numer,
-        totals.lambda_numer,
         W_all,
         A_all,
         c_all,
@@ -437,9 +481,15 @@ def m_step_mm(
     gm_new = jnp.maximum(totals.Nv / n_total, 1e-30)
     gm_new = gm_new / jnp.sum(gm_new)
 
-    ll = totals.ll_sum / n_total / n_comp
-    is_good = jnp.all(is_good_all)
-    newton_used = jnp.any(newton_all)
+    is_good = jnp.isfinite(ll) & jnp.all(is_good_all) & jnp.all(jnp.isfinite(gm_new))
+    do_apply = is_good & (~should_stop)
+
+    W_new, A_new, c_new, alpha_new, mu_new, beta_new, rho_new, gm_new = keep_old_unless(
+        do_apply,
+        (W_new, A_new, c_new, alpha_new, mu_new, beta_new, rho_new, gm_new),
+        (W_all, A_all, c_all, alpha_all, mu_all, beta_all, rho_all, gm),
+    )
+    new_sched_state = select_schedule(is_good, sched_cand, sched_state)
 
     return (
         W_new,
@@ -452,7 +502,9 @@ def m_step_mm(
         gm_new,
         ll,
         is_good,
-        newton_used,
+        all_newton,
+        new_sched_state,
+        should_stop,
     )
 
 
