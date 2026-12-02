@@ -657,14 +657,6 @@ def test_strided_decim(mne, entry_point):
         n_samples = obj.n_samples_
         with pytest.raises(ValueError, match="positive integer"):
             fit_ica(raw, decim=0, max_iter=2)
-
-        # Raw with reject + decim uses strided slicing per surviving 1-s epoch
-        events = mne.make_fixed_length_events(raw, duration=1.0)
-        expected_n_samples = len(events) * len(range(0, int(raw.info["sfreq"]), 2))
-        ica_rej_dec = fit_ica(raw, reject={"eeg": 1e-2}, decim=2, verbose="ERROR", **common)
-        assert ica_rej_dec.n_samples_ == expected_n_samples
-        with pytest.raises(ValueError, match="All epochs were dropped"):
-            fit_ica(raw, n_components=4, reject={"eeg": 1e-12}, max_iter=2, verbose="ERROR")
     else:
         obj = AmicaICA(n_models=2, decim=3, **common).fit(raw)
         ref = AmicaICA(n_models=2, **common).fit(raw_strided)
@@ -674,17 +666,8 @@ def test_strided_decim(mne, entry_point):
         assert mask[::3].all() and not mask[1::3].any() and not mask[2::3].any()
         assert int(mask.sum()) == n_samples
         assert np.isfinite(obj.model_posteriors_).all()
-
-        # Strided decim + BAD annotations: mask skips BAD and non-strided good samples,
-        # posteriors are NaN only on BAD.
-        sfreq = int(raw.info["sfreq"])
-        raw_bad = raw.copy()
-        raw_bad.set_annotations(mne.Annotations(onset=2.0, duration=1.0, description="BAD_seg"))
-        amica_bad = AmicaICA(n_models=2, decim=2, **common).fit(raw_bad)
-        assert int(amica_bad.fit_sample_mask_.sum()) == amica_bad.models_[0].n_samples_
-        assert not amica_bad.fit_sample_mask_[2 * sfreq : 3 * sfreq].any()
-        assert np.isnan(amica_bad.model_posteriors_[:, 2 * sfreq : 3 * sfreq]).all()
-        assert np.isfinite(amica_bad.model_posteriors_[:, : 2 * sfreq]).all()
+        with pytest.raises(ValueError, match="positive integer"):
+            AmicaICA(n_models=2, decim=0, max_iter=2).fit(raw)
 
     assert n_samples == raw_strided.n_times
     np.testing.assert_allclose(
@@ -694,16 +677,61 @@ def test_strided_decim(mne, entry_point):
     )
 
 
+def test_fit_ica_reject_with_strided_decim(mne):
+    """Raw amplitude rejection combined with decim strides each surviving 1-s epoch."""
+    from jamica import fit_ica
+
+    raw = _make_raw(mne, n_ch=6, n_samp=3000, seed=17)
+    events = mne.make_fixed_length_events(raw, duration=1.0)
+    expected_n_samples = len(events) * len(range(0, int(raw.info["sfreq"]), 2))
+    ica = fit_ica(
+        raw,
+        n_components=4,
+        reject={"eeg": 1e-2},
+        decim=2,
+        max_iter=15,
+        random_state=0,
+        fit_params={"do_newton": False},
+        verbose="ERROR",
+    )
+    assert ica.n_samples_ == expected_n_samples
+
+    with pytest.raises(ValueError, match="All epochs were dropped"):
+        fit_ica(raw, n_components=4, reject={"eeg": 1e-12}, max_iter=2, verbose="ERROR")
+
+
+def test_amica_ica_bad_annotations_with_strided_decim(mne):
+    """BAD annotations + strided decim skips BAD and non-strided samples; NaNs only BAD."""
+    from jamica import AmicaICA
+
+    raw = _make_raw(mne, n_ch=6, n_samp=3000, seed=17)
+    sfreq = int(raw.info["sfreq"])
+    raw.set_annotations(mne.Annotations(onset=2.0, duration=1.0, description="BAD_seg"))
+    amica = AmicaICA(
+        n_models=2,
+        n_components=4,
+        decim=2,
+        max_iter=15,
+        random_state=0,
+        fit_params={"do_newton": False},
+    ).fit(raw)
+
+    assert int(amica.fit_sample_mask_.sum()) == amica.models_[0].n_samples_
+    assert not amica.fit_sample_mask_[2 * sfreq : 3 * sfreq].any()
+    assert np.isnan(amica.model_posteriors_[:, 2 * sfreq : 3 * sfreq]).all()
+    assert np.isfinite(amica.model_posteriors_[:, : 2 * sfreq]).all()
+
+
 @pytest.mark.parametrize("entry_point", ["fit_ica", "AmicaICA"])
 def test_bad_annotations_omitted(mne, entry_point):
     """BAD-annotated spans are omitted for True/'omit' and retained for False/None."""
     from jamica import AmicaICA, fit_ica
 
-    raw = _make_raw(mne, n_ch=6, n_samp=3000, seed=23)
-    sfreq = int(raw.info["sfreq"])
-    data = raw.get_data()
+    base = _make_raw(mne, n_ch=6, n_samp=3000, seed=23)
+    sfreq = int(base.info["sfreq"])
+    data = base.get_data()
     data[:, 4 * sfreq : 6 * sfreq] *= 500.0
-    raw._data = data
+    raw = mne.io.RawArray(data, base.info, verbose="ERROR")
     raw.set_annotations(mne.Annotations(onset=4.0, duration=2.0, description="BAD_segment"))
     good = mne.io.RawArray(raw.get_data(reject_by_annotation="omit"), raw.info, verbose="ERROR")
     common = {
