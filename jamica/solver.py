@@ -1175,6 +1175,7 @@ def _amica_step_multimodel_body(
     rho_mode: str = "general",
     compute_newton: bool = True,
     estep_dtype=None,
+    estep: str = "auto",
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
 ):
@@ -1197,6 +1198,7 @@ def _amica_step_multimodel_body(
         compute_rho=update_rho,
         compute_newton=compute_newton,
         estep_dtype=estep_dtype,
+        estep=estep,
     )
     # n_chunk now carries the effective good-sample count: == n_samples with no
     # rejection, == sum(sample_weight) when rejecting (so gm/ll normalize correctly).
@@ -1245,6 +1247,7 @@ def _amica_step_multimodel_body(
         "rho_mode",
         "compute_newton",
         "estep_dtype",
+        "estep",
         "sched_cfg",
     ],
 )
@@ -1279,6 +1282,7 @@ def _amica_step_multimodel(
     rho_mode: str = "general",
     compute_newton: bool = True,
     estep_dtype=None,
+    estep: str = "auto",
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
 ):
@@ -1313,6 +1317,7 @@ def _amica_step_multimodel(
         rho_mode=rho_mode,
         compute_newton=compute_newton,
         estep_dtype=estep_dtype,
+        estep=estep,
         sched_state=sched_state,
         sched_cfg=sched_cfg,
     )
@@ -1334,6 +1339,7 @@ def _amica_step_multimodel(
         "rho_mode",
         "compute_newton",
         "estep_dtype",
+        "estep",
         "sched_cfg",
         "block_steps",
     ],
@@ -1369,6 +1375,7 @@ def _amica_scan_multimodel(
     rho_mode: str = "general",
     compute_newton: bool = True,
     estep_dtype=None,
+    estep: str = "auto",
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
     n_steps: jnp.ndarray | None = None,
@@ -1407,6 +1414,7 @@ def _amica_scan_multimodel(
             rho_mode=rho_mode,
             compute_newton=compute_newton,
             estep_dtype=estep_dtype,
+            estep=estep,
             sched_state=sched_s,
             sched_cfg=sched_cfg,
         )
@@ -1474,7 +1482,17 @@ def _amica_step_multimodel_chunked(
         totals = add_stats_mm(
             totals,
             compute_chunk_stats_mm(
-                data_white[:, start:end], W, c, alpha, mu, beta, rho, gm, log_det_sphere, w_chunk
+                data_white[:, start:end],
+                W,
+                c,
+                alpha,
+                mu,
+                beta,
+                rho,
+                gm,
+                log_det_sphere,
+                w_chunk,
+                estep="fused",
             ),
         )
         start = end
@@ -2246,8 +2264,8 @@ class Amica:
             # fused steps instead of reducing data_white on every iteration.
             data_sum_unweighted = jnp.sum(data_white, axis=1)
 
-        # Resolve single-model fused E-step mode against the actual device of
-        # data_white so CPU-placed fits on GPU hosts never compile the GPU kernel.
+        # Resolve fused E-step mode against the actual device of data_white so
+        # CPU-placed fits on GPU hosts never compile the GPU kernel.
         _fused_estep_static = (
             "fused"
             if (self.config.estep == "auto" and not array_is_on_gpu(data_white))
@@ -2271,6 +2289,7 @@ class Amica:
                         "block_size": _eff_chunk_size,
                         "rho_mode": rho_mode_static,
                         "estep_dtype": mixed_estep_arg,
+                        "estep": _fused_estep_static,
                     }
             elif self.config.estep == "classic":
                 # Escape hatch: the eager Python-loop chunked path, kept as the
@@ -2299,6 +2318,7 @@ class Amica:
                 _amica_step_multimodel,
                 rho_mode=rho_mode_static,
                 estep_dtype=mixed_estep_arg,
+                estep=_fused_estep_static,
                 sched_cfg=sched_cfg,
             )
         elif self.config.estep == "classic":
@@ -2334,6 +2354,7 @@ class Amica:
                     block_size=_eff_chunk_size,
                     rho_mode=rho_mode_static,
                     estep_dtype=mixed_estep_arg,
+                    estep=_fused_estep_static,
                     sched_cfg=sched_cfg,
                 )
             else:

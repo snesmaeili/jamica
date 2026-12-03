@@ -137,10 +137,10 @@ class AmicaConfig:
         E-step implementation selector. Default is ``"auto"``.
 
         - ``"auto"``: uses the register-resident GPU E-step kernel for
-          single-model fits when the data reside on a GPU and the kernel is
-          eligible (Triton support available, ``1 <= num_mix_comps <= 8``, and
-          chunk length >= 256); otherwise uses the XLA fused E-step (including
-          all CPU, NumPy, and multi-model fits).
+          single-model and multi-model fits when the data reside on a GPU and
+          the kernel is eligible (Triton support available,
+          ``1 <= num_mix_comps <= 8``, and chunk length >= 256); otherwise uses
+          the XLA fused E-step (including all CPU and NumPy fits).
         - ``"fused"``: always uses the XLA fused E-step and never dispatches
           to the GPU kernel (identical to ``"auto"`` on CPU and NumPy).
         - ``"classic"``: uses the reference eager/classic E-step path and
@@ -239,8 +239,8 @@ class AmicaConfig:
     chunk_size: int | Literal["auto"] | None = "auto"
 
     # E-step implementation selector (advanced; most users should leave "auto"):
-    #   "auto"    — register-resident GPU kernel for eligible single-model GPU
-    #               fits; XLA fused E-step otherwise (CPU, NumPy, multi-model).
+    #   "auto"    — register-resident GPU kernel for eligible single-model and
+    #               multi-model GPU fits; XLA fused E-step otherwise (CPU, NumPy).
     #   "fused"   — always the XLA fused E-step, never the GPU kernel.
     #   "classic" — reference eager/classic path, never the GPU kernel.
     estep: Literal["auto", "fused", "classic"] = "auto"
