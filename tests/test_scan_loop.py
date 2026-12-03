@@ -432,8 +432,10 @@ def test_scan_newton_fallback_bit_exact_parity(monkeypatch):
 
 
 @requires_jax
-def test_scan_reuses_two_compiled_graphs_across_tails_and_checkpoints(tmp_path):
-    """Dynamic n_steps reuses the pre-Newton and Newton scan graphs without compiling _step_fn."""
+def test_scan_reuses_two_compiled_graphs_across_tails_and_checkpoints(monkeypatch, tmp_path):
+    """Dynamic n_steps reuses the pre-Newton and Newton scan graphs without calling _step_fn."""
+    from jamica.backend import jax
+
     X = _make_mixed_sources(n_comp=4, n_samples=800, seed=41)
     cfg = AmicaConfig(
         max_iter=35,
@@ -445,13 +447,25 @@ def test_scan_reuses_two_compiled_graphs_across_tails_and_checkpoints(tmp_path):
         use_min_dll=False,
         use_grad_norm=False,
     )
-    solver._amica_step_fused.clear_cache()
-    solver._amica_scan_fused.clear_cache()
+    orig_body = solver._amica_step_fused_body
+    orig_single = solver._amica_step_fused
+    counts = {"body_traces": 0, "single_calls": 0}
+
+    def _counting_body(*args, **kwargs):
+        counts["body_traces"] += 1
+        return orig_body(*args, **kwargs)
+
+    def _counting_single(*args, **kwargs):
+        counts["single_calls"] += 1
+        return orig_single(*args, **kwargs)
+
+    monkeypatch.setattr(solver, "_amica_step_fused_body", _counting_body)
+    monkeypatch.setattr(solver, "_amica_step_fused", _counting_single)
+    jax.clear_caches()
     try:
         res = Amica(cfg, random_state=0).fit(X)
         assert res.n_iter == 35
-        assert solver._amica_step_fused._cache_size() == 0
-        assert solver._amica_scan_fused._cache_size() == 2
+        assert counts["single_calls"] == 0
+        assert counts["body_traces"] == 2
     finally:
-        solver._amica_step_fused.clear_cache()
-        solver._amica_scan_fused.clear_cache()
+        jax.clear_caches()

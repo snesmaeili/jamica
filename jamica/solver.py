@@ -1035,9 +1035,6 @@ def _amica_step_fused(
     )
 
 
-_DEFAULT_AMICA_STEP_FUSED = _amica_step_fused
-
-
 @partial(
     jax.jit,
     donate_argnums=(0, 1, 2, 3, 4, 5, 6),
@@ -1319,9 +1316,6 @@ def _amica_step_multimodel(
         sched_state=sched_state,
         sched_cfg=sched_cfg,
     )
-
-
-_DEFAULT_AMICA_STEP_MULTIMODEL = _amica_step_multimodel
 
 
 @partial(
@@ -2334,7 +2328,7 @@ class Amica:
         _scan_steps = _SCAN_BLOCK_STEPS
         _scan_fn: Callable[..., Any] | None = None
         if HAS_JAX and self.config.estep != "classic" and _scan_steps > 1:
-            if _multimodel and _amica_step_multimodel is _DEFAULT_AMICA_STEP_MULTIMODEL:
+            if _multimodel:
                 _scan_fn = partial(
                     _amica_scan_multimodel,
                     block_size=_eff_chunk_size,
@@ -2342,7 +2336,7 @@ class Amica:
                     estep_dtype=mixed_estep_arg,
                     sched_cfg=sched_cfg,
                 )
-            elif not _multimodel and _amica_step_fused is _DEFAULT_AMICA_STEP_FUSED:
+            else:
                 _scan_fn = partial(
                     _amica_scan_fused,
                     block_size=_eff_chunk_size,
