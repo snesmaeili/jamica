@@ -43,6 +43,12 @@ def test_validations():
         AmicaConfig(max_decs=-1)
     with pytest.raises(ValueError, match="max_incs must be >= 0"):
         AmicaConfig(max_incs=-1)
+    with pytest.raises(ValueError, match="rejint must be >= 1"):
+        AmicaConfig(rejint=0)
+    with pytest.raises(ValueError, match="rejint must be >= 1"):
+        AmicaConfig(rejint=-1)
+    with pytest.raises(ValueError, match="rejint must be >= 1"):
+        AmicaConfig(rejint=False)
     with pytest.raises(ValueError, match="chunk_size must be an int >= 1"):
         AmicaConfig(chunk_size=0)
     # Valid explicit chunk size

@@ -20,6 +20,7 @@ from functools import partial
 from typing import NamedTuple
 
 from ._ggd import fused_component_estep, ggd_log_coeff
+from ._pallas_ggd import array_is_on_gpu, can_use_pallas_estep, pallas_fused_component_estep
 from .backend import HAS_JAX, jax, jnp
 from .likelihood import compute_log_det_W
 
@@ -55,8 +56,145 @@ class ChunkStats(NamedTuple):
 
 @partial(
     jax.jit,
-    static_argnames=("rho_mode", "compute_rho", "compute_newton", "compute_data_sum", "acc_dtype"),
+    static_argnames=(
+        "rho_mode",
+        "compute_rho",
+        "compute_newton",
+        "compute_data_sum",
+        "acc_dtype",
+        "estep",
+    ),
 )
+def _compute_chunk_stats_jit(
+    data_chunk: jnp.ndarray,
+    W: jnp.ndarray,
+    alpha: jnp.ndarray,
+    mu: jnp.ndarray,
+    beta: jnp.ndarray,
+    rho: jnp.ndarray,
+    log_det_sphere: float,
+    sample_weight: jnp.ndarray | None = None,
+    *,
+    rho_mode: str = "general",
+    compute_rho: bool = True,
+    compute_newton: bool = True,
+    compute_data_sum: bool = True,
+    log_det_W: jnp.ndarray | None = None,
+    log_coeff: jnp.ndarray | None = None,
+    acc_dtype=None,
+    estep: str = "auto",
+) -> ChunkStats:
+    """JIT-compiled implementation of :func:`compute_chunk_stats`."""
+    n_comp = W.shape[0]
+    n_chunk = data_chunk.shape[1]
+    dtype = W.dtype
+
+    # Sources
+    y = jnp.dot(W, data_chunk)  # (n_comp, n_chunk)
+
+    # Per-sample good-mask weighting for sample rejection (M=1). sample_weight is
+    # None on the validated no-rejection path -> the None branch is taken at trace
+    # time, so that graph is byte-identical to the original.
+    if compute_newton:
+        sigma2_partial = (
+            jnp.sum(y * y, axis=1)
+            if sample_weight is None
+            else jnp.sum(sample_weight * y * y, axis=1)
+        )
+    else:
+        sigma2_partial = jnp.zeros((n_comp,), dtype=dtype)
+
+    if compute_data_sum:
+        if sample_weight is None:
+            data_terms = data_chunk if acc_dtype is None else data_chunk.astype(acc_dtype)
+        else:
+            data_terms = sample_weight * data_chunk
+            if acc_dtype is not None:
+                data_terms = data_terms.astype(acc_dtype)
+        data_sum = jnp.sum(data_terms, axis=1)
+    else:
+        data_sum = jnp.zeros((n_comp,), dtype=dtype)
+
+    # Single fused E-step pass: under estep="auto" on GPU, use the register-resident
+    # Pallas/Triton kernel (accumulating per-tile source LL directly without writing
+    # an (n_comp, n_chunk) tensor); under estep="fused" or on CPU/NumPy, use the
+    # vectorized XLA path.
+    ldW = compute_log_det_W(W) if log_det_W is None else log_det_W
+    if sample_weight is None:
+        n_eff = jnp.asarray(n_chunk, dtype=jnp.float64)
+    else:
+        sw_sum = sample_weight if acc_dtype is None else sample_weight.astype(acc_dtype)
+        n_eff = jnp.sum(sw_sum).astype(jnp.float64)
+
+    if can_use_pallas_estep(y, alpha.shape[0], estep=estep):
+        (
+            (u_sum, mu_n, mu_d_le2, beta_d_le2, rho_n, kappa_n, lambda_n),
+            g,
+            source_ll_sum,
+        ) = pallas_fused_component_estep(
+            y,
+            alpha,
+            mu,
+            beta,
+            rho,
+            sample_weight,
+            rho_mode=rho_mode,
+            compute_rho=compute_rho,
+            compute_newton=compute_newton,
+            log_coeff=log_coeff,
+            return_ll_sum=True,
+            ll_acc_dtype=acc_dtype,
+        )
+        gy_partial = jnp.dot(g, y.T)  # (n_comp, n_comp)
+        ll_sum = source_ll_sum + n_eff * (ldW + log_det_sphere)
+    else:
+        (
+            (u_sum, mu_n, mu_d_le2, beta_d_le2, rho_n, kappa_n, lambda_n),
+            g,
+            source_ll_per_comp,
+        ) = fused_component_estep(
+            y,
+            alpha,
+            mu,
+            beta,
+            rho,
+            sample_weight,
+            rho_mode=rho_mode,
+            compute_rho=compute_rho,
+            compute_newton=compute_newton,
+            log_coeff=log_coeff,
+        )
+
+        # Natural-gradient numerator (sum over time — NOT mean yet)
+        gy_partial = jnp.dot(g, y.T)  # (n_comp, n_comp)
+
+        # Per-sample log-likelihood sum: fold constant (log_det_W + log_det_sphere)
+        # once per chunk instead of adding it to every sample.
+        source_ll = jnp.sum(source_ll_per_comp, axis=0)  # (n_chunk,)
+        if sample_weight is None:
+            ll_terms = source_ll if acc_dtype is None else source_ll.astype(acc_dtype)
+        else:
+            ll_terms = sample_weight * source_ll
+            if acc_dtype is not None:
+                ll_terms = ll_terms.astype(acc_dtype)
+        ll_sum = jnp.sum(ll_terms) + n_eff * (ldW + log_det_sphere)
+
+    return ChunkStats(
+        gy_partial=gy_partial,
+        sigma2_partial=sigma2_partial,
+        data_sum=data_sum,
+        resp_sum=u_sum,
+        mu_numer=mu_n,
+        mu_denom_le2=mu_d_le2,
+        beta_denom_le2=beta_d_le2,
+        rho_numer=rho_n,
+        kappa_numer=kappa_n,
+        lambda_numer=lambda_n,
+        ll_sum=ll_sum,
+        n_chunk=n_eff,
+    )
+
+
 def compute_chunk_stats(
     data_chunk: jnp.ndarray,
     W: jnp.ndarray,
@@ -74,6 +212,7 @@ def compute_chunk_stats(
     log_det_W: jnp.ndarray | None = None,
     log_coeff: jnp.ndarray | None = None,
     acc_dtype=None,
+    estep: str = "auto",
 ) -> ChunkStats:
     """Compute all sufficient statistics for one time-chunk.
 
@@ -114,94 +253,47 @@ def compute_chunk_stats(
         used when summing per-sample log-likelihoods, sample weights, and
         ``data_sum`` so within-chunk summation does not quantize at
         ``float32`` precision.
+    estep : {"auto", "fused", "classic"}, default="auto"
+        E-step implementation selector. ``"auto"`` allows dispatching to the
+        GPU kernel when ``data_chunk`` resides on a GPU and is eligible;
+        ``"fused"`` (or ``"classic"``) always uses the XLA fused E-step.
+        When traced inside a caller's own ``jax.jit``, the device check sees
+        only a tracer and falls back to the default device; pass
+        ``estep="fused"`` or set ``jax.default_device`` explicitly to control
+        dispatch.
 
     Returns
     -------
     stats : ChunkStats
         Sufficient statistics with all partial sums (not divided by n).
     """
-    n_comp = W.shape[0]
-    n_chunk = data_chunk.shape[1]
-    dtype = W.dtype
-
-    # Sources
-    y = jnp.dot(W, data_chunk)  # (n_comp, n_chunk)
-
-    # Per-sample good-mask weighting for sample rejection (M=1). sample_weight is
-    # None on the validated no-rejection path -> the None branch is taken at trace
-    # time, so that graph is byte-identical to the original.
-    if compute_newton:
-        sigma2_partial = (
-            jnp.sum(y * y, axis=1)
-            if sample_weight is None
-            else jnp.sum(sample_weight * y * y, axis=1)
+    ref_arr = (
+        data_chunk
+        if (
+            HAS_JAX
+            and isinstance(data_chunk, jax.Array)
+            and not isinstance(data_chunk, jax.core.Tracer)
         )
-    else:
-        sigma2_partial = jnp.zeros((n_comp,), dtype=dtype)
-
-    if compute_data_sum:
-        if sample_weight is None:
-            data_terms = data_chunk if acc_dtype is None else data_chunk.astype(acc_dtype)
-        else:
-            data_terms = sample_weight * data_chunk
-            if acc_dtype is not None:
-                data_terms = data_terms.astype(acc_dtype)
-        data_sum = jnp.sum(data_terms, axis=1)
-    else:
-        data_sum = jnp.zeros((n_comp,), dtype=dtype)
-
-    # Single fused vectorized E-step pass over (n_comp, n_mix, n_chunk):
-    # derives responsibilities, source LL, score g, and all 7 M-step stats
-    # from one shared evaluation of |y_scaled|^rho.
-    (
-        (u_sum, mu_n, mu_d_le2, beta_d_le2, rho_n, kappa_n, lambda_n),
-        g,
-        source_ll_per_comp,
-    ) = fused_component_estep(
-        y,
+        else W
+    )
+    eff_estep = "fused" if (estep == "auto" and not array_is_on_gpu(ref_arr)) else estep
+    return _compute_chunk_stats_jit(
+        data_chunk,
+        W,
         alpha,
         mu,
         beta,
         rho,
+        log_det_sphere,
         sample_weight,
         rho_mode=rho_mode,
         compute_rho=compute_rho,
         compute_newton=compute_newton,
+        compute_data_sum=compute_data_sum,
+        log_det_W=log_det_W,
         log_coeff=log_coeff,
-    )
-
-    # Natural-gradient numerator (sum over time — NOT mean yet)
-    gy_partial = jnp.dot(g, y.T)  # (n_comp, n_comp)
-
-    # Per-sample log-likelihood sum: fold constant (log_det_W + log_det_sphere)
-    # once per chunk instead of adding it to every sample.
-    source_ll = jnp.sum(source_ll_per_comp, axis=0)  # (n_chunk,)
-    ldW = compute_log_det_W(W) if log_det_W is None else log_det_W
-    if sample_weight is None:
-        n_eff = jnp.asarray(n_chunk, dtype=jnp.float64)
-        ll_terms = source_ll if acc_dtype is None else source_ll.astype(acc_dtype)
-        ll_sum = jnp.sum(ll_terms) + n_eff * (ldW + log_det_sphere)
-    else:
-        sw_sum = sample_weight if acc_dtype is None else sample_weight.astype(acc_dtype)
-        n_eff = jnp.sum(sw_sum).astype(jnp.float64)
-        ll_terms = sample_weight * source_ll
-        if acc_dtype is not None:
-            ll_terms = ll_terms.astype(acc_dtype)
-        ll_sum = jnp.sum(ll_terms) + n_eff * (ldW + log_det_sphere)
-
-    return ChunkStats(
-        gy_partial=gy_partial,
-        sigma2_partial=sigma2_partial,
-        data_sum=data_sum,
-        resp_sum=u_sum,
-        mu_numer=mu_n,
-        mu_denom_le2=mu_d_le2,
-        beta_denom_le2=beta_d_le2,
-        rho_numer=rho_n,
-        kappa_numer=kappa_n,
-        lambda_numer=lambda_n,
-        ll_sum=ll_sum,
-        n_chunk=n_eff,
+        acc_dtype=acc_dtype,
+        estep=eff_estep,
     )
 
 
@@ -333,6 +425,7 @@ def accumulate_stats(
     compute_newton: bool = True,
     compute_data_sum: bool = True,
     estep_dtype=None,
+    estep: str = "auto",
 ) -> ChunkStats:
     """Accumulate the E-step statistics, optionally blocking the time axis.
 
@@ -379,6 +472,12 @@ def accumulate_stats(
         When different from ``W.dtype``, per-block sufficient statistics are
         cast up to ``W.dtype`` before cross-block accumulation and the exact
         ``log_det_W + log_det_sphere`` offset is added once in ``W.dtype``.
+    estep : {"auto", "fused", "classic"}, default="auto"
+        E-step implementation selector forwarded to :func:`compute_chunk_stats`.
+        When traced inside a caller's own ``jax.jit``, the device check sees
+        only a tracer and falls back to the default device; pass
+        ``estep="fused"`` or set ``jax.default_device`` explicitly to control
+        dispatch.
 
     Returns
     -------
@@ -390,6 +489,16 @@ def accumulate_stats(
     acc_dtype = W.dtype
     e_dtype = acc_dtype if estep_dtype is None else jnp.dtype(estep_dtype)
     mixed = e_dtype != acc_dtype
+    ref_arr = (
+        data_white
+        if (
+            HAS_JAX
+            and isinstance(data_white, jax.Array)
+            and not isinstance(data_white, jax.core.Tracer)
+        )
+        else W
+    )
+    eff_estep = "fused" if (estep == "auto" and not array_is_on_gpu(ref_arr)) else estep
 
     if not mixed and (block_size is None or block_size >= n_samples):
         return compute_chunk_stats(
@@ -405,6 +514,7 @@ def accumulate_stats(
             compute_rho=compute_rho,
             compute_newton=compute_newton,
             compute_data_sum=compute_data_sum,
+            estep=eff_estep,
         )
 
     # Hoist block-invariant quantities outside fori_loop (one slogdet + gammaln
@@ -451,6 +561,7 @@ def accumulate_stats(
                 log_det_W=chunk_ldW,
                 log_coeff=log_coeff_e,
                 acc_dtype=acc_dtype,
+                estep=eff_estep,
             ),
             acc_dtype,
         )
@@ -489,6 +600,7 @@ def accumulate_stats(
             log_det_W=chunk_ldW,
             log_coeff=log_coeff_e,
             acc_dtype=acc_dtype if mixed else None,
+            estep=eff_estep,
         )
         return _cast_stats(stats, acc_dtype) if mixed else stats
 

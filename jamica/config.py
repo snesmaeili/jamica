@@ -129,6 +129,28 @@ class AmicaConfig:
         so tying them to ``do_mean`` would freeze them at their zero init
         whenever the caller centred the data itself -- which is exactly what
         the MNE integration does.
+    chunk_size : int, "auto", or None
+        Time-axis block size in samples for the E-step accumulator. ``"auto"``
+        (default) blocks CPU fits at a cache-friendly size and blocks GPU fits
+        only under VRAM pressure; ``None`` forces full-batch evaluation.
+    estep : {"auto", "fused", "classic"}
+        E-step implementation selector. Default is ``"auto"``.
+
+        - ``"auto"``: uses the register-resident GPU E-step kernel for
+          single-model fits when the data reside on a GPU and the kernel is
+          eligible (Triton support available, ``1 <= num_mix_comps <= 8``, and
+          chunk length >= 256); otherwise uses the XLA fused E-step (including
+          all CPU, NumPy, and multi-model fits).
+        - ``"fused"``: always uses the XLA fused E-step and never dispatches
+          to the GPU kernel (identical to ``"auto"`` on CPU and NumPy).
+        - ``"classic"``: uses the reference eager/classic E-step path and
+          never dispatches to the GPU kernel.
+
+        Results are bit-identical on CPU to the previous single-step loop. On
+        GPU, results from both ``estep="fused"`` (scan loop only) and
+        ``estep="auto"`` (scan loop plus GPU kernel) differ at rounding level
+        from the previous single-step loop, so the stopping iteration can
+        change.
     """
 
     # Model structure
@@ -216,13 +238,11 @@ class AmicaConfig:
     #   int >= 1 — explicit block size in samples
     chunk_size: int | Literal["auto"] | None = "auto"
 
-    # Full-batch E-step implementation (advanced; most users should leave "auto"):
-    #   "auto"    — use the fused single-pass step (one responsibility pass per
-    #               iteration). Default, fastest.
-    #   "fused"   — force the fused single-graph step.
-    #   "classic" — force the original recompute-3x step. Kept as the parity
-    #               oracle / for exact reproduction of pre-fusion results.
-    # Only affects the full-batch path; the chunked path is always fused.
+    # E-step implementation selector (advanced; most users should leave "auto"):
+    #   "auto"    — register-resident GPU kernel for eligible single-model GPU
+    #               fits; XLA fused E-step otherwise (CPU, NumPy, multi-model).
+    #   "fused"   — always the XLA fused E-step, never the GPU kernel.
+    #   "classic" — reference eager/classic path, never the GPU kernel.
     estep: Literal["auto", "fused", "classic"] = "auto"
 
     def resolve_update_c(self) -> bool:
@@ -281,6 +301,12 @@ class AmicaConfig:
             raise ValueError("max_incs must be >= 0")
         if self.min_grad_norm < 0:
             raise ValueError("min_grad_norm must be >= 0")
+        if (
+            isinstance(self.rejint, bool)
+            or not isinstance(self.rejint, Integral)
+            or self.rejint < 1
+        ):
+            raise ValueError("rejint must be >= 1")
         if (
             self.chunk_size is not None
             and self.chunk_size != "auto"

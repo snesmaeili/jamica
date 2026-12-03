@@ -550,37 +550,30 @@ def test_newton_path(tiny_data):
     assert res.n_iter == 3
 
 
-def test_n_iter_counts_guarded_attempts(monkeypatch, tiny_data):
+def test_n_iter_counts_guarded_attempts(tiny_data):
     """Numerically rejected steps still count as attempted iterations."""
     from jamica import Amica, AmicaConfig
-    from jamica.backend import jnp
 
-    def _guarded_bad_step(W, A, c, alpha, mu, beta, rho, gm, *args, **kwargs):
-        sched_state = kwargs["sched_state"]
-        return (
-            W,
-            A,
-            c,
-            alpha,
-            mu,
-            beta,
-            rho,
-            gm,
-            jnp.asarray(np.nan),
-            jnp.asarray(False),
-            jnp.asarray(False),
-            sched_state._replace(lrate=sched_state.lrate * 0.5),
-            jnp.asarray(False),
-        )
+    config = AmicaConfig(
+        max_iter=5,
+        lrate=1e20,
+        minlrate=1e-30,
+        dtype="float32",
+        doscaling=False,
+        do_newton=False,
+        chunk_size=None,
+        estep="fused",
+        use_min_dll=False,
+        use_grad_norm=False,
+    )
+    with np.errstate(over="ignore", invalid="ignore"):
+        result = Amica(config, random_state=42).fit(tiny_data)
 
-    monkeypatch.setattr(solver_module, "_amica_step_fused", _guarded_bad_step)
-    config = AmicaConfig(max_iter=3, do_newton=False, chunk_size=None, estep="fused")
-    result = Amica(config, random_state=42).fit(tiny_data)
-
-    assert result.n_iter == 3
-    assert result.log_likelihood.size == 0
-    assert result.iteration_times.shape == (3,)
-    assert result.elapsed_times.shape == (3,)
+    assert result.n_iter == 5
+    assert result.log_likelihood.size < result.n_iter
+    assert result.iteration_times.shape == (5,)
+    assert result.elapsed_times.shape == (5,)
+    assert np.all(np.isfinite(result.unmixing_matrix_white_))
 
 
 def test_chunked_path(tiny_data):
