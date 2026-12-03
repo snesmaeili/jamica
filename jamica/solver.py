@@ -693,6 +693,215 @@ def _amica_step_chunked(
     )
 
 
+_SCAN_BLOCK_STEPS = 10
+
+
+def _steps_until_scan_boundary(
+    iteration: int,
+    max_iter: int,
+    *,
+    do_newton: bool,
+    newt_start: int,
+    do_reject: bool,
+    rejstart: int,
+    rejint: int,
+    rej_count: int,
+    numrej: int,
+    has_checkpoint: bool,
+    writestep: int,
+) -> int:
+    """Return consecutive iterations from ``iteration`` before the next phase boundary.
+
+    A batched ``jax.lax.scan`` block may run across ``k`` iterations only when
+    none of them crosses ``max_iter``, enters the Newton phase mid-block,
+    triggers likelihood-based sample rejection, or lands on a checkpoint write
+    boundary.
+    """
+    rem = max_iter - iteration
+    step = iteration + 1
+
+    if do_newton and step < newt_start:
+        rem = min(rem, newt_start - step)
+
+    if do_reject and numrej > 0 and rej_count < numrej and rejint > 0:
+        if step <= rejstart:
+            rem = min(rem, rejstart - step)
+        else:
+            offset = (step - rejstart) % rejint
+            rem = min(rem, 0 if offset == 0 else rejint - offset)
+
+    if has_checkpoint and writestep > 0:
+        rem = min(rem, (writestep - (step % writestep)) % writestep)
+
+    return rem
+
+
+def _scan_em_steps(
+    step_body: Callable[..., Any],
+    state: tuple[jnp.ndarray, ...],
+    sched_state: ScheduleState,
+    start_iter: jnp.ndarray,
+    block_steps: int,
+):
+    """Run ``block_steps`` EM iterations inside ``jax.lax.scan`` with early-stop guard."""
+    ll_hist_dtype = jnp.float64 if (HAS_JAX and jax.config.x64_enabled) else jnp.float32
+    zero_ll = jnp.asarray(0.0, dtype=ll_hist_dtype)
+    true_b = jnp.asarray(True, dtype=jnp.bool_)
+    false_b = jnp.asarray(False, dtype=jnp.bool_)
+
+    def _body(carry, offset):
+        W, A, c, alpha, mu, beta, rho, gm, sched, stopped = carry
+        it = start_iter + offset
+
+        def _do_step(_):
+            (
+                W_n,
+                A_n,
+                c_n,
+                alpha_n,
+                mu_n,
+                beta_n,
+                rho_n,
+                gm_n,
+                ll,
+                is_good,
+                newton_used,
+                new_sched,
+                should_stop,
+            ) = step_body(W, A, c, alpha, mu, beta, rho, gm, it, sched)
+            is_good_b = jnp.asarray(is_good, dtype=jnp.bool_)
+            newton_b = jnp.asarray(newton_used, dtype=jnp.bool_)
+            stop_b = jnp.asarray(should_stop, dtype=jnp.bool_)
+            next_stopped = is_good_b & stop_b
+            return (
+                (W_n, A_n, c_n, alpha_n, mu_n, beta_n, rho_n, gm_n, new_sched, next_stopped),
+                (
+                    jnp.asarray(ll, dtype=ll_hist_dtype),
+                    is_good_b,
+                    newton_b,
+                    stop_b,
+                    true_b,
+                    new_sched.lrate,
+                ),
+            )
+
+        def _do_noop(_):
+            return (
+                carry,
+                (zero_ll, true_b, false_b, false_b, false_b, sched.lrate),
+            )
+
+        return jax.lax.cond(stopped, _do_noop, _do_step, None)
+
+    init_carry = (*state, sched_state, false_b)
+    offsets = jnp.arange(block_steps, dtype=jnp.int32)
+    final_carry, history = jax.lax.scan(_body, init_carry, offsets)
+    W_f, A_f, c_f, alpha_f, mu_f, beta_f, rho_f, gm_f, sched_f, _stopped_f = final_carry
+    return W_f, A_f, c_f, alpha_f, mu_f, beta_f, rho_f, gm_f, sched_f, history
+
+
+def _amica_step_fused_body(
+    W,
+    A,
+    c,
+    alpha,
+    mu,
+    beta,
+    rho,
+    gm,
+    data_white,
+    log_det_sphere,
+    newt_start_iter,
+    iteration,
+    invsigmin,
+    invsigmax,
+    minrho,
+    maxrho,
+    do_newton,
+    update_c,
+    do_sphere,
+    doscaling,
+    update_alpha,
+    update_mu,
+    update_beta,
+    update_rho,
+    *,
+    sample_weight=None,
+    block_size=None,
+    rho_mode: str = "general",
+    compute_newton: bool = True,
+    estep_dtype=None,
+    data_sum_unweighted=None,
+    sched_state: ScheduleState,
+    sched_cfg: ScheduleConfig,
+):
+    """Un-jitted fused single-model EM step shared by single-step and scanned runs."""
+    from .accumulators import _weighted_data_sum, accumulate_stats
+
+    n_samples = data_white.shape[1]
+    totals = accumulate_stats(
+        data_white,
+        c,
+        W,
+        alpha,
+        mu,
+        beta,
+        rho,
+        log_det_sphere,
+        sample_weight,
+        block_size,
+        rho_mode=rho_mode,
+        compute_rho=update_rho,
+        compute_newton=compute_newton,
+        compute_data_sum=False,
+        estep_dtype=estep_dtype,
+    )
+    if sample_weight is None:
+        n_total = float(n_samples)
+        data_sum_total = (
+            jnp.sum(data_white, axis=1).astype(W.dtype)
+            if data_sum_unweighted is None
+            else data_sum_unweighted
+        )
+    else:
+        is_mixed = estep_dtype is not None and jnp.dtype(estep_dtype) != W.dtype
+        if is_mixed:
+            n_total = totals.n_chunk
+            data_sum_total = _weighted_data_sum(data_white, sample_weight, block_size, W.dtype)
+        else:
+            n_total = jnp.sum(sample_weight)
+            data_sum_total = jnp.sum(sample_weight * data_white, axis=1)
+
+    return _m_step_from_stats_single(
+        totals,
+        data_sum_total,
+        n_total,
+        W,
+        A,
+        c,
+        alpha,
+        mu,
+        beta,
+        rho,
+        gm,
+        newt_start_iter,
+        iteration,
+        invsigmin,
+        invsigmax,
+        minrho,
+        maxrho,
+        do_newton,
+        update_c,
+        doscaling,
+        update_alpha,
+        update_mu,
+        update_beta,
+        update_rho,
+        sched_state=sched_state,
+        sched_cfg=sched_cfg,
+    )
+
+
 @partial(
     jax.jit,
     # Stage 3F: donate previous-iteration state buffers (W,A,c,alpha,mu,beta,rho —
@@ -772,46 +981,7 @@ def _amica_step_fused(
     this graph, so unlike ``_amica_step_chunked`` it costs no extra dispatches.
     ``block_size=None`` keeps the full-batch graph.
     """
-    from .accumulators import _weighted_data_sum, accumulate_stats
-
-    n_samples = data_white.shape[1]
-    totals = accumulate_stats(
-        data_white,
-        c,
-        W,
-        alpha,
-        mu,
-        beta,
-        rho,
-        log_det_sphere,
-        sample_weight,
-        block_size,
-        rho_mode=rho_mode,
-        compute_rho=update_rho,
-        compute_newton=compute_newton,
-        compute_data_sum=False,
-        estep_dtype=estep_dtype,
-    )
-    if sample_weight is None:
-        n_total = float(n_samples)
-        data_sum_total = (
-            jnp.sum(data_white, axis=1).astype(W.dtype)
-            if data_sum_unweighted is None
-            else data_sum_unweighted
-        )
-    else:
-        is_mixed = estep_dtype is not None and jnp.dtype(estep_dtype) != W.dtype
-        if is_mixed:
-            n_total = totals.n_chunk
-            data_sum_total = _weighted_data_sum(data_white, sample_weight, block_size, W.dtype)
-        else:
-            n_total = jnp.sum(sample_weight)
-            data_sum_total = jnp.sum(sample_weight * data_white, axis=1)
-
-    return _m_step_from_stats_single(
-        totals,
-        data_sum_total,
-        n_total,
+    return _amica_step_fused_body(
         W,
         A,
         c,
@@ -820,6 +990,8 @@ def _amica_step_fused(
         beta,
         rho,
         gm,
+        data_white,
+        log_det_sphere,
         newt_start_iter,
         iteration,
         invsigmin,
@@ -828,13 +1000,209 @@ def _amica_step_fused(
         maxrho,
         do_newton,
         update_c,
+        do_sphere,
         doscaling,
         update_alpha,
         update_mu,
         update_beta,
         update_rho,
+        sample_weight=sample_weight,
+        block_size=block_size,
+        rho_mode=rho_mode,
+        compute_newton=compute_newton,
+        estep_dtype=estep_dtype,
+        data_sum_unweighted=data_sum_unweighted,
         sched_state=sched_state,
         sched_cfg=sched_cfg,
+    )
+
+
+@partial(
+    jax.jit,
+    donate_argnums=(0, 1, 2, 3, 4, 5, 6),
+    static_argnames=[
+        "do_newton",
+        "update_c",
+        "do_sphere",
+        "doscaling",
+        "update_alpha",
+        "update_mu",
+        "update_beta",
+        "update_rho",
+        "block_size",
+        "rho_mode",
+        "compute_newton",
+        "estep_dtype",
+        "sched_cfg",
+        "block_steps",
+    ],
+)
+def _amica_scan_fused(
+    W,
+    A,
+    c,
+    alpha,
+    mu,
+    beta,
+    rho,
+    gm,
+    data_white,
+    log_det_sphere,
+    newt_start_iter,
+    start_iter,
+    invsigmin,
+    invsigmax,
+    minrho,
+    maxrho,
+    do_newton,
+    update_c,
+    do_sphere,
+    doscaling,
+    update_alpha,
+    update_mu,
+    update_beta,
+    update_rho,
+    *,
+    sample_weight=None,
+    block_size=None,
+    rho_mode: str = "general",
+    compute_newton: bool = True,
+    estep_dtype=None,
+    data_sum_unweighted=None,
+    sched_state: ScheduleState,
+    sched_cfg: ScheduleConfig,
+    block_steps: int = _SCAN_BLOCK_STEPS,
+):
+    """Batched single-model fused EM block executed via ``jax.lax.scan``."""
+
+    def _step(W_s, A_s, c_s, alpha_s, mu_s, beta_s, rho_s, gm_s, it_s, sched_s):
+        return _amica_step_fused_body(
+            W_s,
+            A_s,
+            c_s,
+            alpha_s,
+            mu_s,
+            beta_s,
+            rho_s,
+            gm_s,
+            data_white,
+            log_det_sphere,
+            newt_start_iter,
+            it_s,
+            invsigmin,
+            invsigmax,
+            minrho,
+            maxrho,
+            do_newton,
+            update_c,
+            do_sphere,
+            doscaling,
+            update_alpha,
+            update_mu,
+            update_beta,
+            update_rho,
+            sample_weight=sample_weight,
+            block_size=block_size,
+            rho_mode=rho_mode,
+            compute_newton=compute_newton,
+            estep_dtype=estep_dtype,
+            data_sum_unweighted=data_sum_unweighted,
+            sched_state=sched_s,
+            sched_cfg=sched_cfg,
+        )
+
+    return _scan_em_steps(
+        _step,
+        (W, A, c, alpha, mu, beta, rho, gm),
+        sched_state,
+        start_iter,
+        block_steps,
+    )
+
+
+def _amica_step_multimodel_body(
+    W,
+    A,
+    c,
+    alpha,
+    mu,
+    beta,
+    rho,
+    gm,
+    data_white,
+    log_det_sphere,
+    newt_start_iter,
+    iteration,
+    invsigmin,
+    invsigmax,
+    minrho,
+    maxrho,
+    do_newton,
+    update_c,
+    do_sphere,
+    doscaling,
+    update_alpha,
+    update_mu,
+    update_beta,
+    update_rho,
+    *,
+    sample_weight=None,
+    block_size=None,
+    rho_mode: str = "general",
+    compute_newton: bool = True,
+    estep_dtype=None,
+    sched_state: ScheduleState,
+    sched_cfg: ScheduleConfig,
+):
+    """Un-jitted multi-model EM step shared by single-step and scanned runs."""
+    from .multimodel import accumulate_stats_mm, m_step_mm
+
+    totals = accumulate_stats_mm(
+        data_white,
+        W,
+        c,
+        alpha,
+        mu,
+        beta,
+        rho,
+        gm,
+        log_det_sphere,
+        sample_weight,
+        block_size,
+        rho_mode=rho_mode,
+        compute_rho=update_rho,
+        compute_newton=compute_newton,
+        estep_dtype=estep_dtype,
+    )
+    # n_chunk now carries the effective good-sample count: == n_samples with no
+    # rejection, == sum(sample_weight) when rejecting (so gm/ll normalize correctly).
+    n_total = totals.n_chunk
+    return m_step_mm(
+        totals,
+        W,
+        A,
+        c,
+        alpha,
+        mu,
+        beta,
+        rho,
+        gm,
+        n_total,
+        iteration,
+        newt_start_iter,
+        invsigmin,
+        invsigmax,
+        minrho,
+        maxrho,
+        do_newton,
+        update_c,
+        doscaling,
+        sched_state=sched_state,
+        sched_cfg=sched_cfg,
+        update_alpha=update_alpha,
+        update_mu=update_mu,
+        update_beta=update_beta,
+        update_rho=update_rho,
     )
 
 
@@ -891,30 +1259,7 @@ def _amica_step_multimodel(
     sched_cfg: ScheduleConfig,
 ):
     """Single-graph multi-model step (num_models > 1) with optional in-graph blocking."""
-    from .multimodel import accumulate_stats_mm, m_step_mm
-
-    totals = accumulate_stats_mm(
-        data_white,
-        W,
-        c,
-        alpha,
-        mu,
-        beta,
-        rho,
-        gm,
-        log_det_sphere,
-        sample_weight,
-        block_size,
-        rho_mode=rho_mode,
-        compute_rho=update_rho,
-        compute_newton=compute_newton,
-        estep_dtype=estep_dtype,
-    )
-    # n_chunk now carries the effective good-sample count: == n_samples with no
-    # rejection, == sum(sample_weight) when rejecting (so gm/ll normalize correctly).
-    n_total = totals.n_chunk
-    return m_step_mm(
-        totals,
+    return _amica_step_multimodel_body(
         W,
         A,
         c,
@@ -923,22 +1268,130 @@ def _amica_step_multimodel(
         beta,
         rho,
         gm,
-        n_total,
-        iteration,
+        data_white,
+        log_det_sphere,
         newt_start_iter,
+        iteration,
         invsigmin,
         invsigmax,
         minrho,
         maxrho,
         do_newton,
         update_c,
+        do_sphere,
         doscaling,
+        update_alpha,
+        update_mu,
+        update_beta,
+        update_rho,
+        sample_weight=sample_weight,
+        block_size=block_size,
+        rho_mode=rho_mode,
+        compute_newton=compute_newton,
+        estep_dtype=estep_dtype,
         sched_state=sched_state,
         sched_cfg=sched_cfg,
-        update_alpha=update_alpha,
-        update_mu=update_mu,
-        update_beta=update_beta,
-        update_rho=update_rho,
+    )
+
+
+@partial(
+    jax.jit,
+    donate_argnums=(0, 1, 2, 3, 4, 5, 6, 7),
+    static_argnames=[
+        "do_newton",
+        "update_c",
+        "do_sphere",
+        "doscaling",
+        "update_alpha",
+        "update_mu",
+        "update_beta",
+        "update_rho",
+        "block_size",
+        "rho_mode",
+        "compute_newton",
+        "estep_dtype",
+        "sched_cfg",
+        "block_steps",
+    ],
+)
+def _amica_scan_multimodel(
+    W,
+    A,
+    c,
+    alpha,
+    mu,
+    beta,
+    rho,
+    gm,
+    data_white,
+    log_det_sphere,
+    newt_start_iter,
+    start_iter,
+    invsigmin,
+    invsigmax,
+    minrho,
+    maxrho,
+    do_newton,
+    update_c,
+    do_sphere,
+    doscaling,
+    update_alpha,
+    update_mu,
+    update_beta,
+    update_rho,
+    *,
+    sample_weight=None,
+    block_size=None,
+    rho_mode: str = "general",
+    compute_newton: bool = True,
+    estep_dtype=None,
+    sched_state: ScheduleState,
+    sched_cfg: ScheduleConfig,
+    block_steps: int = _SCAN_BLOCK_STEPS,
+):
+    """Batched multi-model EM block executed via ``jax.lax.scan``."""
+
+    def _step(W_s, A_s, c_s, alpha_s, mu_s, beta_s, rho_s, gm_s, it_s, sched_s):
+        return _amica_step_multimodel_body(
+            W_s,
+            A_s,
+            c_s,
+            alpha_s,
+            mu_s,
+            beta_s,
+            rho_s,
+            gm_s,
+            data_white,
+            log_det_sphere,
+            newt_start_iter,
+            it_s,
+            invsigmin,
+            invsigmax,
+            minrho,
+            maxrho,
+            do_newton,
+            update_c,
+            do_sphere,
+            doscaling,
+            update_alpha,
+            update_mu,
+            update_beta,
+            update_rho,
+            sample_weight=sample_weight,
+            block_size=block_size,
+            rho_mode=rho_mode,
+            compute_newton=compute_newton,
+            estep_dtype=estep_dtype,
+            sched_state=sched_s,
+            sched_cfg=sched_cfg,
+        )
+
+    return _scan_em_steps(
+        _step,
+        (W, A, c, alpha, mu, beta, rho, gm),
+        sched_state,
+        start_iter,
+        block_steps,
     )
 
 
@@ -1794,7 +2247,165 @@ class Amica:
                 sched_cfg=sched_cfg,
             )
 
-        for iteration in range(self.config.max_iter):
+        _scan_steps = _SCAN_BLOCK_STEPS
+        _scan_fn: Callable[..., Any] | None = None
+        if HAS_JAX and self.config.estep != "classic" and _scan_steps > 1:
+            if _multimodel:
+                _scan_fn = partial(
+                    _amica_scan_multimodel,
+                    block_size=_eff_chunk_size,
+                    rho_mode=rho_mode_static,
+                    estep_dtype=mixed_estep_arg,
+                    sched_cfg=sched_cfg,
+                )
+            else:
+                _scan_fn = partial(
+                    _amica_scan_fused,
+                    block_size=_eff_chunk_size,
+                    rho_mode=rho_mode_static,
+                    estep_dtype=mixed_estep_arg,
+                    data_sum_unweighted=data_sum_unweighted,
+                    sched_cfg=sched_cfg,
+                )
+
+        iteration = 0
+        while iteration < self.config.max_iter:
+            if (
+                _scan_fn is not None
+                and _steps_until_scan_boundary(
+                    iteration,
+                    self.config.max_iter,
+                    do_newton=do_newton_static,
+                    newt_start=self.config.newt_start,
+                    do_reject=self.config.do_reject,
+                    rejstart=self.config.rejstart,
+                    rejint=self.config.rejint,
+                    rej_count=rej_count,
+                    numrej=self.config.numrej,
+                    has_checkpoint=self.config.outdir is not None,
+                    writestep=self.config.writestep,
+                )
+                >= _scan_steps
+            ):
+                block_start = time.perf_counter()
+                in_newton_phase = bool(
+                    newton_active(do_newton_static, iteration, self.config.newt_start)
+                )
+                (
+                    W,
+                    A,
+                    c,
+                    alpha,
+                    mu,
+                    beta,
+                    rho,
+                    gm,
+                    sched_state,
+                    history,
+                ) = _scan_fn(
+                    W,
+                    A,
+                    c,
+                    alpha,
+                    mu,
+                    beta,
+                    rho,
+                    gm,
+                    data_white,
+                    log_det_sphere,
+                    self.config.newt_start,
+                    jnp.asarray(iteration, dtype=jnp.int32),
+                    self.config.invsigmin,
+                    self.config.invsigmax,
+                    self.config.minrho,
+                    self.config.maxrho,
+                    do_newton_static,
+                    update_c_static,
+                    do_sphere_static,
+                    doscaling_static,
+                    update_alpha_static,
+                    update_mu_static,
+                    update_beta_static,
+                    update_rho_static,
+                    sample_weight=sample_weight_jax,
+                    compute_newton=in_newton_phase,
+                    sched_state=sched_state,
+                    block_steps=_scan_steps,
+                )
+                ll_h, is_good_h, newton_used_h, should_stop_h, ran_h, lrate_h = history
+                ll_np = np.asarray(ll_h)
+                is_good_np = np.asarray(is_good_h)
+                newton_used_np = np.asarray(newton_used_h)
+                should_stop_np = np.asarray(should_stop_h)
+                ran_np = np.asarray(ran_h)
+                lrate_np = np.asarray(lrate_h)
+                block_end = time.perf_counter()
+
+                n_ran = int(np.sum(ran_np))
+                per_iter = (block_end - block_start) / max(n_ran, 1)
+                block_offset = block_start - start_time
+
+                for k in range(n_ran):
+                    iter_k = iteration + k
+                    iter_elapsed = block_offset + (k + 1) * per_iter
+                    is_good_val = bool(is_good_np[k])
+                    ll_val = float(ll_np[k])
+                    newton_used_val = bool(newton_used_np[k])
+                    should_stop_val = bool(should_stop_np[k])
+                    lrate_val = float(lrate_np[k])
+
+                    if not is_good_val:
+                        if iter_k % 10 == 0:
+                            logger.warning(
+                                "Iter %d: NaN/Inf detected, reducing lrate to %.2e",
+                                iter_k,
+                                lrate_val,
+                            )
+                        iteration_times.append(per_iter)
+                        elapsed_times.append(iter_elapsed)
+                        continue
+
+                    LL.append(ll_val)
+
+                    if should_stop_val:
+                        logger.info("Converged at iteration %d (LL = %.6f)", iter_k, ll_val)
+                        converged = True
+                        iteration_times.append(per_iter)
+                        elapsed_times.append(iter_elapsed)
+                        break
+
+                    if in_newton_phase:
+                        if newton_used_val:
+                            newton_count += 1
+                        else:
+                            natgrad_fallback_count += 1
+
+                    if iter_k % 10 == 0:
+                        if in_newton_phase:
+                            mode = "N" if newton_used_val else "ng"
+                            logger.info(
+                                "Iter %4d: LL = %.6f, lrate = %.2e [%s]",
+                                iter_k,
+                                ll_val,
+                                lrate_val,
+                                mode,
+                            )
+                        else:
+                            logger.info(
+                                "Iter %4d: LL = %.6f, lrate = %.2e",
+                                iter_k,
+                                ll_val,
+                                lrate_val,
+                            )
+
+                    iteration_times.append(per_iter)
+                    elapsed_times.append(iter_elapsed)
+
+                iteration += n_ran
+                if converged:
+                    break
+                continue
+
             iter_start = time.perf_counter()
 
             # If a rejection round is scheduled on this iteration, evaluate
@@ -1930,6 +2541,7 @@ class Amica:
                     )
                 iteration_times.append(time.perf_counter() - iter_start)
                 elapsed_times.append(time.perf_counter() - start_time)
+                iteration += 1
                 continue
 
             LL.append(ll_val)
@@ -2025,6 +2637,8 @@ class Amica:
                 )
                 self.save(self.config.outdir)
                 logger.info("Saved checkpoint to %s", self.config.outdir)
+
+            iteration += 1
 
         if not converged:
             logger.info("Reached max_iter (%d)", self.config.max_iter)

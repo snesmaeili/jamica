@@ -20,6 +20,7 @@ from functools import partial
 from typing import NamedTuple
 
 from ._ggd import fused_component_estep, ggd_log_coeff
+from ._pallas_ggd import can_use_pallas_estep, pallas_fused_component_estep
 from .backend import HAS_JAX, jax, jnp
 from .likelihood import compute_log_det_W
 
@@ -150,43 +151,67 @@ def compute_chunk_stats(
     else:
         data_sum = jnp.zeros((n_comp,), dtype=dtype)
 
-    # Single fused vectorized E-step pass over (n_comp, n_mix, n_chunk):
-    # derives responsibilities, source LL, score g, and all 7 M-step stats
-    # from one shared evaluation of |y_scaled|^rho.
-    (
-        (u_sum, mu_n, mu_d_le2, beta_d_le2, rho_n, kappa_n, lambda_n),
-        g,
-        source_ll_per_comp,
-    ) = fused_component_estep(
-        y,
-        alpha,
-        mu,
-        beta,
-        rho,
-        sample_weight,
-        rho_mode=rho_mode,
-        compute_rho=compute_rho,
-        compute_newton=compute_newton,
-        log_coeff=log_coeff,
-    )
-
-    # Natural-gradient numerator (sum over time — NOT mean yet)
-    gy_partial = jnp.dot(g, y.T)  # (n_comp, n_comp)
-
-    # Per-sample log-likelihood sum: fold constant (log_det_W + log_det_sphere)
-    # once per chunk instead of adding it to every sample.
-    source_ll = jnp.sum(source_ll_per_comp, axis=0)  # (n_chunk,)
+    # Single fused E-step pass: on GPU use the register-resident Pallas/Triton
+    # kernel (accumulating per-tile source LL directly without writing an
+    # (n_comp, n_chunk) tensor); on CPU and NumPy keep the vectorized XLA path.
     ldW = compute_log_det_W(W) if log_det_W is None else log_det_W
     if sample_weight is None:
         n_eff = jnp.asarray(n_chunk, dtype=jnp.float64)
-        ll_terms = source_ll if acc_dtype is None else source_ll.astype(acc_dtype)
-        ll_sum = jnp.sum(ll_terms) + n_eff * (ldW + log_det_sphere)
     else:
         sw_sum = sample_weight if acc_dtype is None else sample_weight.astype(acc_dtype)
         n_eff = jnp.sum(sw_sum).astype(jnp.float64)
-        ll_terms = sample_weight * source_ll
-        if acc_dtype is not None:
-            ll_terms = ll_terms.astype(acc_dtype)
+
+    if can_use_pallas_estep(y, alpha.shape[0]):
+        (
+            (u_sum, mu_n, mu_d_le2, beta_d_le2, rho_n, kappa_n, lambda_n),
+            g,
+            source_ll_sum,
+        ) = pallas_fused_component_estep(
+            y,
+            alpha,
+            mu,
+            beta,
+            rho,
+            sample_weight,
+            rho_mode=rho_mode,
+            compute_rho=compute_rho,
+            compute_newton=compute_newton,
+            log_coeff=log_coeff,
+            return_ll_sum=True,
+            ll_acc_dtype=acc_dtype,
+        )
+        gy_partial = jnp.dot(g, y.T)  # (n_comp, n_comp)
+        ll_sum = source_ll_sum + n_eff * (ldW + log_det_sphere)
+    else:
+        (
+            (u_sum, mu_n, mu_d_le2, beta_d_le2, rho_n, kappa_n, lambda_n),
+            g,
+            source_ll_per_comp,
+        ) = fused_component_estep(
+            y,
+            alpha,
+            mu,
+            beta,
+            rho,
+            sample_weight,
+            rho_mode=rho_mode,
+            compute_rho=compute_rho,
+            compute_newton=compute_newton,
+            log_coeff=log_coeff,
+        )
+
+        # Natural-gradient numerator (sum over time — NOT mean yet)
+        gy_partial = jnp.dot(g, y.T)  # (n_comp, n_comp)
+
+        # Per-sample log-likelihood sum: fold constant (log_det_W + log_det_sphere)
+        # once per chunk instead of adding it to every sample.
+        source_ll = jnp.sum(source_ll_per_comp, axis=0)  # (n_chunk,)
+        if sample_weight is None:
+            ll_terms = source_ll if acc_dtype is None else source_ll.astype(acc_dtype)
+        else:
+            ll_terms = sample_weight * source_ll
+            if acc_dtype is not None:
+                ll_terms = ll_terms.astype(acc_dtype)
         ll_sum = jnp.sum(ll_terms) + n_eff * (ldW + log_det_sphere)
 
     return ChunkStats(
