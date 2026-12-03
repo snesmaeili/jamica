@@ -148,8 +148,9 @@ class AmicaConfig:
 
         Results are bit-identical on CPU to the previous single-step loop. On
         GPU, results from both ``estep="fused"`` (scan loop only) and
-        ``estep="auto"`` (scan loop plus GPU kernel) differ at rounding level,
-        so the stopping iteration can change.
+        ``estep="auto"`` (scan loop plus GPU kernel) differ at rounding level
+        from the previous single-step loop, so the stopping iteration can
+        change.
     """
 
     # Model structure

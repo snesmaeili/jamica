@@ -21,6 +21,6 @@ on a single-device JAX array now runs on that array's device.
 `chunk_size="auto"` now follows `jax.default_device` when one is set. Results
 remain bit-identical on CPU to the previous single-step loop. On GPU, results
 from both `estep="fused"` (scan loop only) and `estep="auto"` (scan loop + GPU
-kernel) differ at rounding level, so the stopping iteration can change;
-mixed-precision fits on GPU can also stop at a different iteration, and a
-separate change will address the cause.
+kernel) differ at rounding level from the previous single-step loop, so the
+stopping iteration can change; mixed-precision fits on GPU can also stop at a
+different iteration, and a separate change will address the cause.
