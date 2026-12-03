@@ -359,6 +359,9 @@ def test_compute_chunk_stats_pallas_dispatch_matches_default(monkeypatch, dtype,
     try:
         monkeypatch.setattr(accumulators, "array_is_on_gpu", lambda _arr: True)
         monkeypatch.setattr(pallas_mod, "array_is_on_gpu", lambda _arr: True)
+        # Interpret mode does not require Triton; enable eligibility on platforms
+        # without jaxlib.triton (e.g. Windows CPU runners).
+        monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", True)
         monkeypatch.setattr(accumulators, "pallas_fused_component_estep", _pallas_interpret)
         ref = compute_chunk_stats(
             data_chunk, W, alpha, mu, beta, rho, 0.25, sw, acc_dtype=acc_dtype, estep="fused"
