@@ -404,3 +404,116 @@ def test_accumulate_stats_mixed_matches_float64(block_size, use_weight, data_is_
             err_msg=f"mixed accumulate_stats diverged from float64 in {field}",
         )
     assert float(np.asarray(got.n_chunk)) == float(np.asarray(ref64.n_chunk))
+
+
+@pytest.mark.parametrize("block_size", [None, 200, 10_000])
+def test_weighted_data_sum_matches_float64_dot(block_size):
+    """_weighted_data_sum accumulates float32 inputs in float64 across block sizes."""
+    from jamica.accumulators import _weighted_data_sum
+    from jamica.backend import jnp
+
+    rng = np.random.default_rng(29)
+    n_comp, n_samples = 6, 8_315
+    data_f32 = rng.standard_normal((n_comp, n_samples)).astype(np.float32)
+    weights_f32 = (rng.random(n_samples) > 0.2).astype(np.float32)
+
+    ref = np.dot(data_f32.astype(np.float64), weights_f32.astype(np.float64))
+    got = _weighted_data_sum(
+        jnp.asarray(data_f32),
+        jnp.asarray(weights_f32),
+        block_size,
+        jnp.float64,
+    )
+    got_np = np.asarray(got)
+    assert got_np.dtype == np.float64
+    np.testing.assert_allclose(got_np, ref, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("block_size", [None, 65_536])
+def test_weighted_data_sum_jax_compiled_temp_memory_bounded(block_size):
+    """Compiled JAX temp memory for unblocked _weighted_data_sum stays below half a float64 copy."""
+    from jamica.accumulators import _weighted_data_sum
+    from jamica.backend import HAS_JAX, jax, jnp
+
+    if not HAS_JAX:
+        pytest.skip("reads XLA compiled memory analysis, which only the JAX backend has")
+
+    n_comp, n_samples = 32, 65_536
+    x = jnp.zeros((n_comp, n_samples), dtype=jnp.float32)
+    w = jnp.ones((n_samples,), dtype=jnp.float32)
+    full_f64_bytes = n_comp * n_samples * 8
+
+    compiled = (
+        jax.jit(lambda a, b: _weighted_data_sum(a, b, block_size, jnp.float64))
+        .lower(x, w)
+        .compile()
+    )
+    temp_bytes = compiled.memory_analysis().temp_size_in_bytes
+    assert temp_bytes < full_f64_bytes // 2, (
+        f"compiled temp {temp_bytes} B >= half of full float64 copy ({full_f64_bytes // 2} B)"
+    )
+
+
+def test_weighted_data_sum_preserves_caller_chunk_size_when_chunked():
+    """Caller-supplied block_size < n_samples is preserved even when larger than 4,096."""
+    from jamica.accumulators import _WEIGHTED_DATA_SUM_BLOCK, _weighted_data_sum
+    from jamica.backend import HAS_JAX, jax, jnp
+
+    if not HAS_JAX:
+        pytest.skip("reads XLA compiled memory analysis, which only the JAX backend has")
+
+    n_comp, n_samples = 32, 65_536
+    caller_block = _WEIGHTED_DATA_SUM_BLOCK * 4  # 16,384 (< n_samples)
+    x = jnp.zeros((n_comp, n_samples), dtype=jnp.float32)
+    w = jnp.ones((n_samples,), dtype=jnp.float32)
+
+    temp_unblocked = (
+        jax.jit(lambda a, b: _weighted_data_sum(a, b, None, jnp.float64))
+        .lower(x, w)
+        .compile()
+        .memory_analysis()
+        .temp_size_in_bytes
+    )
+    temp_caller = (
+        jax.jit(lambda a, b: _weighted_data_sum(a, b, caller_block, jnp.float64))
+        .lower(x, w)
+        .compile()
+        .memory_analysis()
+        .temp_size_in_bytes
+    )
+    # Caller's 16,384-sample block is 4x larger than the 4,096 unblocked cap.
+    assert temp_caller > 2 * temp_unblocked
+
+
+def test_weighted_data_sum_numpy_memory_bounded():
+    """On NumPy, unblocked _weighted_data_sum avoids a full-size float64 copy."""
+    import tracemalloc
+
+    from jamica.accumulators import _weighted_data_sum
+    from jamica.backend import HAS_JAX, jnp
+
+    if HAS_JAX:
+        pytest.skip("tracemalloc measures Python/NumPy heap allocations directly")
+
+    rng = np.random.default_rng(31)
+    n_comp, n_samples = 64, 32_768  # 64 x 32768 -> 16 MiB in float64
+    data_f32 = rng.standard_normal((n_comp, n_samples)).astype(np.float32)
+    weights_f32 = (rng.random(n_samples) > 0.1).astype(np.float32)
+    full_f64_bytes = n_comp * n_samples * 8
+
+    tracemalloc.start()
+    try:
+        out = _weighted_data_sum(
+            jnp.asarray(data_f32),
+            jnp.asarray(weights_f32),
+            None,
+            jnp.float64,
+        )
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert out.dtype == np.float64
+    assert peak_bytes < full_f64_bytes // 2, (
+        f"peak allocation {peak_bytes} B too close to full float64 copy ({full_f64_bytes} B)"
+    )

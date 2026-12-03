@@ -265,15 +265,28 @@ def _cast_stats(stats: ChunkStats, dtype) -> ChunkStats:
     return ChunkStats(*(jnp.asarray(getattr(stats, f), dtype=dtype) for f in ChunkStats._fields))
 
 
+_WEIGHTED_DATA_SUM_BLOCK = 4096
+
+
 def _weighted_data_sum(
     data_white: jnp.ndarray,
     sample_weight: jnp.ndarray,
     block_size: int | None,
     out_dtype,
 ) -> jnp.ndarray:
-    """Sum ``sample_weight[t] * data_white[:, t]`` in ``out_dtype``, optionally blocked."""
+    """Sum ``sample_weight[t] * data_white[:, t]`` in ``out_dtype``, blocked over time.
+
+    When unblocked (``block_size is None`` or ``block_size >= n_samples``),
+    falls back to an internal block size of ``_WEIGHTED_DATA_SUM_BLOCK`` so
+    casting to ``out_dtype`` avoids a transient full-recording copy; explicit
+    chunk sizes smaller than ``n_samples`` are preserved as-is.
+    """
     n_comp, n_samples = data_white.shape
     if block_size is None or block_size >= n_samples:
+        eff_block = _WEIGHTED_DATA_SUM_BLOCK
+    else:
+        eff_block = block_size
+    if eff_block >= n_samples:
         return jnp.dot(data_white.astype(out_dtype), sample_weight.astype(out_dtype))
 
     def _block_dot(start, size):
@@ -285,21 +298,21 @@ def _weighted_data_sum(
             w_blk = sample_weight[start : start + size]
         return jnp.dot(x_blk.astype(out_dtype), w_blk.astype(out_dtype))
 
-    n_full = n_samples // block_size
-    tail = n_samples - n_full * block_size
-    acc = _block_dot(0, block_size)
+    n_full = n_samples // eff_block
+    tail = n_samples - n_full * eff_block
+    acc = _block_dot(0, eff_block)
     if HAS_JAX:
         acc = jax.lax.fori_loop(
             1,
             n_full,
-            lambda k, s: s + _block_dot(k * block_size, block_size),
+            lambda k, s: s + _block_dot(k * eff_block, eff_block),
             acc,
         )
     else:
         for k in range(1, n_full):
-            acc = acc + _block_dot(k * block_size, block_size)
+            acc = acc + _block_dot(k * eff_block, eff_block)
     if tail:
-        acc = acc + _block_dot(n_full * block_size, tail)
+        acc = acc + _block_dot(n_full * eff_block, tail)
     return acc
 
 
