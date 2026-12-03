@@ -16,7 +16,11 @@ from typing import Any
 import numpy as np
 
 from ._ggd import resolve_rho_mode
-from ._pallas_ggd import array_is_on_gpu
+from ._pallas_ggd import (
+    _PALLAS_TILE_B,
+    array_is_on_gpu,
+    pallas_estep_eligible_for_shape,
+)
 from ._schedule import (
     ScheduleConfig,
     ScheduleState,
@@ -1789,6 +1793,20 @@ def _active_device_is_gpu() -> bool:
 _CPU_TARGET_BLOCK = 4096
 
 
+# Per-component hot-buffer multiplier for the register-resident GPU
+# Pallas/Triton E-step. The kernel keeps all (n_comp, n_mix, B) mixture
+# intermediates in registers; device hot buffers hold centered data_chunk, y, g
+# (3 * n_comp), small per-tile stat accumulators (<= 0.23 * n_comp at n_mix=8,
+# tile_b=256), and XLA scratch. Measured on an H100 MIG 3g.40gb (64 components
+# x 785,328 samples, float64, n_mix=3): total peak VRAM including persistent
+# data_white is 1.56 GiB = 4.17x one (n_comp, n_samples) array (~3.17x hot
+# temporaries). Using 5 * n_comp (+ 1 scalar for sample_weight) estimates
+# ~1.88 GiB for that shape — conservative even relative to total peak, well
+# inside the 4 GiB hot-buffer cap (selecting full-batch), while still chunking
+# very large recordings (e.g., 128 x 5M float64 -> ~23.9 GiB -> ~838k/chunk).
+_PALLAS_GPU_BUFFER_MULT = 5
+
+
 def _choose_chunk_size(
     n_samples: int,
     n_components: int,
@@ -1797,11 +1815,15 @@ def _choose_chunk_size(
     memory_fraction: float = 0.25,
     device: str | None = None,
     prefer_blocking: bool = False,
+    *,
+    num_models: int = 1,
+    estep: str = "fused",
 ) -> int:
     """Return chunk_size that keeps hot-buffer allocation within available memory.
 
-    Hot buffers per chunk: y and g (n_comp x B each) plus the per-mixture
-    intermediates, which are ``n_comp x n_mix x B`` tensors.
+    Hot buffers per chunk for the XLA fused E-step: y and g (n_comp x B each)
+    plus the per-mixture intermediates, which are ``n_comp x n_mix x B`` tensors
+    (scaled by ``num_models`` for multi-model fits).
 
     The per-mixture coefficient is measured, not assumed. Compiling the E-step
     over a grid of (n_comp, n_mix) and reading XLA's own
@@ -1813,6 +1835,16 @@ def _choose_chunk_size(
     by 1.66x at n_mix=3 -- so a budget meant to cap the hot buffers was overshot
     by two thirds, and auto-chunking declined to engage on machines where it was
     needed. The 11 already errs high, so the fudge factor is gone.
+
+    When the single-model register-resident GPU Pallas/Triton E-step kernel is
+    eligible (GPU device, ``estep == "auto"``, ``num_models == 1``,
+    ``1 <= n_mix_comps <= _PALLAS_MAX_MIX``, ``n_samples >= _PALLAS_TILE_B``,
+    and Pallas/Triton support is available), those ``(n_comp, n_mix, B)``
+    intermediates stay in on-chip registers rather than device memory. The
+    per-sample estimate then uses ``(1 + _PALLAS_GPU_BUFFER_MULT * n_components)``
+    elements per sample instead, falling back to the XLA estimate if the
+    resulting chunk would be smaller than ``_PALLAS_TILE_B`` (where runtime
+    dispatch itself falls back to XLA).
 
     This counts the per-chunk temporaries only. ``data_white`` itself is live for
     the whole fit and is not part of what a chunk size can bound.
@@ -1834,9 +1866,8 @@ def _choose_chunk_size(
     when everything fits (caller treats as full-batch).
     """
     dtype_size = np.dtype(np.float64 if dtype is None else dtype).itemsize
-    bytes_per_sample = int((1 + 2 * n_components + 11 * n_components * n_mix_comps) * dtype_size)
-
     on_gpu = (device == "gpu") or (device is None and _active_device_is_gpu())
+
     budget = None
     budget_source = "system-RAM"
     if on_gpu:
@@ -1853,7 +1884,27 @@ def _choose_chunk_size(
         except Exception:
             budget = 2.0 * 1024**3  # 2 GiB fallback
 
-    max_chunk = int(budget // bytes_per_sample)
+    eff_nmix = n_mix_comps * max(1, num_models)
+    xla_bytes_per_sample = int((1 + 2 * n_components + 11 * n_components * eff_nmix) * dtype_size)
+
+    use_pallas = on_gpu and pallas_estep_eligible_for_shape(
+        n_samples, n_mix_comps, estep=estep, num_models=num_models
+    )
+    if use_pallas:
+        pallas_bytes_per_sample = int((1 + _PALLAS_GPU_BUFFER_MULT * n_components) * dtype_size)
+        pallas_max_chunk = int(budget // pallas_bytes_per_sample)
+        if pallas_max_chunk >= _PALLAS_TILE_B:
+            bytes_per_sample = pallas_bytes_per_sample
+            max_chunk = pallas_max_chunk
+        else:
+            # A chunk shorter than _PALLAS_TILE_B falls back to XLA at runtime,
+            # so size it against the XLA footprint instead.
+            bytes_per_sample = xla_bytes_per_sample
+            max_chunk = int(budget // bytes_per_sample)
+    else:
+        bytes_per_sample = xla_bytes_per_sample
+        max_chunk = int(budget // bytes_per_sample)
+
     if max_chunk < 1:
         raise MemoryError(
             f"Cannot fit even 1 sample in {budget / 1024**3:.1f} GiB {budget_source} budget. "
@@ -2199,18 +2250,17 @@ class Amica:
             _chunk_dtype = np.dtype(
                 np.float32 if self.config.dtype in ("float32", "mixed") else np.float64
             )
-            # Multi-model multiplies the per-sample E-step tensors by num_models;
-            # inflate the per-sample cost estimate so auto-chunking sizes against it.
-            _eff_nmix = self.config.num_mix_comps * max(1, self.config.num_models)
             # Both single-model and multi-model fused paths block inside a single
             # compiled graph (fori_loop), so CPU cache blocking applies to both
             # unless the eager classic escape hatch is requested.
             _eff_chunk_size = _choose_chunk_size(
                 n_samples,
                 n_components,
-                _eff_nmix,
+                self.config.num_mix_comps,
                 dtype=_chunk_dtype,
                 prefer_blocking=(self.config.estep != "classic"),
+                num_models=self.config.num_models,
+                estep=self.config.estep,
             )
             if _eff_chunk_size >= n_samples:
                 _eff_chunk_size = None  # everything fits — full batch
