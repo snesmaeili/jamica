@@ -296,6 +296,12 @@ class AmicaConfig:
         if self.min_grad_norm < 0:
             raise ValueError("min_grad_norm must be >= 0")
         if (
+            isinstance(self.rejint, bool)
+            or not isinstance(self.rejint, Integral)
+            or self.rejint < 1
+        ):
+            raise ValueError("rejint must be >= 1")
+        if (
             self.chunk_size is not None
             and self.chunk_size != "auto"
             and (not isinstance(self.chunk_size, int) or self.chunk_size < 1)
