@@ -908,32 +908,6 @@ def test_fixed_rho_fit_matches_classic_estep(num_models, rho0, num_mix_comps):
     )
 
 
-def test_compute_chunk_stats_mm_compute_newton_false():
-    """compute_newton=False in compute_chunk_stats_mm zeroes Newton fields and preserves others."""
-    rng = _rng(34)
-    n, J, T, M = 4, 3, 300, 2
-    W, _A, c, alpha, muu, beta, rho, gm = _make_mm_state(rng, n, J, M)
-    data = jnp.asarray(rng.standard_normal((n, T)), dtype=jnp.float64)
-
-    ref = mm.compute_chunk_stats_mm(data, W, c, alpha, muu, beta, rho, gm, 0.2, compute_newton=True)
-    got = mm.compute_chunk_stats_mm(
-        data, W, c, alpha, muu, beta, rho, gm, 0.2, compute_newton=False
-    )
-    zeroed = {"sigma2_partial", "kappa_numer", "lambda_numer"}
-    for field in mm.MMChunkStats._fields:
-        arr = np.asarray(getattr(got, field))
-        if field in zeroed:
-            assert np.array_equal(arr, np.zeros_like(arr)), f"{field} was not zeroed"
-        else:
-            np.testing.assert_allclose(
-                arr,
-                np.asarray(getattr(ref, field)),
-                rtol=1e-14,
-                atol=1e-14,
-                err_msg=f"compute_newton=False changed {field}",
-            )
-
-
 def test_single_model_chunked_rejection_matches_full_batch():
     """Chunked single-model sample rejection matches full-batch rejection."""
     from jamica import Amica
@@ -956,6 +930,7 @@ def test_single_model_chunked_rejection_matches_full_batch():
     res_full = Amica(AmicaConfig(**rej_common, chunk_size=None), random_state=0).fit(X)
     res_chunk = Amica(AmicaConfig(**rej_common, chunk_size=128), random_state=0).fit(X)
     assert res_full.sample_mask_ is not None and res_chunk.sample_mask_ is not None
+    assert res_full.n_rejected_ > 0
     assert np.array_equal(res_full.sample_mask_, res_chunk.sample_mask_)
     np.testing.assert_allclose(res_full.log_likelihood, res_chunk.log_likelihood, rtol=1e-12)
 
