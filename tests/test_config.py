@@ -65,11 +65,19 @@ def test_invalid_estep():
         AmicaConfig(estep="invalid")
 
 
-def test_dtype_validation_and_mixed_estep_contract():
-    """dtype accepts float32, float64, and mixed; mixed requires the fused E-step."""
+def test_dtype_accepts_supported_values():
+    """AmicaConfig.dtype accepts float32, float64, and mixed."""
     for valid_dtype in ("float32", "float64", "mixed"):
         assert AmicaConfig(dtype=valid_dtype).dtype == valid_dtype
+
+
+def test_dtype_rejects_unsupported_value():
+    """AmicaConfig.dtype rejects unsupported precision strings."""
     with pytest.raises(ValueError, match="dtype must be 'float32', 'float64', or 'mixed'"):
         AmicaConfig(dtype="float16")
+
+
+def test_mixed_dtype_rejects_classic_estep():
+    """Mixed precision requires the fused E-step and rejects estep='classic'."""
     with pytest.raises(ValueError, match="dtype='mixed' requires the fused E-step"):
         AmicaConfig(dtype="mixed", estep="classic")
