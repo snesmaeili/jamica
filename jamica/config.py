@@ -145,6 +145,16 @@ class AmicaConfig:
           to the GPU kernel (identical to ``"auto"`` on CPU and NumPy).
         - ``"classic"``: uses the reference eager/classic E-step path and
           never dispatches to the GPU kernel.
+
+        CPU results remain bit-identical to ``main`` (the pre-scan single-step
+        loop). On GPU, both ``estep="fused"`` (scan loop only) and
+        ``estep="auto"`` (scan loop plus GPU kernel) differ from ``main`` at
+        rounding level, which can shift the stopping iteration under default
+        early-stopping tolerances (in H100 validation, job 8269275,
+        ``early_stop_float64`` stopped at 1,082 iterations with ``"fused"`` and
+        1,063 with ``"auto"`` vs 1,062 on ``main``; ``early_stop_mixed``
+        stopped at 931 with ``"fused"`` and 263 with ``"auto"`` vs 824 on
+        ``main``).
     """
 
     # Model structure
