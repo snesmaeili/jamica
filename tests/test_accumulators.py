@@ -387,25 +387,20 @@ def test_accumulate_stats_mixed_matches_float64(block_size, use_weight, data_is_
         estep_dtype=jnp.float32,
     )
 
-    smooth_fields = {
-        "gy_partial",
-        "sigma2_partial",
-        "data_sum",
-        "resp_sum",
-        "beta_denom_le2",
-        "ll_sum",
-        "n_chunk",
-    }
+    # Every field matches float64 within 1e-4 except mu_denom_le2, which sums
+    # u * rho * |y_scaled|^(rho - 2) and amplifies float32 input rounding near
+    # y_scaled == 0 (measured max relative difference 1.33e-4 on this fixture;
+    # 5e-4 bounds it without masking real errors).
     for field in ChunkStats._fields:
         arr = np.asarray(getattr(got, field))
         assert arr.dtype == np.float64, f"mixed ChunkStats.{field} must be float64, got {arr.dtype}"
         assert np.all(np.isfinite(arr)), f"mixed ChunkStats.{field} contains non-finite values"
-        if field in smooth_fields:
-            np.testing.assert_allclose(
-                arr,
-                np.asarray(getattr(ref64, field)),
-                rtol=1e-4,
-                atol=1e-4,
-                err_msg=f"mixed accumulate_stats diverged from float64 in {field}",
-            )
+        rtol = 5e-4 if field == "mu_denom_le2" else 1e-4
+        np.testing.assert_allclose(
+            arr,
+            np.asarray(getattr(ref64, field)),
+            rtol=rtol,
+            atol=1e-4,
+            err_msg=f"mixed accumulate_stats diverged from float64 in {field}",
+        )
     assert float(np.asarray(got.n_chunk)) == float(np.asarray(ref64.n_chunk))

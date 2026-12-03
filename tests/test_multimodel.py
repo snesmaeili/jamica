@@ -1001,30 +1001,19 @@ def test_accumulate_stats_mm_mixed_matches_float64(block_size, use_weight, data_
         estep_dtype=jnp.float32,
     )
 
-    smooth_fields = {
-        "gy_partial",
-        "sigma2_partial",
-        "data_sum",
-        "Nv",
-        "resp_sum",
-        "beta_denom_le2",
-        "ll_sum",
-        "n_chunk",
-    }
     for field in mm.MMChunkStats._fields:
         arr = np.asarray(getattr(got, field))
         assert arr.dtype == np.float64, (
             f"mixed MMChunkStats.{field} must be float64, got {arr.dtype}"
         )
         assert np.all(np.isfinite(arr)), f"mixed MMChunkStats.{field} contains non-finite values"
-        if field in smooth_fields:
-            np.testing.assert_allclose(
-                arr,
-                np.asarray(getattr(ref64, field)),
-                rtol=1e-4,
-                atol=1e-4,
-                err_msg=f"mixed accumulate_stats_mm diverged from float64 in {field}",
-            )
+        np.testing.assert_allclose(
+            arr,
+            np.asarray(getattr(ref64, field)),
+            rtol=1e-4,
+            atol=1e-4,
+            err_msg=f"mixed accumulate_stats_mm diverged from float64 in {field}",
+        )
     assert float(np.asarray(got.n_chunk)) == float(np.asarray(ref64.n_chunk))
 
 
@@ -1109,14 +1098,17 @@ def test_fit_mixed_precision_parity_with_float64(num_models, chunk_size, do_reje
 def test_fit_mixed_default_stopping_matches_float64(chunk_size):
     """Mixed mode converges near float64 under default stopping (use_min_dll, use_grad_norm).
 
-    Guards against float32 LL summation quantizing per-iteration dLL and
-    triggering premature stopping. Measured spread on this 6x5000 fixture
-    across CPU and NumPy backends is at most 46 iterations (1072 vs 1118 at
-    chunk_size=None, 1081 vs 1057 at chunk_size=1024; float64 itself shifts by
-    61 iterations between chunk_size=None and 1024) and |dLL_final| <= 8.1e-6
-    (float64 shifts by 8.5e-6 between chunk sizes). Bounds of 100 iterations
-    and 2e-5 allow cross-platform BLAS/XLA rounding while catching the ~195-iter
-    premature stop caused by float32 LL summation.
+    Only ``chunk_size=None`` acts as the regression guard for float32 LL
+    summation quantization: before the float64 LL-summation fix, unchunked
+    mixed stopped 195 iterations early (923 vs 1118, exceeding the 100-iter
+    bound), whereas ``chunk_size=1024`` had a 35-iter gap (1022 vs 1057) and
+    is retained here to check blocked default-stopping convergence parity.
+    After the fix, measured spreads across CPU and NumPy backends are at most
+    46 iterations (1072 vs 1118 at ``chunk_size=None``, 1081 vs 1057 at
+    ``chunk_size=1024``; float64 itself shifts by 61 iterations between the two)
+    and ``|dLL_final| <= 8.1e-6`` (float64 shifts by 8.5e-6). Bounds of 100
+    iterations and 2e-5 allow cross-platform BLAS/XLA rounding while catching
+    the unchunked float32 LL quantization regression.
     """
     from jamica import Amica
 
