@@ -955,3 +955,173 @@ def test_no_newton_fused_matches_classic():
         rtol=1e-10,
         atol=1e-12,
     )
+
+
+@pytest.mark.parametrize("block_size", [None, 100])
+@pytest.mark.parametrize("use_weight", [False, True])
+@pytest.mark.parametrize("data_is_f32", [True, False])
+def test_accumulate_stats_mm_mixed_matches_float64(block_size, use_weight, data_is_f32):
+    """Multi-model mixed precision evaluates chunks in float32 and accumulates in float64."""
+    rng = _rng(37)
+    M, n, J, T = 2, 4, 3, 350
+    W_all, _A_all, c_all, alpha_all, mu_all, beta_all, rho_all, gm = _make_mm_state(
+        rng, n, J, M, gm=[0.6, 0.4]
+    )
+    data_np = rng.standard_normal((n, T))
+    sw_np = (rng.random(T) > 0.15).astype(np.float64) if use_weight else None
+    log_det_sphere = 500.0
+
+    ref64 = mm.accumulate_stats_mm(
+        jnp.asarray(data_np, dtype=jnp.float64),
+        W_all,
+        c_all,
+        alpha_all,
+        mu_all,
+        beta_all,
+        rho_all,
+        gm,
+        log_det_sphere,
+        None if sw_np is None else jnp.asarray(sw_np, dtype=jnp.float64),
+        block_size,
+    )
+    data_in_dtype = jnp.float32 if data_is_f32 else jnp.float64
+    sw_in = None if sw_np is None else jnp.asarray(sw_np, dtype=data_in_dtype)
+    got = mm.accumulate_stats_mm(
+        jnp.asarray(data_np, dtype=data_in_dtype),
+        W_all,
+        c_all,
+        alpha_all,
+        mu_all,
+        beta_all,
+        rho_all,
+        gm,
+        log_det_sphere,
+        sw_in,
+        block_size,
+        estep_dtype=jnp.float32,
+    )
+
+    for field in mm.MMChunkStats._fields:
+        arr = np.asarray(getattr(got, field))
+        assert arr.dtype == np.float64, (
+            f"mixed MMChunkStats.{field} must be float64, got {arr.dtype}"
+        )
+        assert np.all(np.isfinite(arr)), f"mixed MMChunkStats.{field} contains non-finite values"
+        np.testing.assert_allclose(
+            arr,
+            np.asarray(getattr(ref64, field)),
+            rtol=1e-4,
+            atol=1e-4,
+            err_msg=f"mixed accumulate_stats_mm diverged from float64 in {field}",
+        )
+    assert float(np.asarray(got.n_chunk)) == float(np.asarray(ref64.n_chunk))
+
+
+@pytest.mark.parametrize(
+    ("num_models", "chunk_size", "do_reject"),
+    [
+        (1, None, False),
+        (1, None, True),
+        (1, 200, False),
+        (1, 200, True),
+        (2, None, False),
+        (2, 200, False),
+        (2, 200, True),
+    ],
+)
+def test_fit_mixed_precision_parity_with_float64(num_models, chunk_size, do_reject):
+    """dtype='mixed' returns float64 state and matches float64 fits across M=1/M>1."""
+    from jamica import Amica
+
+    rng = _rng(38)
+    X = rng.laplace(size=(4, 700))
+    if do_reject:
+        X[:, :15] += rng.standard_normal((4, 15)) * 50.0
+
+    common = {
+        "num_models": num_models,
+        "num_mix_comps": 3,
+        "max_iter": 15,
+        "do_newton": True,
+        "newt_start": 5,
+        "use_min_dll": False,
+        "use_grad_norm": False,
+        "chunk_size": chunk_size,
+        "do_reject": do_reject,
+        "rejstart": 2,
+        "rejint": 3,
+        "numrej": 2,
+        "rejsig": 3.0,
+    }
+    res64 = Amica(AmicaConfig(**common, dtype="float64"), random_state=0).fit(X)
+    res_mix = Amica(AmicaConfig(**common, dtype="mixed"), random_state=0).fit(X)
+
+    for attr in (
+        "unmixing_matrix_white_",
+        "mixing_matrix_white_",
+        "alpha_",
+        "mu_",
+        "rho_",
+        "sbeta_",
+        "c_",
+        "gm_",
+    ):
+        arr = np.asarray(getattr(res_mix, attr))
+        assert arr.dtype == np.float64, f"mixed result.{attr} should be float64, got {arr.dtype}"
+        assert np.all(np.isfinite(arr))
+
+    if num_models > 1:
+        assert res_mix.model_posteriors_ is not None
+        assert res_mix.model_posteriors_.dtype == np.float64
+
+    ll64 = float(res64.log_likelihood[-1])
+    ll_mix = float(res_mix.log_likelihood[-1])
+    assert abs(ll_mix - ll64) < 1e-4, f"final LL diverged: f64={ll64:.6f} mixed={ll_mix:.6f}"
+
+    W64 = np.asarray(res64.unmixing_matrix_white_)
+    W_mix = np.asarray(res_mix.unmixing_matrix_white_)
+    rel_err = float(np.max(np.abs(W_mix - W64)) / np.max(np.abs(W64)))
+    assert rel_err < 1e-3, f"W diverged from float64: rel_err={rel_err:.2e}"
+
+    if do_reject:
+        assert res64.sample_mask_ is not None and res_mix.sample_mask_ is not None
+        assert res64.n_rejected_ > 0 and res_mix.n_rejected_ > 0
+        rej64 = ~res64.sample_mask_
+        rej_mix = ~res_mix.sample_mask_
+        union = int(np.sum(rej64 | rej_mix))
+        assert union > 0
+        jaccard = float(np.sum(rej64 & rej_mix) / union)
+        assert jaccard >= 0.95, f"rejection mask Jaccard too low: {jaccard:.3f}"
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1024])
+def test_fit_mixed_default_stopping_matches_float64(chunk_size):
+    """Mixed mode converges near float64 under default stopping (use_min_dll, use_grad_norm).
+
+    Only ``chunk_size=None`` acts as the regression guard for float32 LL
+    summation quantization: before the float64 LL-summation fix, unchunked
+    mixed stopped 195 iterations early (923 vs 1118, exceeding the 100-iter
+    bound), whereas ``chunk_size=1024`` had a 35-iter gap (1022 vs 1057) and
+    is retained here to check blocked default-stopping convergence parity.
+    After the fix, measured spreads across CPU and NumPy backends are at most
+    46 iterations (1072 vs 1118 at ``chunk_size=None``, 1081 vs 1057 at
+    ``chunk_size=1024``; float64 itself shifts by 61 iterations between the two)
+    and ``|dLL_final| <= 8.1e-6`` (float64 shifts by 8.5e-6). Bounds of 100
+    iterations and 2e-5 allow cross-platform BLAS/XLA rounding while catching
+    the unchunked float32 LL quantization regression.
+    """
+    from jamica import Amica
+
+    rng = np.random.default_rng(3)
+    X = rng.standard_normal((6, 6)) @ rng.laplace(size=(6, 5000))
+
+    res64 = Amica(AmicaConfig(dtype="float64", chunk_size=chunk_size), random_state=0).fit(X)
+    res_mix = Amica(AmicaConfig(dtype="mixed", chunk_size=chunk_size), random_state=0).fit(X)
+
+    assert res64.converged and res_mix.converged
+    assert abs(res_mix.n_iter - res64.n_iter) <= 100, (
+        f"mixed stopped too far from float64: mixed={res_mix.n_iter}, f64={res64.n_iter}"
+    )
+    ll64 = float(res64.log_likelihood[-1])
+    ll_mix = float(res_mix.log_likelihood[-1])
+    assert abs(ll_mix - ll64) < 2e-5, f"final LL diverged: f64={ll64:.8f}, mixed={ll_mix:.8f}"

@@ -19,7 +19,24 @@ class AmicaConfig:
     num_mix_comps : int
         Number of Gaussian mixture components per source. Default is 3.
     dtype : str
-        Data type to use for computation: "float32" or "float64". Default is "float64".
+        Data type to use for computation: ``"float32"``, ``"float64"``, or
+        ``"mixed"``. ``"mixed"`` stores whitened data and evaluates per-chunk
+        E-step GGD terms in ``float32`` while accumulating per-sample
+        log-likelihoods, weighted data sums, cross-block sufficient statistics,
+        M-step updates, Newton steps, and convergence checks in ``float64``.
+        For ``num_models > 1``, each model's ``log |det(W)|`` is added per
+        sample in ``float32`` (needed for per-sample model posteriors), while
+        ``log |det(sphere)|`` (and ``log |det(W)|`` for ``num_models == 1``) is
+        added once in ``float64``. Sample-rejection log-likelihood passes and
+        post-fit multi-model posteriors run in ``float64`` on ``float32``-rounded
+        data with chunks sized by the ``float32`` memory estimate. Near
+        convergence, iteration-to-iteration ``|dLL|`` in ``"mixed"`` mode
+        carries ``float32`` noise of roughly ``1e-8`` (vs ``~5e-10`` in
+        ``"float64"``). With the default ``min_dll=1e-9``, ``"mixed"`` fits
+        therefore typically stop via ``minlrate`` (``float32``-noise LL
+        decreases halve the learning-rate ceiling every ``max_decs`` decreases
+        until ``lrate <= minlrate``; ``3 * 27 + 1 = 82`` decreases under
+        defaults) rather than through ``min_dll``. Default is ``"float64"``.
     pcakeep : int, optional
         Number of PCA components to keep. If None, uses data rank.
     max_iter : int
@@ -118,7 +135,7 @@ class AmicaConfig:
     num_models: int = 1
     num_mix_comps: int = 3
     pcakeep: int | None = None
-    dtype: str = "float64"  # "float32" or "float64"
+    dtype: str = "float64"  # "float32", "float64", or "mixed"
 
     # Iteration control
     max_iter: int = 2000
@@ -232,8 +249,8 @@ class AmicaConfig:
 
     def __post_init__(self):
         """Validate configuration."""
-        if self.dtype not in ("float32", "float64"):
-            raise ValueError("dtype must be 'float32' or 'float64'")
+        if self.dtype not in ("float32", "float64", "mixed"):
+            raise ValueError("dtype must be 'float32', 'float64', or 'mixed'")
         if (
             isinstance(self.max_iter, bool)
             or not isinstance(self.max_iter, Integral)
@@ -272,5 +289,7 @@ class AmicaConfig:
             raise ValueError("chunk_size must be an int >= 1, 'auto', or None")
         if self.estep not in ("auto", "fused", "classic"):
             raise ValueError("estep must be 'auto', 'fused', or 'classic'")
+        if self.dtype == "mixed" and self.estep == "classic":
+            raise ValueError("dtype='mixed' requires the fused E-step (estep='auto' or 'fused')")
         if self.outdir is not None:
             self.outdir = Path(self.outdir)

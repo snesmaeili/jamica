@@ -127,7 +127,7 @@ def _model_posteriors_from_data(
     return P, LL_t, v, y_all
 
 
-@partial(jax.jit, static_argnames=("rho_mode", "compute_rho", "compute_newton"))
+@partial(jax.jit, static_argnames=("rho_mode", "compute_rho", "compute_newton", "acc_dtype"))
 def compute_chunk_stats_mm(
     data_white_chunk: jnp.ndarray,
     W_all: jnp.ndarray,
@@ -145,6 +145,7 @@ def compute_chunk_stats_mm(
     compute_newton: bool = True,
     log_det_W_all: jnp.ndarray | None = None,
     log_coeff_all: jnp.ndarray | None = None,
+    acc_dtype=None,
 ) -> MMChunkStats:
     """Multimodel E-step sufficient statistics for one time-chunk.
 
@@ -185,16 +186,25 @@ def compute_chunk_stats_mm(
     # the no-rejection path -> taken at trace time, so that graph is byte-identical.
     if sample_weight is None:
         vw = v
-        ll_sum = jnp.sum(LL_t)
-        n_eff = jnp.asarray(n_chunk, dtype=dtype)
+        ll_sum = jnp.sum(LL_t if acc_dtype is None else LL_t.astype(acc_dtype))
+        n_eff = jnp.asarray(n_chunk, dtype=dtype if acc_dtype is None else acc_dtype)
     else:
         vw = v * sample_weight[None, :]
-        ll_sum = jnp.sum(LL_t * sample_weight)
-        n_eff = jnp.sum(sample_weight).astype(dtype)
+        ll_w = LL_t * sample_weight
+        ll_sum = jnp.sum(ll_w if acc_dtype is None else ll_w.astype(acc_dtype))
+        n_eff = (
+            jnp.sum(sample_weight).astype(dtype)
+            if acc_dtype is None
+            else jnp.sum(sample_weight.astype(acc_dtype))
+        )
     Nv = jnp.sum(vw, axis=1)  # (M,) — effective per-model good count
 
     # v-weighted center numerator and second moment (per model)
-    data_sum = jnp.dot(vw, data_white_chunk.T)  # (M, n)
+    data_sum = (
+        jnp.dot(vw, data_white_chunk.T)
+        if acc_dtype is None
+        else jnp.dot(vw.astype(acc_dtype), data_white_chunk.astype(acc_dtype).T)
+    )  # (M, n)
     sigma2_partial = (
         jnp.einsum("mct,mt->mc", y_all * y_all, vw)
         if compute_newton
@@ -276,6 +286,13 @@ def add_stats_mm(a: MMChunkStats, b: MMChunkStats) -> MMChunkStats:
     return MMChunkStats(*(getattr(a, f) + getattr(b, f) for f in MMChunkStats._fields))
 
 
+def _cast_stats_mm(stats: MMChunkStats, dtype) -> MMChunkStats:
+    """Cast every field of ``MMChunkStats`` to ``dtype``."""
+    return MMChunkStats(
+        *(jnp.asarray(getattr(stats, f), dtype=dtype) for f in MMChunkStats._fields)
+    )
+
+
 def accumulate_stats_mm(
     data_white: jnp.ndarray,
     W_all: jnp.ndarray,
@@ -292,18 +309,26 @@ def accumulate_stats_mm(
     rho_mode: str = "general",
     compute_rho: bool = True,
     compute_newton: bool = True,
+    estep_dtype=None,
 ) -> MMChunkStats:
     """Accumulate multi-model E-step statistics, optionally blocking the time axis.
 
     Mirrors :func:`jamica.accumulators.accumulate_stats`: when ``block_size`` is
     smaller than ``n_samples``, loops over fixed-size blocks with
     ``jax.lax.fori_loop`` so the whole E-step stays inside one compiled XLA
-    program instead of paying per-chunk Python dispatch overhead.
+    program instead of paying per-chunk Python dispatch overhead. When
+    ``estep_dtype`` differs from ``W_all.dtype`` (mixed precision), each chunk
+    is evaluated in ``estep_dtype`` and cast up to ``W_all.dtype`` before
+    accumulating across blocks, with ``log_det_sphere`` folded in once in
+    ``W_all.dtype``.
     """
     n_samples = data_white.shape[1]
     n_comp = W_all.shape[1]
+    acc_dtype = W_all.dtype
+    e_dtype = acc_dtype if estep_dtype is None else jnp.dtype(estep_dtype)
+    mixed = e_dtype != acc_dtype
 
-    if block_size is None or block_size >= n_samples:
+    if not mixed and (block_size is None or block_size >= n_samples):
         return compute_chunk_stats_mm(
             data_white,
             W_all,
@@ -322,9 +347,63 @@ def accumulate_stats_mm(
 
     # Hoist block-invariant per-model log |det(W)| and GGD normalizing weights.
     log_det_W_all = jax.vmap(compute_log_det_W)(W_all)
-    log_coeff_all = jax.vmap(partial(ggd_log_coeff, dtype=W_all.dtype))(
-        alpha_all, beta_all, rho_all
-    )
+    if mixed:
+        data_e = data_white if data_white.dtype == e_dtype else data_white.astype(e_dtype)
+        sw_e = (
+            None
+            if sample_weight is None
+            else (
+                sample_weight if sample_weight.dtype == e_dtype else sample_weight.astype(e_dtype)
+            )
+        )
+        W_e = W_all.astype(e_dtype)
+        c_e = c_all.astype(e_dtype)
+        a_e = alpha_all.astype(e_dtype)
+        m_e = mu_all.astype(e_dtype)
+        b_e = beta_all.astype(e_dtype)
+        r_e = rho_all.astype(e_dtype)
+        gm_e = gm.astype(e_dtype)
+        ldW_e = log_det_W_all.astype(e_dtype)
+        log_coeff_e = jax.vmap(partial(ggd_log_coeff, dtype=e_dtype))(a_e, b_e, r_e)
+    else:
+        data_e, sw_e = data_white, sample_weight
+        W_e, c_e, a_e, m_e, b_e, r_e, gm_e = (
+            W_all,
+            c_all,
+            alpha_all,
+            mu_all,
+            beta_all,
+            rho_all,
+            gm,
+        )
+        ldW_e = log_det_W_all
+        log_coeff_e = jax.vmap(partial(ggd_log_coeff, dtype=acc_dtype))(
+            alpha_all, beta_all, rho_all
+        )
+
+    if block_size is None or block_size >= n_samples:
+        totals = _cast_stats_mm(
+            compute_chunk_stats_mm(
+                data_e,
+                W_e,
+                c_e,
+                a_e,
+                m_e,
+                b_e,
+                r_e,
+                gm_e,
+                0.0,
+                sw_e,
+                rho_mode=rho_mode,
+                compute_rho=compute_rho,
+                compute_newton=compute_newton,
+                log_det_W_all=ldW_e,
+                log_coeff_all=log_coeff_e,
+                acc_dtype=acc_dtype,
+            ),
+            acc_dtype,
+        )
+        return totals._replace(ll_sum=totals.ll_sum + totals.n_chunk * log_det_sphere)
 
     def _cols(arr, start, size):
         if HAS_JAX:
@@ -337,25 +416,27 @@ def accumulate_stats_mm(
         return arr[start : start + size]
 
     def block_stats(start, size):
-        chunk = _cols(data_white, start, size)
-        w = None if sample_weight is None else _elems(sample_weight, start, size)
-        return compute_chunk_stats_mm(
+        chunk = _cols(data_e, start, size)
+        w = None if sw_e is None else _elems(sw_e, start, size)
+        stats = compute_chunk_stats_mm(
             chunk,
-            W_all,
-            c_all,
-            alpha_all,
-            mu_all,
-            beta_all,
-            rho_all,
-            gm,
-            log_det_sphere,
+            W_e,
+            c_e,
+            a_e,
+            m_e,
+            b_e,
+            r_e,
+            gm_e,
+            0.0 if mixed else log_det_sphere,
             w,
             rho_mode=rho_mode,
             compute_rho=compute_rho,
             compute_newton=compute_newton,
-            log_det_W_all=log_det_W_all,
-            log_coeff_all=log_coeff_all,
+            log_det_W_all=ldW_e,
+            log_coeff_all=log_coeff_e,
+            acc_dtype=acc_dtype if mixed else None,
         )
+        return _cast_stats_mm(stats, acc_dtype) if mixed else stats
 
     n_full = n_samples // block_size
     tail = n_samples - n_full * block_size
@@ -373,6 +454,8 @@ def accumulate_stats_mm(
             totals = add_stats_mm(totals, block_stats(k * block_size, block_size))
     if tail:
         totals = add_stats_mm(totals, block_stats(n_full * block_size, tail))
+    if mixed:
+        totals = totals._replace(ll_sum=totals.ll_sum + totals.n_chunk * log_det_sphere)
     return totals
 
 

@@ -341,3 +341,66 @@ def test_compute_chunk_stats_invalid_rho_mode_raises():
             log_det_sphere,
             rho_mode="invalid",
         )
+
+
+@pytest.mark.parametrize("block_size", [None, 100])
+@pytest.mark.parametrize("use_weight", [False, True])
+@pytest.mark.parametrize("data_is_f32", [True, False])
+def test_accumulate_stats_mixed_matches_float64(block_size, use_weight, data_is_f32):
+    """Mixed precision evaluates chunks in float32 and accumulates totals in float64."""
+    from jamica.accumulators import ChunkStats, accumulate_stats
+    from jamica.backend import jnp
+
+    rng = np.random.default_rng(17)
+    data_chunk, W, alpha, mu, beta, rho, _ = _make_mock_inputs(n_comp=4, n_mix=3, n_chunk=350)
+    c = rng.standard_normal(4) * 0.05
+    # Large log_det_sphere simulates EEG microvolt scaling (~1e-5 V): adding it
+    # once in float64 after block accumulation preserves full precision.
+    log_det_sphere = 500.0
+    sw_np = (rng.random(350) > 0.15).astype(np.float64) if use_weight else None
+
+    ref64 = accumulate_stats(
+        jnp.asarray(data_chunk, dtype=jnp.float64),
+        jnp.asarray(c, dtype=jnp.float64),
+        jnp.asarray(W, dtype=jnp.float64),
+        jnp.asarray(alpha, dtype=jnp.float64),
+        jnp.asarray(mu, dtype=jnp.float64),
+        jnp.asarray(beta, dtype=jnp.float64),
+        jnp.asarray(rho, dtype=jnp.float64),
+        log_det_sphere,
+        None if sw_np is None else jnp.asarray(sw_np, dtype=jnp.float64),
+        block_size,
+    )
+    data_in_dtype = jnp.float32 if data_is_f32 else jnp.float64
+    sw_in = None if sw_np is None else jnp.asarray(sw_np, dtype=data_in_dtype)
+    got = accumulate_stats(
+        jnp.asarray(data_chunk, dtype=data_in_dtype),
+        jnp.asarray(c, dtype=jnp.float64),
+        jnp.asarray(W, dtype=jnp.float64),
+        jnp.asarray(alpha, dtype=jnp.float64),
+        jnp.asarray(mu, dtype=jnp.float64),
+        jnp.asarray(beta, dtype=jnp.float64),
+        jnp.asarray(rho, dtype=jnp.float64),
+        log_det_sphere,
+        sw_in,
+        block_size,
+        estep_dtype=jnp.float32,
+    )
+
+    # Every field matches float64 within 1e-4 except mu_denom_le2, which sums
+    # u * rho * |y_scaled|^(rho - 2) and amplifies float32 input rounding near
+    # y_scaled == 0 (measured max relative difference 1.33e-4 on this fixture;
+    # 5e-4 bounds it without masking real errors).
+    for field in ChunkStats._fields:
+        arr = np.asarray(getattr(got, field))
+        assert arr.dtype == np.float64, f"mixed ChunkStats.{field} must be float64, got {arr.dtype}"
+        assert np.all(np.isfinite(arr)), f"mixed ChunkStats.{field} contains non-finite values"
+        rtol = 5e-4 if field == "mu_denom_le2" else 1e-4
+        np.testing.assert_allclose(
+            arr,
+            np.asarray(getattr(ref64, field)),
+            rtol=rtol,
+            atol=1e-4,
+            err_msg=f"mixed accumulate_stats diverged from float64 in {field}",
+        )
+    assert float(np.asarray(got.n_chunk)) == float(np.asarray(ref64.n_chunk))
