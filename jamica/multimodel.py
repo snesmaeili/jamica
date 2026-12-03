@@ -119,10 +119,7 @@ def _model_posteriors_from_data(
         v     (M, T)  softmax_h(P)    (model posteriors)
         y_all (M, n, T) per-model sources
     """
-    dot_kwargs = (
-        {"precision": jax.lax.Precision.HIGHEST} if (HAS_JAX and W_all.dtype == jnp.float32) else {}
-    )
-    y_all = jax.vmap(lambda W, c: jnp.dot(W, data_white - c[:, None], **dot_kwargs))(W_all, c_all)
+    y_all = jax.vmap(lambda W, c: jnp.dot(W, data_white - c[:, None]))(W_all, c_all)
     log_det_W_all = jax.vmap(compute_log_det_W)(W_all)  # (M,)
     src_ll_all = jax.vmap(ggd_source_loglik)(y_all, alpha_all, mu_all, beta_all, rho_all)
     model_ll = src_ll_all + log_det_W_all[:, None] + log_det_sphere
@@ -161,10 +158,13 @@ def compute_chunk_stats_mm(
     """
     n_chunk = data_white_chunk.shape[1]
     dtype = W_all.dtype
-    # Force IEEE float32 (not 10-bit TF32) on GPU matmuls in float32/mixed mode
-    # so per-model E-step projections and g @ y.T preserve full 24-bit mantissa.
+    # Force IEEE float32 (not 10-bit TF32) on GPU matmuls in mixed mode
+    # (float32 E-step, float64 accumulation) so per-model E-step projections
+    # and g @ y.T preserve full 24-bit mantissa precision.
     dot_kwargs = (
-        {"precision": jax.lax.Precision.HIGHEST} if (HAS_JAX and dtype == jnp.float32) else {}
+        {"precision": jax.lax.Precision.HIGHEST}
+        if (HAS_JAX and acc_dtype is not None and jnp.dtype(acc_dtype) != dtype)
+        else {}
     )
 
     y_all = jax.vmap(lambda W, c: jnp.dot(W, data_white_chunk - c[:, None], **dot_kwargs))(
@@ -211,7 +211,7 @@ def compute_chunk_stats_mm(
 
     # v-weighted center numerator and second moment (per model)
     data_sum = (
-        jnp.dot(vw, data_white_chunk.T, **dot_kwargs)
+        jnp.dot(vw, data_white_chunk.T)
         if acc_dtype is None
         else jnp.dot(vw.astype(acc_dtype), data_white_chunk.astype(acc_dtype).T)
     )  # (M, n)

@@ -608,23 +608,29 @@ def test_mixed_estep_matmuls_preserve_ieee_float32_precision():
 
 
 @pytest.mark.gpu
-def test_gpu_mixed_precision_fit_matches_float64_without_tf32_early_stop(make_mixed_sources):
-    """GPU mixed-mode fit preserves IEEE float32 matmul precision and avoids TF32 early stop."""
+def test_gpu_mixed_precision_fit_matches_float64_without_tf32_early_stop():
+    """GPU mixed-mode fit avoids premature TF32 minlrate stop and LL drop.
+
+    Reproduces the 6 x 5,000 seed-100 +-2^-24 shifted toy case from H100 job
+    8348495:
+      - default GPU TF32: stopped at 293 iterations, final LL = -1.458758
+      - full IEEE float32 (Precision.HIGHEST): ran 903 iterations, final LL = -1.457622
+    """
     from jamica import Amica, AmicaConfig
     from jamica.backend import HAS_JAX, jax
 
     if not HAS_JAX or jax.default_backend() != "gpu":
         pytest.skip("requires active JAX GPU backend")
 
-    X = make_mixed_sources(n_comp=8, n_samples=4096, seed=17)
-    res_f64 = Amica(
-        AmicaConfig(max_iter=200, newt_start=50, dtype="float64", chunk_size=None),
-        random_state=0,
-    ).fit(X)
-    res_mix = Amica(
-        AmicaConfig(max_iter=200, newt_start=50, dtype="mixed", chunk_size=None),
-        random_state=0,
-    ).fit(X)
+    rng = np.random.default_rng(3)
+    X_base = rng.standard_normal((6, 6)) @ rng.laplace(size=(6, 5000))
+    shift = np.random.default_rng(100).choice(np.array([-1.0, 1.0]), size=X_base.shape)
+    X = X_base * (1.0 + shift * (2.0**-24))
 
-    assert abs(float(res_mix.log_likelihood[-1]) - float(res_f64.log_likelihood[-1])) < 1e-4
-    assert res_mix.n_iter >= min(res_f64.n_iter, 150)
+    cfg = AmicaConfig(max_iter=2000, chunk_size=None, dtype="mixed")
+    res = Amica(cfg, random_state=0).fit(X)
+    final_ll = float(res.log_likelihood[-1])
+
+    # Midpoints between TF32 (293 iter, -1.458758) and IEEE float32 (903 iter, -1.457622).
+    assert res.n_iter >= 600, f"expected >= 600 iterations (non-TF32 ~903), got {res.n_iter}"
+    assert final_ll > -1.4582, f"expected final LL > -1.4582 (non-TF32 ~-1.4576), got {final_ll}"

@@ -88,10 +88,13 @@ def _compute_chunk_stats_jit(
     n_comp = W.shape[0]
     n_chunk = data_chunk.shape[1]
     dtype = W.dtype
-    # Force IEEE float32 (not 10-bit TF32) on GPU matmuls in float32/mixed mode
-    # so E-step projections and g @ y.T do not inject ~1e-3 truncation noise.
+    # Force IEEE float32 (not 10-bit TF32) on GPU matmuls in mixed mode
+    # (float32 E-step, float64 accumulation) so E-step projections and g @ y.T
+    # preserve full 24-bit mantissa precision.
     dot_kwargs = (
-        {"precision": jax.lax.Precision.HIGHEST} if (HAS_JAX and dtype == jnp.float32) else {}
+        {"precision": jax.lax.Precision.HIGHEST}
+        if (HAS_JAX and acc_dtype is not None and jnp.dtype(acc_dtype) != dtype)
+        else {}
     )
 
     # Sources
