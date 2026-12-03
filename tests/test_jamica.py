@@ -1204,8 +1204,10 @@ def test_checkpoint_resume_bit_exact(tmp_path):
         AmicaConfig(max_iter=50, outdir=ckpt, writestep=50, **shared), random_state=42
     ).fit(data)
 
-    # Resume from checkpoint for 50 more iters
+    # Resume from checkpoint for 50 more iters (supply A to avoid pinv(W)
+    # round-trip drift on near-Laplacian components).
     init_params = {
+        "A": res_50.mixing_matrix_white_,
         "alpha": res_50.alpha_,
         "mu": res_50.mu_,
         "sbeta": res_50.sbeta_,

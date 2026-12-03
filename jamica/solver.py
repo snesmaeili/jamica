@@ -2026,7 +2026,10 @@ class Amica:
         init_weights : np.ndarray, optional
             Precomputed unmixing matrix (W) to use for initialization.
         init_params : dict, optional
-            Dictionary containing initial values for 'alpha', 'mu', 'beta', 'rho'.
+            Dictionary containing initial values for 'alpha', 'mu', 'beta',
+            'rho', and optionally 'A' (whitened mixing matrix matching
+            ``init_weights`` to avoid ``pinv(W)`` round-trip error when
+            resuming from a checkpoint).
 
         Returns
         -------
@@ -2880,7 +2883,10 @@ class Amica:
         init_weights : np.ndarray, optional
             Precomputed unmixing matrix (W) to use.
         init_params : dict, optional
-            Dictionary containing initial values for 'alpha', 'mu', 'beta', 'rho'.
+            Dictionary containing initial values for 'alpha', 'mu', 'beta',
+            'rho', and optionally 'A' (whitened mixing matrix matching
+            ``init_weights`` to avoid ``pinv(W)`` round-trip error when
+            resuming from a checkpoint).
 
         Returns
         -------
@@ -2946,7 +2952,10 @@ class Amica:
         # Initialize mixing matrix then invert to get W.
         if init_weights is not None:
             W = jnp.asarray(init_weights, dtype=dtype)
-            A = jnp.linalg.pinv(W)
+            if init_params is not None and "A" in init_params:
+                A = jnp.asarray(init_params["A"], dtype=dtype)
+            else:
+                A = jnp.linalg.pinv(W)
         else:
             if self.config.fix_init:
                 A_np = np.eye(n_components, dtype=np.float64)
