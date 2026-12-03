@@ -772,7 +772,7 @@ def _amica_step_fused(
     this graph, so unlike ``_amica_step_chunked`` it costs no extra dispatches.
     ``block_size=None`` keeps the full-batch graph.
     """
-    from .accumulators import accumulate_stats
+    from .accumulators import _weighted_data_sum, accumulate_stats
 
     n_samples = data_white.shape[1]
     totals = accumulate_stats(
@@ -800,12 +800,13 @@ def _amica_step_fused(
             else data_sum_unweighted
         )
     else:
-        n_total = (
-            totals.n_chunk
-            if estep_dtype is not None and jnp.dtype(estep_dtype) != W.dtype
-            else jnp.sum(sample_weight)
-        )
-        data_sum_total = jnp.sum(sample_weight * data_white, axis=1).astype(W.dtype)
+        is_mixed = estep_dtype is not None and jnp.dtype(estep_dtype) != W.dtype
+        if is_mixed:
+            n_total = totals.n_chunk
+            data_sum_total = _weighted_data_sum(data_white, sample_weight, block_size, W.dtype)
+        else:
+            n_total = jnp.sum(sample_weight)
+            data_sum_total = jnp.sum(sample_weight * data_white, axis=1)
 
     return _m_step_from_stats_single(
         totals,

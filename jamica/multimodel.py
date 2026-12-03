@@ -127,7 +127,7 @@ def _model_posteriors_from_data(
     return P, LL_t, v, y_all
 
 
-@partial(jax.jit, static_argnames=("rho_mode", "compute_rho", "compute_newton"))
+@partial(jax.jit, static_argnames=("rho_mode", "compute_rho", "compute_newton", "acc_dtype"))
 def compute_chunk_stats_mm(
     data_white_chunk: jnp.ndarray,
     W_all: jnp.ndarray,
@@ -145,6 +145,7 @@ def compute_chunk_stats_mm(
     compute_newton: bool = True,
     log_det_W_all: jnp.ndarray | None = None,
     log_coeff_all: jnp.ndarray | None = None,
+    acc_dtype=None,
 ) -> MMChunkStats:
     """Multimodel E-step sufficient statistics for one time-chunk.
 
@@ -185,16 +186,25 @@ def compute_chunk_stats_mm(
     # the no-rejection path -> taken at trace time, so that graph is byte-identical.
     if sample_weight is None:
         vw = v
-        ll_sum = jnp.sum(LL_t)
-        n_eff = jnp.asarray(n_chunk, dtype=dtype)
+        ll_sum = jnp.sum(LL_t if acc_dtype is None else LL_t.astype(acc_dtype))
+        n_eff = jnp.asarray(n_chunk, dtype=dtype if acc_dtype is None else acc_dtype)
     else:
         vw = v * sample_weight[None, :]
-        ll_sum = jnp.sum(LL_t * sample_weight)
-        n_eff = jnp.sum(sample_weight).astype(dtype)
+        ll_w = LL_t * sample_weight
+        ll_sum = jnp.sum(ll_w if acc_dtype is None else ll_w.astype(acc_dtype))
+        n_eff = (
+            jnp.sum(sample_weight).astype(dtype)
+            if acc_dtype is None
+            else jnp.sum(sample_weight.astype(acc_dtype))
+        )
     Nv = jnp.sum(vw, axis=1)  # (M,) — effective per-model good count
 
     # v-weighted center numerator and second moment (per model)
-    data_sum = jnp.dot(vw, data_white_chunk.T)  # (M, n)
+    data_sum = (
+        jnp.dot(vw, data_white_chunk.T)
+        if acc_dtype is None
+        else jnp.dot(vw.astype(acc_dtype), data_white_chunk.astype(acc_dtype).T)
+    )  # (M, n)
     sigma2_partial = (
         jnp.einsum("mct,mt->mc", y_all * y_all, vw)
         if compute_newton
@@ -389,6 +399,7 @@ def accumulate_stats_mm(
                 compute_newton=compute_newton,
                 log_det_W_all=ldW_e,
                 log_coeff_all=log_coeff_e,
+                acc_dtype=acc_dtype,
             ),
             acc_dtype,
         )
@@ -423,6 +434,7 @@ def accumulate_stats_mm(
             compute_newton=compute_newton,
             log_det_W_all=ldW_e,
             log_coeff_all=log_coeff_e,
+            acc_dtype=acc_dtype if mixed else None,
         )
         return _cast_stats_mm(stats, acc_dtype) if mixed else stats
 

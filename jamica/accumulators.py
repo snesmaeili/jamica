@@ -55,7 +55,7 @@ class ChunkStats(NamedTuple):
 
 @partial(
     jax.jit,
-    static_argnames=("rho_mode", "compute_rho", "compute_newton", "compute_data_sum"),
+    static_argnames=("rho_mode", "compute_rho", "compute_newton", "compute_data_sum", "acc_dtype"),
 )
 def compute_chunk_stats(
     data_chunk: jnp.ndarray,
@@ -73,6 +73,7 @@ def compute_chunk_stats(
     compute_data_sum: bool = True,
     log_det_W: jnp.ndarray | None = None,
     log_coeff: jnp.ndarray | None = None,
+    acc_dtype=None,
 ) -> ChunkStats:
     """Compute all sufficient statistics for one time-chunk.
 
@@ -108,6 +109,11 @@ def compute_chunk_stats(
     log_coeff : jnp.ndarray or None, shape (n_comp, n_mix, 1)
         Optional precomputed GGD log normalizing weights from
         :func:`~jamica._ggd.ggd_log_coeff`.
+    acc_dtype : dtype or None, default=None
+        Optional higher precision dtype (e.g. ``jnp.float64`` in mixed mode)
+        used when summing per-sample log-likelihoods, sample weights, and
+        ``data_sum`` so within-chunk summation does not quantize at
+        ``float32`` precision.
 
     Returns
     -------
@@ -134,11 +140,13 @@ def compute_chunk_stats(
         sigma2_partial = jnp.zeros((n_comp,), dtype=dtype)
 
     if compute_data_sum:
-        data_sum = (
-            jnp.sum(data_chunk, axis=1)
-            if sample_weight is None
-            else jnp.sum(sample_weight * data_chunk, axis=1)
-        )
+        if sample_weight is None:
+            data_terms = data_chunk if acc_dtype is None else data_chunk.astype(acc_dtype)
+        else:
+            data_terms = sample_weight * data_chunk
+            if acc_dtype is not None:
+                data_terms = data_terms.astype(acc_dtype)
+        data_sum = jnp.sum(data_terms, axis=1)
     else:
         data_sum = jnp.zeros((n_comp,), dtype=dtype)
 
@@ -171,10 +179,15 @@ def compute_chunk_stats(
     ldW = compute_log_det_W(W) if log_det_W is None else log_det_W
     if sample_weight is None:
         n_eff = jnp.asarray(n_chunk, dtype=jnp.float64)
-        ll_sum = jnp.sum(source_ll) + n_eff * (ldW + log_det_sphere)
+        ll_terms = source_ll if acc_dtype is None else source_ll.astype(acc_dtype)
+        ll_sum = jnp.sum(ll_terms) + n_eff * (ldW + log_det_sphere)
     else:
-        n_eff = jnp.sum(sample_weight).astype(jnp.float64)
-        ll_sum = jnp.sum(sample_weight * source_ll) + n_eff * (ldW + log_det_sphere)
+        sw_sum = sample_weight if acc_dtype is None else sample_weight.astype(acc_dtype)
+        n_eff = jnp.sum(sw_sum).astype(jnp.float64)
+        ll_terms = sample_weight * source_ll
+        if acc_dtype is not None:
+            ll_terms = ll_terms.astype(acc_dtype)
+        ll_sum = jnp.sum(ll_terms) + n_eff * (ldW + log_det_sphere)
 
     return ChunkStats(
         gy_partial=gy_partial,
@@ -250,6 +263,44 @@ def add_stats(a: ChunkStats, b: ChunkStats) -> ChunkStats:
 def _cast_stats(stats: ChunkStats, dtype) -> ChunkStats:
     """Cast every field of ``ChunkStats`` to ``dtype``."""
     return ChunkStats(*(jnp.asarray(getattr(stats, f), dtype=dtype) for f in ChunkStats._fields))
+
+
+def _weighted_data_sum(
+    data_white: jnp.ndarray,
+    sample_weight: jnp.ndarray,
+    block_size: int | None,
+    out_dtype,
+) -> jnp.ndarray:
+    """Sum ``sample_weight[t] * data_white[:, t]`` in ``out_dtype``, optionally blocked."""
+    n_comp, n_samples = data_white.shape
+    if block_size is None or block_size >= n_samples:
+        return jnp.dot(data_white.astype(out_dtype), sample_weight.astype(out_dtype))
+
+    def _block_dot(start, size):
+        if HAS_JAX:
+            x_blk = jax.lax.dynamic_slice(data_white, (0, start), (n_comp, size))
+            w_blk = jax.lax.dynamic_slice(sample_weight, (start,), (size,))
+        else:
+            x_blk = data_white[:, start : start + size]
+            w_blk = sample_weight[start : start + size]
+        return jnp.dot(x_blk.astype(out_dtype), w_blk.astype(out_dtype))
+
+    n_full = n_samples // block_size
+    tail = n_samples - n_full * block_size
+    acc = _block_dot(0, block_size)
+    if HAS_JAX:
+        acc = jax.lax.fori_loop(
+            1,
+            n_full,
+            lambda k, s: s + _block_dot(k * block_size, block_size),
+            acc,
+        )
+    else:
+        for k in range(1, n_full):
+            acc = acc + _block_dot(k * block_size, block_size)
+    if tail:
+        acc = acc + _block_dot(n_full * block_size, tail)
+    return acc
 
 
 def accumulate_stats(
@@ -386,6 +437,7 @@ def accumulate_stats(
                 compute_data_sum=compute_data_sum,
                 log_det_W=chunk_ldW,
                 log_coeff=log_coeff_e,
+                acc_dtype=acc_dtype,
             ),
             acc_dtype,
         )
@@ -423,6 +475,7 @@ def accumulate_stats(
             compute_data_sum=compute_data_sum,
             log_det_W=chunk_ldW,
             log_coeff=log_coeff_e,
+            acc_dtype=acc_dtype if mixed else None,
         )
         return _cast_stats(stats, acc_dtype) if mixed else stats
 
