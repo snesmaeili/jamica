@@ -925,6 +925,51 @@ def test_fit_auto_chunk_size_gpu_pallas_rejection_uses_xla_chunk(monkeypatch, ma
         assert seen_chunk_sizes == [explicit_cs]
 
 
+def test_fit_auto_chunk_size_mixed_fused_rejection_matches_estep(monkeypatch, make_mixed_sources):
+    """Non-kernel mixed fits keep the E-step chunk size for rejection passes (main behaviour)."""
+    import jamica.solver as solver_mod
+    from jamica import Amica, AmicaConfig
+
+    n_comp, n_samples = 8, 1000
+    X = make_mixed_sources(n_comp=n_comp, n_samples=n_samples, seed=43)
+
+    budget_bytes = 1024 * 1024
+    xla_bps_f32 = (1 + 2 * n_comp + 11 * n_comp * 3) * 4
+    xla_chunk_f32 = budget_bytes // xla_bps_f32  # 932 (< 1000, distinct from float64's 466)
+
+    monkeypatch.setattr(solver_mod, "_active_device_is_gpu", lambda: True)
+    monkeypatch.setattr(solver_mod, "_gpu_memory_budget_bytes", lambda _frac: float(budget_bytes))
+    if HAS_JAX:
+        monkeypatch.setattr(pallas_mod, "HAS_PALLAS", True)
+        monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", True)
+
+    orig_loglik = solver_mod._compute_single_sample_loglik
+    seen_chunk_sizes: list[int | None] = []
+
+    def _spy_loglik(*args, **kwargs):
+        seen_chunk_sizes.append(kwargs.get("chunk_size"))
+        return orig_loglik(*args, **kwargs)
+
+    monkeypatch.setattr(solver_mod, "_compute_single_sample_loglik", _spy_loglik)
+
+    model = Amica(
+        AmicaConfig(
+            dtype="mixed",
+            max_iter=2,
+            do_newton=False,
+            do_reject=True,
+            rejstart=1,
+            numrej=1,
+            chunk_size="auto",
+            estep="fused",
+        ),
+        random_state=0,
+    )
+    model.fit(X)
+    assert model.effective_chunk_size_ == xla_chunk_f32
+    assert seen_chunk_sizes == [model.effective_chunk_size_]
+
+
 @pytest.mark.gpu
 @requires_pallas
 def test_gpu_auto_chunk_size_prefers_full_batch_for_pallas():

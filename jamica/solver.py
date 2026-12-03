@@ -1807,6 +1807,98 @@ _CPU_TARGET_BLOCK = 4096
 _PALLAS_GPU_BUFFER_MULT = 5
 
 
+def _choose_chunk_size_with_source(
+    n_samples: int,
+    n_components: int,
+    n_mix_comps: int,
+    dtype: np.dtype[Any] | None = None,
+    memory_fraction: float = 0.25,
+    device: str | None = None,
+    prefer_blocking: bool = False,
+    *,
+    num_models: int = 1,
+    estep: str = "fused",
+) -> tuple[int, bool]:
+    """Return ``(chunk_size, used_pallas_estimate)`` within available memory."""
+    dtype_size = np.dtype(np.float64 if dtype is None else dtype).itemsize
+    on_gpu = (device == "gpu") or (device is None and _active_device_is_gpu())
+
+    budget = None
+    budget_source = "system-RAM"
+    if on_gpu:
+        gpu_budget = _gpu_memory_budget_bytes(memory_fraction)
+        if gpu_budget is not None:
+            budget = min(gpu_budget, 4.0 * 1024**3)
+            budget_source = "GPU-VRAM"
+    if budget is None:
+        try:
+            import psutil
+
+            avail = psutil.virtual_memory().available
+            budget = min(float(avail) * memory_fraction, 4.0 * 1024**3)
+        except Exception:
+            budget = 2.0 * 1024**3  # 2 GiB fallback
+
+    eff_nmix = n_mix_comps * max(1, num_models)
+    xla_bytes_per_sample = int((1 + 2 * n_components + 11 * n_components * eff_nmix) * dtype_size)
+
+    use_pallas = on_gpu and pallas_estep_eligible_for_shape(
+        n_samples, n_mix_comps, estep=estep, num_models=num_models
+    )
+    used_pallas = False
+    if use_pallas:
+        pallas_bytes_per_sample = int((1 + _PALLAS_GPU_BUFFER_MULT * n_components) * dtype_size)
+        pallas_max_chunk = int(budget // pallas_bytes_per_sample)
+        if pallas_max_chunk >= _PALLAS_TILE_B:
+            bytes_per_sample = pallas_bytes_per_sample
+            max_chunk = pallas_max_chunk
+            used_pallas = True
+        else:
+            # A chunk shorter than _PALLAS_TILE_B falls back to XLA at runtime,
+            # so size it against the XLA footprint instead.
+            bytes_per_sample = xla_bytes_per_sample
+            max_chunk = int(budget // bytes_per_sample)
+    else:
+        bytes_per_sample = xla_bytes_per_sample
+        max_chunk = int(budget // bytes_per_sample)
+
+    if max_chunk < 1:
+        raise MemoryError(
+            f"Cannot fit even 1 sample in {budget / 1024**3:.1f} GiB {budget_source} budget. "
+            f"Per-sample cost: {bytes_per_sample / 1024:.1f} KB."
+        )
+
+    chunk = min(n_samples, max_chunk)
+    if prefer_blocking and not on_gpu:
+        # Deliberately below what memory alone would allow: the measurements in
+        # _CPU_TARGET_BLOCK say a block this size is both smaller and faster than
+        # whatever the budget would have permitted. The usual "chunk looks too
+        # small" warning would fire on every such fit, so the meaningful warning
+        # here is the other one: memory so tight that even the target is out of
+        # reach, which the user can actually act on.
+        if chunk < _CPU_TARGET_BLOCK:
+            logger.warning(
+                "Memory budget (%s) allows only %d samples per block, below the "
+                "%d this fit would otherwise use. Close other processes or "
+                "reduce n_components if the fit is slow.",
+                budget_source,
+                chunk,
+                _CPU_TARGET_BLOCK,
+            )
+        return min(chunk, _CPU_TARGET_BLOCK), False
+
+    min_chunk = min(max(8192, n_components * 32), n_samples)
+    if chunk < min_chunk:
+        logger.warning(
+            "Auto chunk_size %d (from %s budget) is below recommended minimum %d. "
+            "Free memory or reduce n_components to avoid very small chunks.",
+            chunk,
+            budget_source,
+            min_chunk,
+        )
+    return chunk, used_pallas
+
+
 def _choose_chunk_size(
     n_samples: int,
     n_components: int,
@@ -1865,80 +1957,17 @@ def _choose_chunk_size(
     The budget is capped at 4 GiB of hot buffers either way. Returns n_samples
     when everything fits (caller treats as full-batch).
     """
-    dtype_size = np.dtype(np.float64 if dtype is None else dtype).itemsize
-    on_gpu = (device == "gpu") or (device is None and _active_device_is_gpu())
-
-    budget = None
-    budget_source = "system-RAM"
-    if on_gpu:
-        gpu_budget = _gpu_memory_budget_bytes(memory_fraction)
-        if gpu_budget is not None:
-            budget = min(gpu_budget, 4.0 * 1024**3)
-            budget_source = "GPU-VRAM"
-    if budget is None:
-        try:
-            import psutil
-
-            avail = psutil.virtual_memory().available
-            budget = min(float(avail) * memory_fraction, 4.0 * 1024**3)
-        except Exception:
-            budget = 2.0 * 1024**3  # 2 GiB fallback
-
-    eff_nmix = n_mix_comps * max(1, num_models)
-    xla_bytes_per_sample = int((1 + 2 * n_components + 11 * n_components * eff_nmix) * dtype_size)
-
-    use_pallas = on_gpu and pallas_estep_eligible_for_shape(
-        n_samples, n_mix_comps, estep=estep, num_models=num_models
+    chunk, _ = _choose_chunk_size_with_source(
+        n_samples,
+        n_components,
+        n_mix_comps,
+        dtype=dtype,
+        memory_fraction=memory_fraction,
+        device=device,
+        prefer_blocking=prefer_blocking,
+        num_models=num_models,
+        estep=estep,
     )
-    if use_pallas:
-        pallas_bytes_per_sample = int((1 + _PALLAS_GPU_BUFFER_MULT * n_components) * dtype_size)
-        pallas_max_chunk = int(budget // pallas_bytes_per_sample)
-        if pallas_max_chunk >= _PALLAS_TILE_B:
-            bytes_per_sample = pallas_bytes_per_sample
-            max_chunk = pallas_max_chunk
-        else:
-            # A chunk shorter than _PALLAS_TILE_B falls back to XLA at runtime,
-            # so size it against the XLA footprint instead.
-            bytes_per_sample = xla_bytes_per_sample
-            max_chunk = int(budget // bytes_per_sample)
-    else:
-        bytes_per_sample = xla_bytes_per_sample
-        max_chunk = int(budget // bytes_per_sample)
-
-    if max_chunk < 1:
-        raise MemoryError(
-            f"Cannot fit even 1 sample in {budget / 1024**3:.1f} GiB {budget_source} budget. "
-            f"Per-sample cost: {bytes_per_sample / 1024:.1f} KB."
-        )
-
-    chunk = min(n_samples, max_chunk)
-    if prefer_blocking and not on_gpu:
-        # Deliberately below what memory alone would allow: the measurements in
-        # _CPU_TARGET_BLOCK say a block this size is both smaller and faster than
-        # whatever the budget would have permitted. The usual "chunk looks too
-        # small" warning would fire on every such fit, so the meaningful warning
-        # here is the other one: memory so tight that even the target is out of
-        # reach, which the user can actually act on.
-        if chunk < _CPU_TARGET_BLOCK:
-            logger.warning(
-                "Memory budget (%s) allows only %d samples per block, below the "
-                "%d this fit would otherwise use. Close other processes or "
-                "reduce n_components if the fit is slow.",
-                budget_source,
-                chunk,
-                _CPU_TARGET_BLOCK,
-            )
-        return min(chunk, _CPU_TARGET_BLOCK)
-
-    min_chunk = min(max(8192, n_components * 32), n_samples)
-    if chunk < min_chunk:
-        logger.warning(
-            "Auto chunk_size %d (from %s budget) is below recommended minimum %d. "
-            "Free memory or reduce n_components to avoid very small chunks.",
-            chunk,
-            budget_source,
-            min_chunk,
-        )
     return chunk
 
 
@@ -2254,7 +2283,7 @@ class Amica:
             # Both single-model and multi-model fused paths block inside a single
             # compiled graph (fori_loop), so CPU cache blocking applies to both
             # unless the eager classic escape hatch is requested.
-            _eff_chunk_size = _choose_chunk_size(
+            _eff_chunk_size, _used_pallas_chunk_estimate = _choose_chunk_size_with_source(
                 n_samples,
                 n_components,
                 self.config.num_mix_comps,
@@ -2270,25 +2299,24 @@ class Amica:
 
             # Sample-rejection log-likelihood passes always run the XLA path
             # (never the Pallas kernel) in state dtype (float64 for float64 and
-            # mixed, float32 for float32). Size single-model rejection passes
-            # against the XLA footprint so a Pallas-sized full-batch E-step
-            # cannot OOM during rejection.
+            # mixed, float32 for float32). Recompute the rejection chunk size
+            # only when the E-step chunk size came from the GPU Pallas kernel
+            # estimate; every non-kernel path keeps _eff_chunk_size unchanged.
             _eff_reject_chunk_size = _eff_chunk_size
-            if self.config.do_reject and self.config.num_models == 1:
+            if self.config.do_reject and _used_pallas_chunk_estimate:
                 _reject_dtype = np.dtype(
                     np.float32 if self.config.dtype == "float32" else np.float64
                 )
-                if self.config.estep == "auto" or _reject_dtype != _chunk_dtype:
-                    _rej_cs = _choose_chunk_size(
-                        n_samples,
-                        n_components,
-                        self.config.num_mix_comps,
-                        dtype=_reject_dtype,
-                        prefer_blocking=(self.config.estep != "classic"),
-                        num_models=1,
-                        estep="fused",
-                    )
-                    _eff_reject_chunk_size = None if _rej_cs >= n_samples else _rej_cs
+                _rej_cs = _choose_chunk_size(
+                    n_samples,
+                    n_components,
+                    self.config.num_mix_comps,
+                    dtype=_reject_dtype,
+                    prefer_blocking=False,
+                    num_models=1,
+                    estep="fused",
+                )
+                _eff_reject_chunk_size = None if _rej_cs >= n_samples else _rej_cs
         elif isinstance(_cfg_cs, int):
             _eff_chunk_size = _cfg_cs
             _eff_reject_chunk_size = _cfg_cs
