@@ -212,34 +212,89 @@ def test_pallas_estep_matches_fused_reference(
 
 
 @requires_pallas
-@pytest.mark.parametrize("n_samples", [100, 512])
-@pytest.mark.parametrize("return_ll_sum", [False, True])
-def test_pallas_estep_short_fallback_and_exact_tile_multiple(n_samples, return_ll_sum):
-    """Inputs shorter than tile_b fall back cleanly, and exact multiples need no tail."""
+@pytest.mark.parametrize("n_samples", [100, 256, 257, 432])
+@pytest.mark.parametrize("rho_mode", ["general", "laplace", "gaussian"])
+@pytest.mark.parametrize("use_sw", [False, True])
+def test_pallas_estep_remainder_shapes_match_fused(n_samples, rho_mode, use_sw):
+    """Remainder handling (<256, exact 256, +1, +176) matches fused_component_estep on CPU."""
     y, alpha, mu, beta, rho, sw = _make_ggd_inputs(
-        n_comp=3, n_mix=2, n_samples=n_samples, dtype=jnp.float64, use_sw=True
+        n_comp=3, n_mix=2, n_samples=n_samples, dtype=jnp.float64, rho_mode=rho_mode, use_sw=use_sw
     )
-    ref_stats, ref_g, ref_sll = fused_component_estep(y, alpha, mu, beta, rho, sw)
-    got_stats, got_g, got_sll = pallas_fused_component_estep(
-        y,
-        alpha,
-        mu,
-        beta,
-        rho,
-        sw,
-        tile_b=256,
-        return_ll_sum=return_ll_sum,
-        interpret=True,
+    ref_stats, ref_g, ref_sll = fused_component_estep(
+        y, alpha, mu, beta, rho, sw, rho_mode=rho_mode
     )
+    for return_ll_sum in (False, True):
+        got_stats, got_g, got_sll = pallas_fused_component_estep(
+            y,
+            alpha,
+            mu,
+            beta,
+            rho,
+            sw,
+            rho_mode=rho_mode,
+            tile_b=256,
+            return_ll_sum=return_ll_sum,
+            interpret=True,
+        )
+        np.testing.assert_allclose(np.asarray(got_g), np.asarray(ref_g), rtol=1e-12, atol=1e-12)
+        for got_s, ref_s in zip(got_stats, ref_stats, strict=True):
+            np.testing.assert_allclose(np.asarray(got_s), np.asarray(ref_s), rtol=1e-12, atol=1e-12)
+        if return_ll_sum:
+            ref_ll = jnp.sum(ref_sll, axis=0)
+            ref_sum = jnp.sum(ref_ll if sw is None else sw * ref_ll)
+            np.testing.assert_allclose(
+                np.asarray(got_sll), np.asarray(ref_sum), rtol=1e-12, atol=1e-12
+            )
+        else:
+            np.testing.assert_allclose(
+                np.asarray(got_sll), np.asarray(ref_sll), rtol=1e-12, atol=1e-12
+            )
 
-    np.testing.assert_allclose(np.asarray(got_g), np.asarray(ref_g), rtol=1e-12, atol=1e-12)
-    for got_s, ref_s in zip(got_stats, ref_stats, strict=True):
-        np.testing.assert_allclose(np.asarray(got_s), np.asarray(ref_s), rtol=1e-12, atol=1e-12)
-    if return_ll_sum:
-        ref_sum = jnp.sum(sw * jnp.sum(ref_sll, axis=0))
-        np.testing.assert_allclose(np.asarray(got_sll), np.asarray(ref_sum), rtol=1e-12, atol=1e-12)
-    else:
-        np.testing.assert_allclose(np.asarray(got_sll), np.asarray(ref_sll), rtol=1e-12, atol=1e-12)
+
+@pytest.mark.gpu
+@requires_pallas
+@pytest.mark.parametrize("n_samples", [100, 256, 257, 432])
+@pytest.mark.parametrize("rho_mode", ["general", "laplace", "gaussian"])
+@pytest.mark.parametrize("use_sw", [False, True])
+def test_gpu_pallas_remainder_shapes_match_fused(n_samples, rho_mode, use_sw):
+    """Compiled GPU kernel matches fused_component_estep across <256, 256, +1, and +176 shapes."""
+    if jax.default_backend() != "gpu":
+        pytest.skip("requires active JAX GPU backend")
+
+    y, alpha, mu, beta, rho, sw = _make_ggd_inputs(
+        n_comp=4, n_mix=3, n_samples=n_samples, dtype=jnp.float64, rho_mode=rho_mode, use_sw=use_sw
+    )
+    ref_stats, ref_g, ref_sll = fused_component_estep(
+        y, alpha, mu, beta, rho, sw, rho_mode=rho_mode
+    )
+    for return_ll_sum in (False, True):
+        got_stats, got_g, got_sll = jax.jit(
+            lambda y_, a_, m_, b_, r_, sw_, _ret=return_ll_sum: pallas_fused_component_estep(
+                y_,
+                a_,
+                m_,
+                b_,
+                r_,
+                sw_,
+                rho_mode=rho_mode,
+                tile_b=256,
+                return_ll_sum=_ret,
+                interpret=False,
+            )
+        )(y, alpha, mu, beta, rho, sw)
+        np.testing.assert_allclose(np.asarray(got_g), np.asarray(ref_g), rtol=1e-12, atol=1e-12)
+        for got_s, ref_s in zip(got_stats, ref_stats, strict=True):
+            np.testing.assert_allclose(np.asarray(got_s), np.asarray(ref_s), rtol=1e-12, atol=1e-12)
+        if return_ll_sum:
+            ref_ll = jnp.sum(ref_sll, axis=0)
+            ref_sum = jnp.sum(ref_ll if sw is None else sw * ref_ll)
+            np.testing.assert_allclose(
+                np.asarray(got_sll), np.asarray(ref_sum), rtol=1e-12, atol=1e-12
+            )
+        else:
+            np.testing.assert_allclose(
+                np.asarray(got_sll), np.asarray(ref_sll), rtol=1e-12, atol=1e-12
+            )
 
 
 @requires_pallas

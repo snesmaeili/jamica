@@ -233,9 +233,7 @@ def pallas_fused_component_estep(
             return stats7_fb, g_fb, _reduce_source_ll(sll_fb, sample_weight, ll_dtype)
         return stats7_fb, g_fb, sll_fb
 
-    y_full = y[:, :n_full]
-    sw_full = None if sample_weight is None else sample_weight[:n_full]
-    has_sw = sw_full is not None
+    has_sw = sample_weight is not None
     need_rho_in = rho_mode == "general" or compute_rho
 
     # Split parameter rows into static (n_comp,) vectors so every BlockSpec
@@ -421,10 +419,12 @@ def pallas_fused_component_estep(
 
         g_out[0, :] = g_acc
 
-    in_args: list[Any] = [y_full]
+    # Pass y and sample_weight unsliced; grid (n_comp, n_tiles) reads only the
+    # first n_tiles blocks, avoiding a full-array copy when n_samples % tile_b != 0.
+    in_args: list[Any] = [y]
     in_specs: list[Any] = [pl.BlockSpec((1, tile_b), lambda c, t: (c, t))]
     if has_sw:
-        in_args.append(sw_full)
+        in_args.append(sample_weight)
         in_specs.append(pl.BlockSpec((tile_b,), lambda c, t: (t,)))
     for grp in (mu_cols, beta_cols, rho_cols, lc_cols):
         for arr in grp:
@@ -435,12 +435,12 @@ def pallas_fused_component_estep(
         sll_shape = jax.ShapeDtypeStruct((n_comp, n_tiles), ll_dtype)
         sll_spec = pl.BlockSpec((1, 1), lambda c, t: (c, t))
     else:
-        sll_shape = jax.ShapeDtypeStruct((n_comp, n_full), dtype)
+        sll_shape = jax.ShapeDtypeStruct((n_comp, n_samples), dtype)
         sll_spec = pl.BlockSpec((1, tile_b), lambda c, t: (c, t))
 
     n_stat_groups = 4 + int(compute_rho) + 2 * int(compute_newton)
     out_shapes = [
-        jax.ShapeDtypeStruct((n_comp, n_full), dtype),
+        jax.ShapeDtypeStruct((n_comp, n_samples), dtype),
         sll_shape,
         *(jax.ShapeDtypeStruct((n_comp, n_tiles), dtype) for _ in range(n_stat_groups * n_mix)),
     ]
@@ -508,11 +508,11 @@ def pallas_fused_component_estep(
             log_coeff=log_coeff,
         )
         stats7 = tuple(a + b for a, b in zip(stats7_full, stats7_tail, strict=True))
-        g = jnp.concatenate([g_full, g_tail], axis=1)
+        g = jax.lax.dynamic_update_slice(g_full, g_tail, (0, n_full))
         if return_ll_sum:
             sll_out_val = sll_full + _reduce_source_ll(sll_tail, sw_tail, ll_dtype)
         else:
-            sll_out_val = jnp.concatenate([sll_full, sll_tail], axis=1)
+            sll_out_val = jax.lax.dynamic_update_slice(sll_full, sll_tail, (0, n_full))
         return stats7, g, sll_out_val
 
     return stats7_full, g_full, sll_full
