@@ -9,5 +9,8 @@ sample in `float32` (for per-sample model posteriors), whereas
 posteriors run in `float64` on `float32`-rounded data with chunks sized by the
 `float32` memory estimate. Near convergence, iteration-to-iteration `|dLL|` in
 `"mixed"` mode has a `float32` noise floor of roughly `1e-8` (vs `~5e-10` in
-`"float64"`), so `min_dll` values below `~1e-8` have no effect in `"mixed"`
-mode. The default `dtype="float64"` is unchanged.
+`"float64"`). With the default `min_dll=1e-9`, `"mixed"` fits therefore
+typically terminate via the `minlrate` stop (driven by `float32`-noise LL
+decreases halving the learning-rate ceiling until `lrate <= minlrate`; 82
+decreases under defaults) rather than through `min_dll`. The default
+`dtype="float64"` is unchanged.
