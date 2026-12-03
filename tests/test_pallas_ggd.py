@@ -57,14 +57,9 @@ def _make_ggd_inputs(
 
 
 @requires_pallas
-def test_cpu_fit_estep_auto_never_calls_pallas_kernel(monkeypatch, make_mixed_sources):
+def test_cpu_fit_estep_auto_never_calls_pallas_kernel(monkeypatch, make_mixed_sources, cpu_device):
     """Amica.fit with estep='auto' on CPU never dispatches to the GPU Pallas kernel."""
     from jamica import Amica, AmicaConfig, accumulators
-
-    try:
-        cpu_devs = jax.devices("cpu")
-    except RuntimeError:
-        pytest.skip("requires a reachable JAX CPU device")
 
     X = make_mixed_sources(n_comp=4, n_samples=600, seed=13)
     orig = accumulators.pallas_fused_component_estep
@@ -77,7 +72,7 @@ def test_cpu_fit_estep_auto_never_calls_pallas_kernel(monkeypatch, make_mixed_so
     monkeypatch.setattr(accumulators, "pallas_fused_component_estep", _spy)
     jax.clear_caches()
     try:
-        with jax.default_device(cpu_devs[0]):
+        with jax.default_device(cpu_device):
             Amica(
                 AmicaConfig(max_iter=3, do_newton=False, chunk_size=None, estep="auto"),
                 random_state=0,
@@ -90,14 +85,10 @@ def test_cpu_fit_estep_auto_never_calls_pallas_kernel(monkeypatch, make_mixed_so
 @requires_pallas
 @pytest.mark.parametrize("dtype", ["float64", "mixed"])
 @pytest.mark.parametrize("chunk_size", [None, 400])
-def test_estep_auto_and_fused_bit_identical_on_cpu(dtype, chunk_size):
+def test_estep_auto_and_fused_bit_identical_on_cpu(dtype, chunk_size, cpu_device):
     """On CPU, estep='auto' and estep='fused' produce bit-identical fits."""
     from jamica import Amica, AmicaConfig
 
-    try:
-        cpu_devs = jax.devices("cpu")
-    except RuntimeError:
-        pytest.skip("requires a reachable JAX CPU device")
     rng = np.random.default_rng(17)
     X = rng.standard_normal((4, 4)) @ rng.laplace(size=(4, 1000))
     cfg_auto = AmicaConfig(
@@ -118,7 +109,7 @@ def test_estep_auto_and_fused_bit_identical_on_cpu(dtype, chunk_size):
         use_min_dll=False,
         use_grad_norm=False,
     )
-    with jax.default_device(cpu_devs[0]):
+    with jax.default_device(cpu_device):
         res_auto = Amica(cfg_auto, random_state=0).fit(X)
         res_fused = Amica(cfg_fused, random_state=0).fit(X)
 
@@ -553,7 +544,7 @@ def test_gpu_pallas_compiled_fit_matches_xla(dtype):
 
 @pytest.mark.gpu
 @requires_pallas
-def test_gpu_estep_dispatch_policy(monkeypatch):
+def test_gpu_estep_dispatch_policy(monkeypatch, cpu_device):
     """Verify GPU kernel dispatch across estep values, multi-model, classic chunked, and CPU fit."""
     if jax.default_backend() != "gpu":
         pytest.skip("requires active JAX GPU backend")
@@ -609,28 +600,23 @@ def test_gpu_estep_dispatch_policy(monkeypatch):
         assert calls["count"] == 0
 
     # 5. A CPU-placed fit on a GPU host never calls or compiles the Triton kernel.
-    try:
-        cpu_devs = jax.devices("cpu")
-    except RuntimeError:
-        cpu_devs = []
-    if cpu_devs:
-        jax.clear_caches()
-        calls["count"] = 0
-        with jax.default_device(cpu_devs[0]):
-            Amica(
-                AmicaConfig(max_iter=3, do_newton=False, chunk_size=None, estep="auto"),
-                random_state=0,
-            ).fit(X)
-        assert calls["count"] == 0
-
-        jax.clear_caches()
-        calls["count"] = 0
-        X_cpu = jax.device_put(X, cpu_devs[0])
+    jax.clear_caches()
+    calls["count"] = 0
+    with jax.default_device(cpu_device):
         Amica(
             AmicaConfig(max_iter=3, do_newton=False, chunk_size=None, estep="auto"),
             random_state=0,
-        ).fit(X_cpu)
-        assert calls["count"] == 0
+        ).fit(X)
+    assert calls["count"] == 0
+
+    jax.clear_caches()
+    calls["count"] = 0
+    X_cpu = jax.device_put(X, cpu_device)
+    Amica(
+        AmicaConfig(max_iter=3, do_newton=False, chunk_size=None, estep="auto"),
+        random_state=0,
+    ).fit(X_cpu)
+    assert calls["count"] == 0
 
     # 6. Eligibility boundaries: num_mix_comps=8 uses the kernel, 9 does not.
     jax.clear_caches()

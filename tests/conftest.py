@@ -133,3 +133,19 @@ def active_backend():
         return jax.default_backend()
     except Exception:
         return "numpy"
+
+
+@pytest.fixture(scope="session")
+def cpu_device():
+    """Return the first reachable JAX CPU device, or skip if unavailable."""
+    from jamica.backend import HAS_JAX, jax
+
+    if not HAS_JAX:
+        pytest.skip("requires JAX backend")
+    try:
+        devs = jax.devices("cpu")
+    except RuntimeError:
+        devs = []
+    if not devs:
+        pytest.skip("requires a reachable JAX CPU device")
+    return devs[0]
