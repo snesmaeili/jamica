@@ -1,7 +1,13 @@
 Added opt-in mixed-precision mode (`AmicaConfig(dtype="mixed")`) that stores
 whitened data and evaluates per-chunk E-step GGD terms in `float32` while
-accumulating cross-block sufficient statistics, log-determinant offsets, M-step
-updates, Newton steps, and convergence tracking in `float64`. The default
-`dtype="float64"` is unchanged; `dtype="mixed"` lowers E-step memory footprint
-and speeds up E-step evaluation at the cost of `float32` E-step rounding while
-retaining `float64` accumulation and parameter state.
+accumulating per-sample log-likelihoods, weighted data sums, cross-block
+sufficient statistics, M-step updates, Newton steps, and convergence tracking
+in `float64`. For `num_models > 1`, each model's `log |det(W)|` is added per
+sample in `float32` (for per-sample model posteriors), whereas
+`log |det(sphere)|` (and `log |det(W)|` for `num_models == 1`) is added once in
+`float64`. Sample-rejection log-likelihood passes and post-fit multi-model
+posteriors run in `float64` on `float32`-rounded data with chunks sized by the
+`float32` memory estimate. Near convergence, iteration-to-iteration `|dLL|` in
+`"mixed"` mode has a `float32` noise floor of roughly `1e-8` (vs `~5e-10` in
+`"float64"`), so `min_dll` values below `~1e-8` have no effect in `"mixed"`
+mode. The default `dtype="float64"` is unchanged.

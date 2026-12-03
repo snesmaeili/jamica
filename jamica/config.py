@@ -20,10 +20,20 @@ class AmicaConfig:
         Number of Gaussian mixture components per source. Default is 3.
     dtype : str
         Data type to use for computation: ``"float32"``, ``"float64"``, or
-        ``"mixed"``. ``"mixed"`` evaluates the per-chunk E-step in ``float32``
-        while accumulating block sufficient statistics and running the M-step,
-        Newton updates, and convergence checks in ``float64``. Default is
-        ``"float64"``.
+        ``"mixed"``. ``"mixed"`` stores whitened data and evaluates per-chunk
+        E-step GGD terms in ``float32`` while accumulating per-sample
+        log-likelihoods, weighted data sums, cross-block sufficient statistics,
+        M-step updates, Newton steps, and convergence checks in ``float64``.
+        For ``num_models > 1``, each model's ``log |det(W)|`` is added per
+        sample in ``float32`` (needed for per-sample model posteriors), while
+        ``log |det(sphere)|`` (and ``log |det(W)|`` for ``num_models == 1``) is
+        added once in ``float64``. Sample-rejection log-likelihood passes and
+        post-fit multi-model posteriors run in ``float64`` on ``float32``-rounded
+        data with chunks sized by the ``float32`` memory estimate. Near
+        convergence, iteration-to-iteration ``|dLL|`` in ``"mixed"`` mode
+        carries ``float32`` noise of roughly ``1e-8`` (vs ``~5e-10`` in
+        ``"float64"``), so ``min_dll`` values below ``~1e-8`` have no effect in
+        ``"mixed"`` mode. Default is ``"float64"``.
     pcakeep : int, optional
         Number of PCA components to keep. If None, uses data rank.
     max_iter : int
