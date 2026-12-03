@@ -2348,6 +2348,7 @@ class Amica:
                 )
 
         iteration = 0
+        compiled_scan_keys: set[tuple[bool, bool]] = set()
         while iteration < self.config.max_iter:
             steps_before_boundary = (
                 _steps_until_scan_boundary(
@@ -2371,12 +2372,13 @@ class Amica:
                 in_newton_phase = bool(
                     newton_active(do_newton_static, iteration, self.config.newt_start)
                 )
-                # Isolate first-call XLA compilation to a single iteration at
-                # fit start and Newton-phase entry without compiling a second
-                # single-step graph.
-                is_phase_compile_iter = (iteration == 0) or (
-                    do_newton_static and (iteration + 1) == self.config.newt_start
-                )
+                # Isolate first-call XLA compilation to a single iteration whenever
+                # the compiled scan signature changes (fit start, Newton-phase entry,
+                # or first masked iteration after sample rejection activates
+                # sample_weight_jax) without compiling a separate single-step graph.
+                scan_compile_key = (in_newton_phase, sample_weight_jax is not None)
+                is_phase_compile_iter = scan_compile_key not in compiled_scan_keys
+                compiled_scan_keys.add(scan_compile_key)
                 n_steps_now = (
                     1 if is_phase_compile_iter else min(_scan_steps, steps_before_boundary)
                 )
@@ -2553,6 +2555,7 @@ class Amica:
                 in_newton_phase_single = bool(
                     newton_active(do_newton_static, iteration, self.config.newt_start)
                 )
+                compiled_scan_keys.add((in_newton_phase_single, sample_weight_jax is not None))
                 (
                     W_new,
                     A_new,

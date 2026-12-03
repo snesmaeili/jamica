@@ -469,3 +469,51 @@ def test_scan_reuses_two_compiled_graphs_across_tails_and_checkpoints(monkeypatc
         assert counts["body_traces"] == 2
     finally:
         jax.clear_caches()
+
+
+@requires_jax
+def test_scan_isolates_compile_step_after_first_rejection_round(monkeypatch):
+    """First masked iteration after rejection runs alone (n_steps=1) and matches single-step."""
+    X = _make_mixed_sources(n_comp=4, n_samples=1000, seed=43)
+    cfg = AmicaConfig(
+        max_iter=35,
+        dtype="float64",
+        chunk_size=400,
+        newt_start=25,
+        do_reject=True,
+        rejstart=5,
+        rejint=10,
+        numrej=2,
+        use_min_dll=False,
+        use_grad_norm=False,
+    )
+    orig_scan = solver._amica_scan_fused
+    calls: list[tuple[int, int, bool]] = []
+
+    def _recording_scan(*args, **kwargs):
+        # start_iter is positional arg 11; sample_weight and n_steps are keyword args.
+        calls.append((int(args[11]), int(kwargs["n_steps"]), kwargs["sample_weight"] is not None))
+        return orig_scan(*args, **kwargs)
+
+    monkeypatch.setattr(solver, "_amica_scan_fused", _recording_scan)
+    res_scan = Amica(cfg, random_state=0).fit(X)
+
+    monkeypatch.setattr(solver, "_amica_scan_fused", orig_scan)
+    monkeypatch.setattr(solver, "_SCAN_BLOCK_STEPS", 1)
+    res_single = Amica(cfg, random_state=0).fit(X)
+
+    assert res_scan.n_rejected_ > 0
+    _assert_bit_exact_results(res_scan, res_single)
+
+    by_start = {start: (steps, has_mask) for start, steps, has_mask in calls}
+    # Iter 0: fit start compile; Iter 4 (1-based 5): 1st rejection round;
+    # Iter 5: first masked iteration must run alone to isolate mask-graph compilation.
+    assert by_start[0] == (1, False)
+    assert by_start[4] == (1, False)
+    assert by_start[5] == (1, True)
+    # Subsequent masked iterations batch normally (including after the 2nd rejection round).
+    assert by_start[6][0] > 1 and by_start[6][1] is True
+    assert by_start[14] == (1, True)
+    assert by_start[15][0] > 1 and by_start[15][1] is True
+    # Iter 24 (1-based 25): Newton entry with active mask also runs alone.
+    assert by_start[24] == (1, True)
