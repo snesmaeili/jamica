@@ -429,3 +429,29 @@ def test_scan_newton_fallback_bit_exact_parity(monkeypatch):
     monkeypatch.setattr(solver, "_SCAN_BLOCK_STEPS", 1)
     res_single = Amica(cfg, random_state=0).fit(X)
     _assert_bit_exact_results(res_scan, res_single)
+
+
+@requires_jax
+def test_scan_reuses_two_compiled_graphs_across_tails_and_checkpoints(tmp_path):
+    """Dynamic n_steps reuses the pre-Newton and Newton scan graphs without compiling _step_fn."""
+    X = _make_mixed_sources(n_comp=4, n_samples=800, seed=41)
+    cfg = AmicaConfig(
+        max_iter=35,
+        dtype="float64",
+        chunk_size=400,
+        newt_start=15,
+        writestep=15,
+        outdir=tmp_path / "ckpt",
+        use_min_dll=False,
+        use_grad_norm=False,
+    )
+    solver._amica_step_fused.clear_cache()
+    solver._amica_scan_fused.clear_cache()
+    try:
+        res = Amica(cfg, random_state=0).fit(X)
+        assert res.n_iter == 35
+        assert solver._amica_step_fused._cache_size() == 0
+        assert solver._amica_scan_fused._cache_size() == 2
+    finally:
+        solver._amica_step_fused.clear_cache()
+        solver._amica_scan_fused.clear_cache()

@@ -39,6 +39,9 @@ if HAS_JAX:
 
 _PALLAS_MAX_MIX = 8
 _PALLAS_TILE_B = 256
+# Private module-level switch used to isolate scan vs Pallas GPU attribution
+# in benchmarks and GPU tests; enabled by default on supported GPUs.
+_ENABLE_PALLAS_ESTEP = True
 
 
 def can_use_pallas_estep(
@@ -53,7 +56,7 @@ def can_use_pallas_estep(
     activation tensor with at least ``tile_b`` samples, and ``1 <= n_mix <= 8``
     so the statically unrolled mixture loop stays register-resident.
     """
-    if not (HAS_JAX and HAS_PALLAS):
+    if not (_ENABLE_PALLAS_ESTEP and HAS_JAX and HAS_PALLAS):
         return False
     if n_mix < 1 or n_mix > _PALLAS_MAX_MIX:
         return False

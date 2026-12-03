@@ -741,9 +741,10 @@ def _scan_em_steps(
     state: tuple[jnp.ndarray, ...],
     sched_state: ScheduleState,
     start_iter: jnp.ndarray,
+    n_steps: jnp.ndarray,
     block_steps: int,
 ):
-    """Run ``block_steps`` EM iterations inside ``jax.lax.scan`` with early-stop guard."""
+    """Run up to ``n_steps <= block_steps`` EM iterations in ``jax.lax.scan``."""
     ll_hist_dtype = jnp.float64 if (HAS_JAX and jax.config.x64_enabled) else jnp.float32
     zero_ll = jnp.asarray(0.0, dtype=ll_hist_dtype)
     true_b = jnp.asarray(True, dtype=jnp.bool_)
@@ -791,7 +792,8 @@ def _scan_em_steps(
                 (zero_ll, true_b, false_b, false_b, false_b, sched.lrate),
             )
 
-        return jax.lax.cond(stopped, _do_noop, _do_step, None)
+        skip = stopped | (offset >= n_steps)
+        return jax.lax.cond(skip, _do_noop, _do_step, None)
 
     init_carry = (*state, sched_state, false_b)
     offsets = jnp.arange(block_steps, dtype=jnp.int32)
@@ -1071,6 +1073,7 @@ def _amica_scan_fused(
     data_sum_unweighted=None,
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
+    n_steps: jnp.ndarray | None = None,
     block_steps: int = _SCAN_BLOCK_STEPS,
 ):
     """Batched single-model fused EM block executed via ``jax.lax.scan``."""
@@ -1111,11 +1114,13 @@ def _amica_scan_fused(
             sched_cfg=sched_cfg,
         )
 
+    eff_steps = jnp.asarray(block_steps if n_steps is None else n_steps, dtype=jnp.int32)
     return _scan_em_steps(
         _step,
         (W, A, c, alpha, mu, beta, rho, gm),
         sched_state,
         start_iter,
+        eff_steps,
         block_steps,
     )
 
@@ -1347,6 +1352,7 @@ def _amica_scan_multimodel(
     estep_dtype=None,
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
+    n_steps: jnp.ndarray | None = None,
     block_steps: int = _SCAN_BLOCK_STEPS,
 ):
     """Batched multi-model EM block executed via ``jax.lax.scan``."""
@@ -1386,11 +1392,13 @@ def _amica_scan_multimodel(
             sched_cfg=sched_cfg,
         )
 
+    eff_steps = jnp.asarray(block_steps if n_steps is None else n_steps, dtype=jnp.int32)
     return _scan_em_steps(
         _step,
         (W, A, c, alpha, mu, beta, rho, gm),
         sched_state,
         start_iter,
+        eff_steps,
         block_steps,
     )
 
@@ -1539,9 +1547,14 @@ class AmicaResult:
     log_likelihood : np.ndarray, shape (n_accepted_iterations,)
         Log-likelihood for each numerically valid, accepted iteration.
     iteration_times : np.ndarray, shape (n_iter,)
-        Wall-clock time per iteration in seconds.
+        Wall-clock time per iteration in seconds. When JAX fused iterations
+        are batched inside ``jax.lax.scan``, iterations within a multi-step
+        block record the block's average time per executed iteration (while
+        iteration 0, phase-transition iterations, and rejection/checkpoint
+        boundary iterations remain single-iteration measurements).
     elapsed_times : np.ndarray, shape (n_iter,)
-        Cumulative wall-clock time in seconds.
+        Cumulative wall-clock time in seconds (linearly interpolated across
+        iterations within each ``jax.lax.scan`` block).
     n_iter : int
         Number of solver iterations attempted. This can exceed
         ``len(log_likelihood)`` when a guarded update encounters NaN or Inf.
@@ -2270,9 +2283,8 @@ class Amica:
 
         iteration = 0
         while iteration < self.config.max_iter:
-            if (
-                _scan_fn is not None
-                and _steps_until_scan_boundary(
+            steps_before_boundary = (
+                _steps_until_scan_boundary(
                     iteration,
                     self.config.max_iter,
                     do_newton=do_newton_static,
@@ -2285,11 +2297,22 @@ class Amica:
                     has_checkpoint=self.config.outdir is not None,
                     writestep=self.config.writestep,
                 )
-                >= _scan_steps
-            ):
+                if _scan_fn is not None
+                else 0
+            )
+            if _scan_fn is not None and steps_before_boundary >= 1:
                 block_start = time.perf_counter()
                 in_newton_phase = bool(
                     newton_active(do_newton_static, iteration, self.config.newt_start)
+                )
+                # Isolate first-call XLA compilation to a single iteration at
+                # fit start and Newton-phase entry without compiling a second
+                # single-step graph.
+                is_phase_compile_iter = (iteration == 0) or (
+                    do_newton_static and (iteration + 1) == self.config.newt_start
+                )
+                n_steps_now = (
+                    1 if is_phase_compile_iter else min(_scan_steps, steps_before_boundary)
                 )
                 (
                     W,
@@ -2330,6 +2353,7 @@ class Amica:
                     sample_weight=sample_weight_jax,
                     compute_newton=in_newton_phase,
                     sched_state=sched_state,
+                    n_steps=jnp.asarray(n_steps_now, dtype=jnp.int32),
                     block_steps=_scan_steps,
                 )
                 ll_h, is_good_h, newton_used_h, should_stop_h, ran_h, lrate_h = history
@@ -2459,58 +2483,112 @@ class Amica:
                         )
                     )
 
-            step_kwargs: dict[str, Any] = {
-                "sample_weight": sample_weight_jax,
-                "sched_state": sched_state,
-            }
-            if _supports_newton_skip:
-                step_kwargs["compute_newton"] = bool(
+            if _scan_fn is not None:
+                in_newton_phase_single = bool(
                     newton_active(do_newton_static, iteration, self.config.newt_start)
                 )
+                (
+                    W_new,
+                    A_new,
+                    c_new,
+                    alpha_new,
+                    mu_new,
+                    beta_new,
+                    rho_new,
+                    gm_new,
+                    new_sched_state,
+                    single_history,
+                ) = _scan_fn(
+                    W,
+                    A,
+                    c,
+                    alpha,
+                    mu,
+                    beta,
+                    rho,
+                    gm,
+                    data_white,
+                    log_det_sphere,
+                    self.config.newt_start,
+                    jnp.asarray(iteration, dtype=jnp.int32),
+                    self.config.invsigmin,
+                    self.config.invsigmax,
+                    self.config.minrho,
+                    self.config.maxrho,
+                    do_newton_static,
+                    update_c_static,
+                    do_sphere_static,
+                    doscaling_static,
+                    update_alpha_static,
+                    update_mu_static,
+                    update_beta_static,
+                    update_rho_static,
+                    sample_weight=sample_weight_jax,
+                    compute_newton=in_newton_phase_single,
+                    sched_state=sched_state,
+                    n_steps=jnp.asarray(1, dtype=jnp.int32),
+                    block_steps=_scan_steps,
+                )
+                ll_h_s, is_good_h_s, newton_used_h_s, should_stop_h_s, _ran_h_s, _lrate_h_s = (
+                    single_history
+                )
+                ll_curr = ll_h_s[0]
+                is_good = is_good_h_s[0]
+                newton_used = newton_used_h_s[0]
+                should_stop = should_stop_h_s[0]
+            else:
+                step_kwargs: dict[str, Any] = {
+                    "sample_weight": sample_weight_jax,
+                    "sched_state": sched_state,
+                }
+                if _supports_newton_skip:
+                    step_kwargs["compute_newton"] = bool(
+                        newton_active(do_newton_static, iteration, self.config.newt_start)
+                    )
 
-            (
-                W_new,
-                A_new,
-                c_new,
-                alpha_new,
-                mu_new,
-                beta_new,
-                rho_new,
-                gm_new,
-                ll_curr,
-                is_good,
-                newton_used,
-                new_sched_state,
-                should_stop,
-            ) = _step_fn(
-                W,
-                A,
-                c,
-                alpha,
-                mu,
-                beta,
-                rho,
-                gm,
-                data_white,
-                log_det_sphere,
-                # Config scalars
-                self.config.newt_start,
-                iteration,
-                self.config.invsigmin,
-                self.config.invsigmax,
-                self.config.minrho,
-                self.config.maxrho,
-                # Config flags (static)
-                do_newton_static,
-                update_c_static,
-                do_sphere_static,
-                doscaling_static,
-                update_alpha_static,
-                update_mu_static,
-                update_beta_static,
-                update_rho_static,
-                **step_kwargs,
-            )
+                (
+                    W_new,
+                    A_new,
+                    c_new,
+                    alpha_new,
+                    mu_new,
+                    beta_new,
+                    rho_new,
+                    gm_new,
+                    ll_curr,
+                    is_good,
+                    newton_used,
+                    new_sched_state,
+                    should_stop,
+                ) = _step_fn(
+                    W,
+                    A,
+                    c,
+                    alpha,
+                    mu,
+                    beta,
+                    rho,
+                    gm,
+                    data_white,
+                    log_det_sphere,
+                    # Config scalars
+                    self.config.newt_start,
+                    iteration,
+                    self.config.invsigmin,
+                    self.config.invsigmax,
+                    self.config.minrho,
+                    self.config.maxrho,
+                    # Config flags (static)
+                    do_newton_static,
+                    update_c_static,
+                    do_sphere_static,
+                    doscaling_static,
+                    update_alpha_static,
+                    update_mu_static,
+                    update_beta_static,
+                    update_rho_static,
+                    **step_kwargs,
+                )
 
             # Always accept the guarded state (on bad step or converged early
             # exit, inputs are returned unchanged; safe for donate_argnums).

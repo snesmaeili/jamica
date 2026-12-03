@@ -87,6 +87,10 @@ def test_can_use_pallas_estep_eligibility_gates(monkeypatch):
     monkeypatch.setattr(pallas_mod.jax, "default_backend", _boom)
     assert can_use_pallas_estep(y_ok, n_mix=3) is False
 
+    monkeypatch.setattr(pallas_mod, "_ENABLE_PALLAS_ESTEP", False)
+    assert can_use_pallas_estep(y_ok, n_mix=3) is False
+    monkeypatch.setattr(pallas_mod, "_ENABLE_PALLAS_ESTEP", True)
+
     monkeypatch.setattr(pallas_mod, "HAS_PALLAS", False)
     assert can_use_pallas_estep(y_ok, n_mix=3) is False
 
@@ -296,3 +300,145 @@ def test_canonical_ll_dtype_respects_disabled_x64():
         assert pallas_mod._canonical_ll_dtype(jnp.float32, None) == jnp.float32
     finally:
         pallas_mod.jax.config.update("jax_enable_x64", prev)
+
+
+@pytest.mark.gpu
+@requires_pallas
+@pytest.mark.parametrize("dtype", [jnp.float64, jnp.float32])
+@pytest.mark.parametrize("n_mix", [1, 3, 8])
+@pytest.mark.parametrize("use_sw", [False, True])
+@pytest.mark.parametrize("return_ll_sum", [False, True])
+def test_gpu_pallas_compiled_matches_fused_reference(dtype, n_mix, use_sw, return_ll_sum):
+    """Compiled Pallas/Triton kernel on GPU (interpret=False) matches fused_component_estep."""
+    if jax.default_backend() != "gpu":
+        pytest.skip("requires active JAX GPU backend")
+
+    y, alpha, mu, beta, rho, sw = _make_ggd_inputs(
+        n_comp=6, n_mix=n_mix, n_samples=600, dtype=dtype, use_sw=use_sw
+    )
+    ll_acc_dtype = jnp.float64 if (dtype == jnp.float32 and return_ll_sum) else None
+
+    ref_stats, ref_g, ref_sll = fused_component_estep(y, alpha, mu, beta, rho, sw)
+    got_stats, got_g, got_sll = jax.jit(
+        lambda y_, a_, m_, b_, r_, sw_: pallas_fused_component_estep(
+            y_,
+            a_,
+            m_,
+            b_,
+            r_,
+            sw_,
+            tile_b=256,
+            return_ll_sum=return_ll_sum,
+            ll_acc_dtype=ll_acc_dtype,
+            interpret=False,
+        )
+    )(y, alpha, mu, beta, rho, sw)
+
+    tol = 1e-12 if dtype == jnp.float64 else 1e-5
+    np.testing.assert_allclose(np.asarray(got_g), np.asarray(ref_g), rtol=tol, atol=tol)
+    for k, (got_s, ref_s) in enumerate(zip(got_stats, ref_stats, strict=True)):
+        np.testing.assert_allclose(
+            np.asarray(got_s), np.asarray(ref_s), rtol=tol, atol=tol, err_msg=f"stat {k}"
+        )
+    if return_ll_sum:
+        ref_ll = jnp.sum(ref_sll, axis=0)
+        if sw is not None:
+            ref_ll = sw * ref_ll
+        if ll_acc_dtype is not None:
+            ref_ll = ref_ll.astype(ll_acc_dtype)
+        ref_sum = jnp.sum(ref_ll)
+        np.testing.assert_allclose(np.asarray(got_sll), np.asarray(ref_sum), rtol=tol, atol=tol)
+    else:
+        np.testing.assert_allclose(np.asarray(got_sll), np.asarray(ref_sll), rtol=tol, atol=tol)
+
+
+@pytest.mark.gpu
+@requires_pallas
+@pytest.mark.parametrize("dtype_mode", ["float64", "mixed"])
+@pytest.mark.parametrize("block_size", [None, 512])
+@pytest.mark.parametrize("n_mix", [1, 3, 8])
+def test_gpu_pallas_compiled_accumulate_stats_matches_xla(
+    monkeypatch, dtype_mode, block_size, n_mix
+):
+    """Compiled GPU accumulate_stats matches XLA across block_size, n_mix, and precision."""
+    if jax.default_backend() != "gpu":
+        pytest.skip("requires active JAX GPU backend")
+
+    from jamica.accumulators import ChunkStats, accumulate_stats, compute_chunk_stats
+
+    rng = np.random.default_rng(101)
+    n_comp, n_samples = 6, 1200  # non-multiple of tile_b=256 and block_size=512
+    data = rng.standard_normal((n_comp, n_samples))
+    c = rng.standard_normal(n_comp) * 0.05
+    W = np.eye(n_comp) + 0.05 * rng.standard_normal((n_comp, n_comp))
+    alpha = rng.dirichlet(np.ones(n_mix), size=n_comp).T
+    mu = rng.uniform(-0.5, 0.5, (n_mix, n_comp))
+    beta = rng.uniform(0.5, 2.0, (n_mix, n_comp))
+    rho = rng.uniform(1.0, 2.0, (n_mix, n_comp))
+
+    estep_dtype = jnp.float32 if dtype_mode == "mixed" else None
+    data_in = jnp.asarray(data, dtype=jnp.float32 if dtype_mode == "mixed" else jnp.float64)
+    args = (
+        data_in,
+        jnp.asarray(c, dtype=jnp.float64),
+        jnp.asarray(W, dtype=jnp.float64),
+        jnp.asarray(alpha, dtype=jnp.float64),
+        jnp.asarray(mu, dtype=jnp.float64),
+        jnp.asarray(beta, dtype=jnp.float64),
+        jnp.asarray(rho, dtype=jnp.float64),
+        0.25,
+    )
+
+    compute_chunk_stats.clear_cache()
+    monkeypatch.setattr(pallas_mod, "_ENABLE_PALLAS_ESTEP", False)
+    ref = accumulate_stats(*args, None, block_size, estep_dtype=estep_dtype)
+
+    compute_chunk_stats.clear_cache()
+    monkeypatch.setattr(pallas_mod, "_ENABLE_PALLAS_ESTEP", True)
+    got = accumulate_stats(*args, None, block_size, estep_dtype=estep_dtype)
+    compute_chunk_stats.clear_cache()
+
+    tol = 1e-12 if dtype_mode == "float64" else 1e-5
+    for field in ChunkStats._fields:
+        np.testing.assert_allclose(
+            np.asarray(getattr(got, field)),
+            np.asarray(getattr(ref, field)),
+            rtol=tol,
+            atol=tol,
+            err_msg=f"GPU ChunkStats.{field} mismatch",
+        )
+
+
+@pytest.mark.gpu
+@requires_pallas
+@pytest.mark.parametrize("dtype", ["float64", "mixed"])
+def test_gpu_pallas_compiled_fit_matches_xla(monkeypatch, dtype):
+    """End-to-end Amica.fit using the compiled GPU Pallas kernel matches the XLA E-step."""
+    if jax.default_backend() != "gpu":
+        pytest.skip("requires active JAX GPU backend")
+
+    from jamica import Amica, AmicaConfig
+    from jamica.accumulators import compute_chunk_stats
+    from jamica.solver import _amica_scan_fused
+
+    rng = np.random.default_rng(3)
+    X = rng.standard_normal((6, 6)) @ rng.laplace(size=(6, 5000))
+    cfg = AmicaConfig(max_iter=30, newt_start=15, dtype=dtype, chunk_size=None)
+
+    compute_chunk_stats.clear_cache()
+    _amica_scan_fused.clear_cache()
+    monkeypatch.setattr(pallas_mod, "_ENABLE_PALLAS_ESTEP", False)
+    res_xla = Amica(cfg, random_state=0).fit(X)
+
+    compute_chunk_stats.clear_cache()
+    _amica_scan_fused.clear_cache()
+    monkeypatch.setattr(pallas_mod, "_ENABLE_PALLAS_ESTEP", True)
+    res_pl = Amica(cfg, random_state=0).fit(X)
+    compute_chunk_stats.clear_cache()
+    _amica_scan_fused.clear_cache()
+
+    tol = 1e-11 if dtype == "float64" else 1e-5
+    np.testing.assert_allclose(res_pl.log_likelihood, res_xla.log_likelihood, rtol=tol, atol=tol)
+    np.testing.assert_allclose(
+        res_pl.unmixing_matrix_white_, res_xla.unmixing_matrix_white_, rtol=tol, atol=tol
+    )
