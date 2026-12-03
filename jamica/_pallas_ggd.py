@@ -25,7 +25,9 @@ from ._ggd import _validate_rho_mode, fused_component_estep, ggd_log_coeff
 from .backend import HAS_JAX, jax, jnp
 
 pl: Any = None
+pltriton: Any = None
 HAS_PALLAS = False
+HAS_PALLAS_TRITON = False
 
 if HAS_JAX:
     try:
@@ -36,6 +38,18 @@ if HAS_JAX:
     except Exception:  # pragma: no cover
         pl = None
         HAS_PALLAS = False
+
+    if HAS_PALLAS:
+        try:
+            import jaxlib.triton as _jaxlib_triton  # noqa: F401
+            from jax.experimental.pallas import triton as _pltriton
+
+            _pltriton.CompilerParams()
+            pltriton = _pltriton
+            HAS_PALLAS_TRITON = True
+        except Exception:  # pragma: no cover
+            pltriton = None
+            HAS_PALLAS_TRITON = False
 
 _PALLAS_MAX_MIX = 8
 _PALLAS_TILE_B = 256
@@ -52,11 +66,12 @@ def can_use_pallas_estep(
 ) -> bool:
     """Return whether the register-resident Pallas GPU kernel is eligible.
 
-    Requires JAX with Pallas support, an active ``"gpu"`` backend, a 2D source
-    activation tensor with at least ``tile_b`` samples, and ``1 <= n_mix <= 8``
-    so the statically unrolled mixture loop stays register-resident.
+    Requires JAX with Pallas/Triton support, an active ``"gpu"`` backend, a 2D
+    source activation tensor with at least ``tile_b`` samples, and
+    ``1 <= n_mix <= 8`` so the statically unrolled mixture loop stays
+    register-resident.
     """
-    if not (_ENABLE_PALLAS_ESTEP and HAS_JAX and HAS_PALLAS):
+    if not (_ENABLE_PALLAS_ESTEP and HAS_JAX and HAS_PALLAS and HAS_PALLAS_TRITON):
         return False
     if n_mix < 1 or n_mix > _PALLAS_MAX_MIX:
         return False
@@ -409,12 +424,16 @@ def pallas_fused_component_estep(
         *(pl.BlockSpec((1, 1), lambda c, t: (c, t)) for _ in range(n_stat_groups * n_mix)),
     ]
 
+    compiler_params = (
+        pltriton.CompilerParams() if (not interpret and pltriton is not None) else None
+    )
     outs = pl.pallas_call(
         _kernel,
         grid=(n_comp, n_tiles),
         in_specs=in_specs,
         out_shape=out_shapes,
         out_specs=out_specs,
+        compiler_params=compiler_params,
         interpret=interpret,
     )(*in_args)
 

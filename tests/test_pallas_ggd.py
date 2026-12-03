@@ -91,6 +91,10 @@ def test_can_use_pallas_estep_eligibility_gates(monkeypatch):
     assert can_use_pallas_estep(y_ok, n_mix=3) is False
     monkeypatch.setattr(pallas_mod, "_ENABLE_PALLAS_ESTEP", True)
 
+    monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", False)
+    assert can_use_pallas_estep(y_ok, n_mix=3) is False
+    monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", True)
+
     monkeypatch.setattr(pallas_mod, "HAS_PALLAS", False)
     assert can_use_pallas_estep(y_ok, n_mix=3) is False
 
