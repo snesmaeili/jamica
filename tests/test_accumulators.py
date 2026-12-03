@@ -608,7 +608,7 @@ def test_mixed_estep_matmuls_preserve_ieee_float32_precision():
 
 
 @pytest.mark.gpu
-def test_gpu_mixed_precision_fit_matches_float64_without_tf32_early_stop():
+def test_gpu_mixed_fit_avoids_tf32_early_minlrate_stop():
     """GPU mixed-mode fit avoids premature TF32 minlrate stop and LL drop.
 
     Reproduces the 6 x 5,000 seed-100 +-2^-24 shifted toy case from H100 job

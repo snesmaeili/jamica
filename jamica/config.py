@@ -34,20 +34,11 @@ class AmicaConfig:
         stop via ``minlrate`` on some data (LL decreases halve the
         learning-rate ceiling every ``max_decs`` decreases until
         ``lrate <= minlrate``; ``3 * 27 + 1 = 82`` decreases under defaults)
-        rather than through ``min_dll``. On ``ds004505`` sub-01 (1,000
-        iterations), full ``float32`` precision (CPU job 8260983; GPU job
-        8348495 with ``jax_default_matmul_precision="highest"``) ran all
-        1,000 iterations with 8--9 LL decreases, matching ``float64`` (8
-        decreases), whereas GPU TF32 (job 8348495) stopped at 410--433
-        iterations with final LL about ``6e-3`` below ``float64``. On a toy
-        ``6 x 5,000`` dataset (job 8348495), full ``float32`` precision still
-        stopped via ``minlrate`` after 82 LL decreases at 903--939 iterations,
-        while GPU TF32 stopped at 293--1,015 iterations with final LL
-        ``0.0009``--``0.0011`` lower across all 4 cases. TF32 on GPU thus
-        triggered the ``minlrate`` stop much earlier and lowered the final LL;
-        this release removes the TF32 effect by requesting
-        ``jax.lax.Precision.HIGHEST`` on mixed-mode GPU E-step matrix
-        multiplications. Default is ``"float64"``.
+        rather than through ``min_dll``. On GPU, default TF32 matrix
+        multiplication triggered that ``minlrate`` stop much earlier and
+        lowered the final LL; ``"mixed"`` mode requests full IEEE ``float32``
+        precision (``jax.lax.Precision.HIGHEST``) on GPU E-step matrix
+        multiplications to avoid TF32 truncation. Default is ``"float64"``.
     pcakeep : int, optional
         Number of PCA components to keep. If None, uses data rank.
     max_iter : int
