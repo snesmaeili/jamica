@@ -257,6 +257,10 @@ def compute_chunk_stats(
         E-step implementation selector. ``"auto"`` allows dispatching to the
         GPU kernel when ``data_chunk`` resides on a GPU and is eligible;
         ``"fused"`` (or ``"classic"``) always uses the XLA fused E-step.
+        When traced inside a caller's own ``jax.jit``, the device check sees
+        only a tracer and falls back to the default device; pass
+        ``estep="fused"`` or set ``jax.default_device`` explicitly to control
+        dispatch.
 
     Returns
     -------
@@ -470,6 +474,10 @@ def accumulate_stats(
         ``log_det_W + log_det_sphere`` offset is added once in ``W.dtype``.
     estep : {"auto", "fused", "classic"}, default="auto"
         E-step implementation selector forwarded to :func:`compute_chunk_stats`.
+        When traced inside a caller's own ``jax.jit``, the device check sees
+        only a tracer and falls back to the default device; pass
+        ``estep="fused"`` or set ``jax.default_device`` explicitly to control
+        dispatch.
 
     Returns
     -------
