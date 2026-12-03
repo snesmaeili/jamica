@@ -89,6 +89,28 @@ def laplacian_mix(rng):
 
 
 @pytest.fixture(scope="session")
+def make_mixed_sources():
+    """Factory for seeded mixed sub-/super-Gaussian sources (Laplace, uniform, Student t)."""
+
+    def _make(n_comp: int = 4, n_samples: int = 1200, seed: int = 7) -> np.ndarray:
+        rng = np.random.default_rng(seed)
+        S = np.zeros((n_comp, n_samples), dtype=np.float64)
+        for i in range(n_comp):
+            if i % 3 == 0:
+                S[i] = rng.laplace(0.0, 1.0, n_samples)
+            elif i % 3 == 1:
+                S[i] = rng.uniform(-np.sqrt(3.0), np.sqrt(3.0), n_samples)
+            else:
+                S[i] = rng.standard_t(df=4, size=n_samples)
+        S /= np.std(S, axis=1, keepdims=True)
+        A = rng.standard_normal((n_comp, n_comp))
+        A /= np.linalg.norm(A, axis=0, keepdims=True)
+        return A @ S
+
+    return _make
+
+
+@pytest.fixture(scope="session")
 def synthetic_raw(rng):
     """8-channel 2000-sample MNE RawArray (skips if MNE not installed)."""
     try:
