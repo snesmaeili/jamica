@@ -454,6 +454,37 @@ def test_weighted_data_sum_jax_compiled_temp_memory_bounded(block_size):
     )
 
 
+def test_weighted_data_sum_preserves_caller_chunk_size_when_chunked():
+    """Caller-supplied block_size < n_samples is preserved even when larger than 4,096."""
+    from jamica.accumulators import _WEIGHTED_DATA_SUM_BLOCK, _weighted_data_sum
+    from jamica.backend import HAS_JAX, jax, jnp
+
+    if not HAS_JAX:
+        pytest.skip("reads XLA compiled memory analysis, which only the JAX backend has")
+
+    n_comp, n_samples = 32, 65_536
+    caller_block = _WEIGHTED_DATA_SUM_BLOCK * 4  # 16,384 (< n_samples)
+    x = jnp.zeros((n_comp, n_samples), dtype=jnp.float32)
+    w = jnp.ones((n_samples,), dtype=jnp.float32)
+
+    temp_unblocked = (
+        jax.jit(lambda a, b: _weighted_data_sum(a, b, None, jnp.float64))
+        .lower(x, w)
+        .compile()
+        .memory_analysis()
+        .temp_size_in_bytes
+    )
+    temp_caller = (
+        jax.jit(lambda a, b: _weighted_data_sum(a, b, caller_block, jnp.float64))
+        .lower(x, w)
+        .compile()
+        .memory_analysis()
+        .temp_size_in_bytes
+    )
+    # Caller's 16,384-sample block is 4x larger than the 4,096 unblocked cap.
+    assert temp_caller > 2 * temp_unblocked
+
+
 def test_weighted_data_sum_numpy_memory_bounded():
     """On NumPy, unblocked _weighted_data_sum avoids a full-size float64 copy."""
     import tracemalloc

@@ -276,16 +276,16 @@ def _weighted_data_sum(
 ) -> jnp.ndarray:
     """Sum ``sample_weight[t] * data_white[:, t]`` in ``out_dtype``, blocked over time.
 
-    Caps the block size at ``_WEIGHTED_DATA_SUM_BLOCK`` when ``block_size`` is
-    ``None`` or larger than that limit, keeping the per-block ``out_dtype``
-    cast bounded even for unblocked mixed-precision fits.
+    When unblocked (``block_size is None`` or ``block_size >= n_samples``),
+    falls back to an internal block size of ``_WEIGHTED_DATA_SUM_BLOCK`` so
+    casting to ``out_dtype`` avoids a transient full-recording copy; explicit
+    chunk sizes smaller than ``n_samples`` are preserved as-is.
     """
     n_comp, n_samples = data_white.shape
-    eff_block = (
-        _WEIGHTED_DATA_SUM_BLOCK
-        if block_size is None
-        else min(block_size, _WEIGHTED_DATA_SUM_BLOCK)
-    )
+    if block_size is None or block_size >= n_samples:
+        eff_block = _WEIGHTED_DATA_SUM_BLOCK
+    else:
+        eff_block = block_size
     if eff_block >= n_samples:
         return jnp.dot(data_white.astype(out_dtype), sample_weight.astype(out_dtype))
 
