@@ -1204,8 +1204,10 @@ def test_checkpoint_resume_bit_exact(tmp_path):
         AmicaConfig(max_iter=50, outdir=ckpt, writestep=50, **shared), random_state=42
     ).fit(data)
 
-    # Resume from checkpoint for 50 more iters
+    # Resume from checkpoint for 50 more iters (supply A to avoid pinv(W)
+    # round-trip drift on near-Laplacian components).
     init_params = {
+        "A": res_50.mixing_matrix_white_,
         "alpha": res_50.alpha_,
         "mu": res_50.mu_,
         "sbeta": res_50.sbeta_,
@@ -1218,15 +1220,39 @@ def test_checkpoint_resume_bit_exact(tmp_path):
     )
     W_50_50 = res_resumed.unmixing_matrix_white_
 
-    # JAX JIT or OS-level BLAS (macOS Accelerate) may reorder FP ops
-    # causing small differences. atol=1e-6 is tight enough to catch
-    # algorithmic bugs without failing due to cross-platform math.
+    # With "A" supplied, the resumed fit matches exactly (measured 0.0 on
+    # JAX CPU and NumPy on macOS); atol=1e-6 is a safety margin.
     np.testing.assert_allclose(
         W_100,
         W_50_50,
         atol=1e-6,
         err_msg="50+50 checkpoint resume diverged from single 100-iter run",
     )
+
+
+def test_init_params_A_requires_init_weights(tiny_data):
+    """Passing init_params['A'] without init_weights raises ValueError."""
+    from jamica import Amica, AmicaConfig
+
+    n_ch = tiny_data.shape[0]
+    with pytest.raises(ValueError, match="requires init_weights"):
+        Amica(AmicaConfig(max_iter=1, do_newton=False), random_state=0).fit(
+            tiny_data,
+            init_params={"A": np.eye(n_ch, dtype=np.float64)},
+        )
+
+
+def test_init_params_A_rejects_wrong_shape(tiny_data):
+    """Passing init_params['A'] with wrong shape raises ValueError."""
+    from jamica import Amica, AmicaConfig
+
+    n_ch = tiny_data.shape[0]
+    with pytest.raises(ValueError, match=rf"must have shape \({n_ch}, {n_ch}\)"):
+        Amica(AmicaConfig(max_iter=1, do_newton=False), random_state=0).fit(
+            tiny_data,
+            init_weights=np.eye(n_ch, dtype=np.float64),
+            init_params={"A": np.eye(n_ch + 1, dtype=np.float64)},
+        )
 
 
 def test_solver_init_paths(tiny_data):
