@@ -2246,6 +2246,7 @@ class Amica:
         # budget against VRAM (GPU) or system RAM (CPU).
         _cfg_cs = self.config.chunk_size
         _eff_chunk_size: int | None
+        _eff_reject_chunk_size: int | None
         if _cfg_cs == "auto":
             _chunk_dtype = np.dtype(
                 np.float32 if self.config.dtype in ("float32", "mixed") else np.float64
@@ -2266,10 +2267,34 @@ class Amica:
                 _eff_chunk_size = None  # everything fits — full batch
             else:
                 logger.info("Auto chunk_size: %d samples", _eff_chunk_size)
+
+            # Sample-rejection log-likelihood passes always run the XLA path
+            # (never the Pallas kernel) in state dtype (float64 for float64 and
+            # mixed, float32 for float32). Size single-model rejection passes
+            # against the XLA footprint so a Pallas-sized full-batch E-step
+            # cannot OOM during rejection.
+            _eff_reject_chunk_size = _eff_chunk_size
+            if self.config.do_reject and self.config.num_models == 1:
+                _reject_dtype = np.dtype(
+                    np.float32 if self.config.dtype == "float32" else np.float64
+                )
+                if self.config.estep == "auto" or _reject_dtype != _chunk_dtype:
+                    _rej_cs = _choose_chunk_size(
+                        n_samples,
+                        n_components,
+                        self.config.num_mix_comps,
+                        dtype=_reject_dtype,
+                        prefer_blocking=(self.config.estep != "classic"),
+                        num_models=1,
+                        estep="fused",
+                    )
+                    _eff_reject_chunk_size = None if _rej_cs >= n_samples else _rej_cs
         elif isinstance(_cfg_cs, int):
             _eff_chunk_size = _cfg_cs
+            _eff_reject_chunk_size = _cfg_cs
         else:
             _eff_chunk_size = None  # None = full batch
+            _eff_reject_chunk_size = None
         # Recorded so a caller can tell what actually ran: "auto" resolving to
         # full batch and an explicit full batch are very different memory
         # profiles, and nothing else distinguishes them after the fact.
@@ -2577,7 +2602,7 @@ class Amica:
                             beta,
                             rho,
                             log_det_sphere,
-                            chunk_size=_eff_chunk_size,
+                            chunk_size=_eff_reject_chunk_size,
                         )
                     )
                 else:

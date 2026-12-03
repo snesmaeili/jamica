@@ -647,181 +647,6 @@ def test_gpu_estep_dispatch_policy(monkeypatch, cpu_device):
     jax.clear_caches()
 
 
-def test_auto_chunk_size_gpu_pallas_footprint_and_fallbacks(monkeypatch):
-    """Auto chunk sizing uses the register-resident footprint only when Pallas is eligible."""
-    import jamica.solver as solver_mod
-
-    cap_4gib = 4 * 1024**3
-    # Simulate a 40 GiB GPU (0.25 * 40 GiB = 10 GiB, capped at 4 GiB hot buffers).
-    monkeypatch.setattr(solver_mod, "_gpu_memory_budget_bytes", lambda frac: 40.0 * 1024**3 * frac)
-
-    n_comp_64, n_samp_64, n_mix = 64, 785_328, 3
-    xla_bps_64 = (1 + 2 * n_comp_64 + 11 * n_comp_64 * n_mix) * 8
-    xla_chunk_64 = cap_4gib // xla_bps_64  # 239,567
-
-    # Without JAX (NumPy backend), GPU Pallas sizing must never engage.
-    if not HAS_JAX:
-        assert (
-            solver_mod._choose_chunk_size(
-                n_samp_64,
-                n_comp_64,
-                n_mix,
-                dtype=np.float64,
-                device="gpu",
-                num_models=1,
-                estep="auto",
-            )
-            == xla_chunk_64
-        )
-
-    # Enable Pallas/Triton flags on all platforms (including Windows CPU runners).
-    monkeypatch.setattr(pallas_mod, "HAS_JAX", True)
-    monkeypatch.setattr(pallas_mod, "HAS_PALLAS", True)
-    monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", True)
-
-    # 1. 64ch x 785k float64 on GPU with eligible Pallas fits full-batch cleanly.
-    cs_pallas = solver_mod._choose_chunk_size(
-        n_samp_64,
-        n_comp_64,
-        n_mix,
-        dtype=np.float64,
-        device="gpu",
-        num_models=1,
-        estep="auto",
-    )
-    assert cs_pallas == n_samp_64
-
-    # 2. Truly large recordings (128ch x 5M float64) still chunk safely under the 4 GiB cap.
-    n_comp_128, n_samp_5m = 128, 5_000_000
-    pallas_bps_128 = (1 + solver_mod._PALLAS_GPU_BUFFER_MULT * n_comp_128) * 8
-    cs_huge = solver_mod._choose_chunk_size(
-        n_samp_5m,
-        n_comp_128,
-        n_mix,
-        dtype=np.float64,
-        device="gpu",
-        num_models=1,
-        estep="auto",
-    )
-    assert cs_huge == cap_4gib // pallas_bps_128
-    assert 1 <= cs_huge < n_samp_5m
-
-    # 3. Non-Pallas GPU paths keep the exact XLA formula unchanged.
-    for estep_mode in ("fused", "classic"):
-        assert (
-            solver_mod._choose_chunk_size(
-                n_samp_64,
-                n_comp_64,
-                n_mix,
-                dtype=np.float64,
-                device="gpu",
-                num_models=1,
-                estep=estep_mode,
-            )
-            == xla_chunk_64
-        )
-
-    # Multi-model scales XLA cost by num_models and never uses Pallas sizing.
-    xla_bps_mm = (1 + 2 * n_comp_64 + 11 * n_comp_64 * (n_mix * 2)) * 8
-    assert (
-        solver_mod._choose_chunk_size(
-            n_samp_64,
-            n_comp_64,
-            n_mix,
-            dtype=np.float64,
-            device="gpu",
-            num_models=2,
-            estep="auto",
-        )
-        == cap_4gib // xla_bps_mm
-    )
-
-    # Mixture boundary: n_mix=8 uses Pallas sizing, n_mix=9 falls back to XLA.
-    assert (
-        solver_mod._choose_chunk_size(
-            n_samp_64,
-            n_comp_64,
-            8,
-            dtype=np.float64,
-            device="gpu",
-            num_models=1,
-            estep="auto",
-        )
-        == n_samp_64
-    )
-    xla_bps_9 = (1 + 2 * n_comp_64 + 11 * n_comp_64 * 9) * 8
-    assert (
-        solver_mod._choose_chunk_size(
-            n_samp_64,
-            n_comp_64,
-            9,
-            dtype=np.float64,
-            device="gpu",
-            num_models=1,
-            estep="auto",
-        )
-        == cap_4gib // xla_bps_9
-    )
-
-    # CPU keeps XLA formula (and cache blocking when prefer_blocking=True).
-    cs_cpu = solver_mod._choose_chunk_size(
-        n_samp_64,
-        n_comp_64,
-        n_mix,
-        dtype=np.float64,
-        device="cpu",
-        prefer_blocking=True,
-        num_models=1,
-        estep="auto",
-    )
-    assert cs_cpu <= solver_mod._CPU_TARGET_BLOCK
-
-    # Short recording (< _PALLAS_TILE_B) and tiny budget (< _PALLAS_TILE_B samples)
-    # fall back to the XLA footprint because runtime dispatch falls back to XLA.
-    tiny_budget = 200_000  # fits ~77 samples under Pallas (< 256), ~11 samples under XLA
-    monkeypatch.setattr(solver_mod, "_gpu_memory_budget_bytes", lambda _frac: float(tiny_budget))
-    assert (
-        solver_mod._choose_chunk_size(
-            n_samp_64,
-            n_comp_64,
-            n_mix,
-            dtype=np.float64,
-            device="gpu",
-            num_models=1,
-            estep="auto",
-        )
-        == tiny_budget // xla_bps_64
-    )
-    assert (
-        solver_mod._choose_chunk_size(
-            pallas_mod._PALLAS_TILE_B - 1,
-            n_comp_64,
-            n_mix,
-            dtype=np.float64,
-            device="gpu",
-            num_models=1,
-            estep="auto",
-        )
-        == tiny_budget // xla_bps_64
-    )
-
-    # Without Triton support (e.g. Windows), GPU auto-chunking keeps the XLA formula.
-    monkeypatch.setattr(solver_mod, "_gpu_memory_budget_bytes", lambda frac: 40.0 * 1024**3 * frac)
-    monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", False)
-    assert (
-        solver_mod._choose_chunk_size(
-            n_samp_64,
-            n_comp_64,
-            n_mix,
-            dtype=np.float64,
-            device="gpu",
-            num_models=1,
-            estep="auto",
-        )
-        == xla_chunk_64
-    )
-
-
 def test_fit_auto_chunk_size_gpu_pallas_contract(monkeypatch, make_mixed_sources):
     """Amica.fit with chunk_size='auto' resolves full-batch vs chunked per Pallas eligibility."""
     import jamica.solver as solver_mod
@@ -852,13 +677,16 @@ def test_fit_auto_chunk_size_gpu_pallas_contract(monkeypatch, make_mixed_sources
     monkeypatch.setattr(pallas_mod, "HAS_PALLAS", True)
     monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", True)
 
-    # Eligible single-model fit selects full-batch (None).
-    m_auto = Amica(
-        AmicaConfig(max_iter=2, do_newton=False, chunk_size="auto", estep="auto"),
-        random_state=0,
-    )
-    m_auto.fit(X)
-    assert m_auto.effective_chunk_size_ is None
+    # Eligible single-model fits (n_mix=3 and upper boundary n_mix=8) select full-batch (None).
+    for n_mix in (3, 8):
+        m_auto = Amica(
+            AmicaConfig(
+                num_mix_comps=n_mix, max_iter=2, do_newton=False, chunk_size="auto", estep="auto"
+            ),
+            random_state=0,
+        )
+        m_auto.fit(X)
+        assert m_auto.effective_chunk_size_ is None
 
     # estep="fused" and estep="classic" keep the XLA chunk size.
     for estep_mode in ("fused", "classic"):
@@ -886,7 +714,7 @@ def test_fit_auto_chunk_size_gpu_pallas_contract(monkeypatch, make_mixed_sources
     xla_bps_9 = (1 + 2 * n_comp + 11 * n_comp * 9) * 8
     assert m_mix9.effective_chunk_size_ == budget_bytes // xla_bps_9
 
-    # Without Triton support, estep="auto" falls back to the XLA chunk size.
+    # Without Triton support (e.g. Windows), estep="auto" falls back to the XLA chunk size.
     monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", False)
     m_no_triton = Amica(
         AmicaConfig(max_iter=2, do_newton=False, chunk_size="auto", estep="auto"),
@@ -896,24 +724,238 @@ def test_fit_auto_chunk_size_gpu_pallas_contract(monkeypatch, make_mixed_sources
     assert m_no_triton.effective_chunk_size_ == xla_chunk_3
 
 
+def test_fit_auto_chunk_size_gpu_pallas_chunking_and_tile_fallbacks(
+    monkeypatch, make_mixed_sources
+):
+    """Long recordings still chunk under Pallas; sub-tile budgets and shapes fall back to XLA."""
+    import jamica.solver as solver_mod
+    from jamica import Amica, AmicaConfig
+
+    n_comp, n_samples_long = 8, 2000
+    X_long = make_mixed_sources(n_comp=n_comp, n_samples=n_samples_long, seed=23)
+
+    pallas_bps = (1 + solver_mod._PALLAS_GPU_BUFFER_MULT * n_comp) * 8
+    xla_bps_3 = (1 + 2 * n_comp + 11 * n_comp * 3) * 8
+
+    monkeypatch.setattr(solver_mod, "_active_device_is_gpu", lambda: True)
+    if HAS_JAX:
+        monkeypatch.setattr(pallas_mod, "HAS_PALLAS", True)
+        monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", True)
+
+    # 1. Recording exceeding the Pallas hot-buffer budget still chunks cleanly into
+    #    blocks >= _PALLAS_TILE_B while staying strictly larger than XLA's chunk.
+    budget_chunked = 500 * pallas_bps  # 500 samples under Pallas, 72 under XLA
+    monkeypatch.setattr(solver_mod, "_gpu_memory_budget_bytes", lambda _frac: float(budget_chunked))
+
+    m_pallas = Amica(
+        AmicaConfig(max_iter=2, do_newton=False, chunk_size="auto", estep="auto"),
+        random_state=0,
+    )
+    m_pallas.fit(X_long)
+
+    m_xla = Amica(
+        AmicaConfig(max_iter=2, do_newton=False, chunk_size="auto", estep="fused"),
+        random_state=0,
+    )
+    m_xla.fit(X_long)
+
+    expected_xla_chunk = budget_chunked // xla_bps_3
+    assert m_xla.effective_chunk_size_ == expected_xla_chunk
+    if not HAS_JAX:
+        assert m_pallas.effective_chunk_size_ == expected_xla_chunk
+        return
+
+    expected_pallas_chunk = budget_chunked // pallas_bps
+    assert m_pallas.effective_chunk_size_ == expected_pallas_chunk
+    assert pallas_mod._PALLAS_TILE_B <= m_pallas.effective_chunk_size_ < n_samples_long
+    assert m_pallas.effective_chunk_size_ > m_xla.effective_chunk_size_
+
+    # 2. Budget too small for one 256-sample Pallas tile falls back to the XLA footprint
+    #    because runtime dispatch falls back to XLA below _PALLAS_TILE_B.
+    tiny_budget = 65_536  # fits ~199 samples under Pallas (< 256), 29 under XLA
+    monkeypatch.setattr(solver_mod, "_gpu_memory_budget_bytes", lambda _frac: float(tiny_budget))
+    m_tiny = Amica(
+        AmicaConfig(max_iter=2, do_newton=False, chunk_size="auto", estep="auto"),
+        random_state=0,
+    )
+    m_tiny.fit(X_long)
+    assert m_tiny.effective_chunk_size_ == tiny_budget // xla_bps_3
+
+    # 3. Recording shorter than _PALLAS_TILE_B falls back to XLA even when the budget
+    #    would fit all samples under the Pallas estimate.
+    short_budget = 100_000  # fits 304 >= 255 under Pallas, 44 < 255 under XLA
+    monkeypatch.setattr(solver_mod, "_gpu_memory_budget_bytes", lambda _frac: float(short_budget))
+    m_short = Amica(
+        AmicaConfig(max_iter=2, do_newton=False, chunk_size="auto", estep="auto"),
+        random_state=0,
+    )
+    m_short.fit(X_long[:, : pallas_mod._PALLAS_TILE_B - 1])
+    assert m_short.effective_chunk_size_ == short_budget // xla_bps_3
+
+
+def test_fit_auto_chunk_size_cpu_unchanged(monkeypatch, make_mixed_sources):
+    """CPU chunk_size='auto' keeps cache blocking and XLA sizing regardless of Triton flags."""
+    import jamica.solver as solver_mod
+    from jamica import Amica, AmicaConfig
+
+    monkeypatch.setattr(solver_mod, "_active_device_is_gpu", lambda: False)
+    if HAS_JAX:
+        monkeypatch.setattr(pallas_mod, "HAS_PALLAS", True)
+        monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", True)
+
+    # Recording longer than _CPU_TARGET_BLOCK stays capped by CPU cache blocking.
+    X_long = make_mixed_sources(n_comp=2, n_samples=solver_mod._CPU_TARGET_BLOCK + 4096, seed=37)
+    m_auto = Amica(
+        AmicaConfig(max_iter=1, do_newton=False, chunk_size="auto", estep="auto"),
+        random_state=0,
+    )
+    m_auto.fit(X_long)
+    m_fused = Amica(
+        AmicaConfig(max_iter=1, do_newton=False, chunk_size="auto", estep="fused"),
+        random_state=0,
+    )
+    m_fused.fit(X_long)
+    assert isinstance(m_auto.effective_chunk_size_, int)
+    assert m_auto.effective_chunk_size_ <= solver_mod._CPU_TARGET_BLOCK
+    assert m_auto.effective_chunk_size_ == m_fused.effective_chunk_size_
+
+    # Under tight system RAM, CPU estep="auto" uses the XLA estimate (never Pallas).
+    psutil = pytest.importorskip("psutil")
+    n_comp, n_samples = 8, 1000
+    X_tight = make_mixed_sources(n_comp=n_comp, n_samples=n_samples, seed=41)
+    budget_bytes = 1024 * 1024
+    xla_bps_3 = (1 + 2 * n_comp + 11 * n_comp * 3) * 8
+
+    class _FakeVMem:
+        available = 4 * budget_bytes  # memory_fraction=0.25 -> 1 MiB budget
+
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: _FakeVMem())
+    m_tight = Amica(
+        AmicaConfig(max_iter=2, do_newton=False, chunk_size="auto", estep="auto"),
+        random_state=0,
+    )
+    m_tight.fit(X_tight)
+    assert m_tight.effective_chunk_size_ == budget_bytes // xla_bps_3
+
+
+def test_fit_auto_chunk_size_gpu_pallas_rejection_uses_xla_chunk(monkeypatch, make_mixed_sources):
+    """Single-model sample-rejection passes keep the XLA chunk size while E-step uses Pallas."""
+    import jamica.solver as solver_mod
+    from jamica import Amica, AmicaConfig
+
+    n_comp, n_samples = 8, 1000
+    X = make_mixed_sources(n_comp=n_comp, n_samples=n_samples, seed=29)
+
+    budget_bytes = 1024 * 1024
+    xla_bps_f64 = (1 + 2 * n_comp + 11 * n_comp * 3) * 8
+    xla_chunk_f64 = budget_bytes // xla_bps_f64  # 466
+
+    monkeypatch.setattr(solver_mod, "_active_device_is_gpu", lambda: True)
+    monkeypatch.setattr(solver_mod, "_gpu_memory_budget_bytes", lambda _frac: float(budget_bytes))
+
+    orig_loglik = solver_mod._compute_single_sample_loglik
+    seen_chunk_sizes: list[int | None] = []
+
+    def _spy_loglik(*args, **kwargs):
+        seen_chunk_sizes.append(kwargs.get("chunk_size"))
+        return orig_loglik(*args, **kwargs)
+
+    monkeypatch.setattr(solver_mod, "_compute_single_sample_loglik", _spy_loglik)
+
+    if not HAS_JAX:
+        m_np = Amica(
+            AmicaConfig(
+                max_iter=2,
+                do_newton=False,
+                do_reject=True,
+                rejstart=1,
+                numrej=1,
+                chunk_size="auto",
+                estep="auto",
+            ),
+            random_state=0,
+        )
+        m_np.fit(X)
+        assert m_np.effective_chunk_size_ == xla_chunk_f64
+        assert seen_chunk_sizes == [xla_chunk_f64]
+        return
+
+    monkeypatch.setattr(pallas_mod, "HAS_PALLAS", True)
+    monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", True)
+
+    # Under float64 and mixed precision, E-step fits full-batch via Pallas while the
+    # float64 XLA rejection pass stays chunked to the float64 XLA budget.
+    for dtype_mode in ("float64", "mixed"):
+        seen_chunk_sizes.clear()
+        model = Amica(
+            AmicaConfig(
+                dtype=dtype_mode,
+                max_iter=2,
+                do_newton=False,
+                do_reject=True,
+                rejstart=1,
+                numrej=1,
+                chunk_size="auto",
+                estep="auto",
+            ),
+            random_state=0,
+        )
+        model.fit(X)
+        assert model.effective_chunk_size_ is None
+        assert seen_chunk_sizes == [xla_chunk_f64]
+        assert seen_chunk_sizes[0] is not None and seen_chunk_sizes[0] < n_samples
+
+    # Explicit chunk_size (int or None) is forwarded unchanged to the rejection pass.
+    for explicit_cs in (300, None):
+        seen_chunk_sizes.clear()
+        model_exp = Amica(
+            AmicaConfig(
+                max_iter=2,
+                do_newton=False,
+                do_reject=True,
+                rejstart=1,
+                numrej=1,
+                chunk_size=explicit_cs,
+                estep="auto",
+            ),
+            random_state=0,
+        )
+        model_exp.fit(X)
+        assert model_exp.effective_chunk_size_ == explicit_cs
+        assert seen_chunk_sizes == [explicit_cs]
+
+
 @pytest.mark.gpu
 @requires_pallas
 def test_gpu_auto_chunk_size_prefers_full_batch_for_pallas():
-    """On a real GPU with Pallas/Triton, auto chunking uses the register-resident estimate."""
+    """On a real GPU with Pallas/Triton, Amica.fit selects full-batch for estep='auto'."""
     if jax.default_backend() != "gpu" or not pallas_mod.HAS_PALLAS_TRITON:
         pytest.skip("requires active JAX GPU backend with Pallas/Triton")
 
     import jamica.solver as solver_mod
+    from jamica import Amica, AmicaConfig
 
     gpu_budget = solver_mod._gpu_memory_budget_bytes(0.25)
     if gpu_budget is None or gpu_budget < 2.0 * 1024**3:
         pytest.skip("requires GPU with at least 2 GiB hot-buffer budget")
 
-    cs_auto = solver_mod._choose_chunk_size(
-        785_328, 64, 3, dtype=np.float64, num_models=1, estep="auto"
+    # 64 x 300k float64 (n_mix=3): fits full-batch under Pallas for any >=2 GiB budget
+    # (>=836k samples), while exceeding even the 4 GiB XLA cap (239,567 samples).
+    rng = np.random.default_rng(31)
+    n_comp, n_samples = 64, 300_000
+    X = rng.standard_normal((n_comp, n_samples))
+
+    m_auto = Amica(
+        AmicaConfig(max_iter=2, do_newton=False, chunk_size="auto", estep="auto"),
+        random_state=0,
     )
-    cs_fused = solver_mod._choose_chunk_size(
-        785_328, 64, 3, dtype=np.float64, num_models=1, estep="fused"
+    m_auto.fit(X)
+    assert m_auto.effective_chunk_size_ is None
+
+    m_fused = Amica(
+        AmicaConfig(max_iter=2, do_newton=False, chunk_size="auto", estep="fused"),
+        random_state=0,
     )
-    assert cs_auto == 785_328
-    assert cs_fused < 785_328
+    m_fused.fit(X)
+    assert isinstance(m_fused.effective_chunk_size_, int)
+    assert m_fused.effective_chunk_size_ < n_samples
