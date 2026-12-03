@@ -2954,9 +2954,20 @@ class Amica:
             W = jnp.asarray(init_weights, dtype=dtype)
             if init_params is not None and "A" in init_params:
                 A = jnp.asarray(init_params["A"], dtype=dtype)
+                if A.shape != (n_components, n_components):
+                    raise ValueError(
+                        f"init_params['A'] must have shape ({n_components}, {n_components}), "
+                        f"got {A.shape}; pass a whitened mixing matrix matching n_components."
+                    )
             else:
                 A = jnp.linalg.pinv(W)
         else:
+            if init_params is not None and "A" in init_params:
+                raise ValueError(
+                    "init_params['A'] requires init_weights to also be provided; "
+                    "pass both init_weights (W) and init_params['A'] (whitened mixing matrix), "
+                    "or omit 'A'."
+                )
             if self.config.fix_init:
                 A_np = np.eye(n_components, dtype=np.float64)
             else:

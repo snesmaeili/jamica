@@ -1,4 +1,5 @@
-Accept optional `"A"` (whitened mixing matrix) in `Amica.fit(..., init_params=...)`
-when `init_weights` is provided so resumed fits preserve the exact mixing matrix
-without `pinv(W)` round-trip error, fixing cross-platform drift in
-`test_checkpoint_resume_bit_exact`.
+`Amica.fit(..., init_params=...)` now accepts an optional `"A"` (whitened mixing
+matrix) together with `init_weights`. Resuming from a saved fit with both
+restores the exact model state, so a 50 + 50 iteration resume reproduces a
+single 100-iteration fit exactly. Without `"A"`, `A` is still rebuilt as
+`pinv(W)`, whose rounding error can grow over later iterations.
