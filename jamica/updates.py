@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import numpy as np
+
 from .backend import HAS_JAX, jax, jnp
 
 if HAS_JAX:
@@ -838,6 +840,35 @@ def compute_newton_terms_from_stats(
     return sigma2, kappa, lambda_
 
 
+def _safe_inv(A_safe: jnp.ndarray) -> jnp.ndarray:
+    """Invert square (or batched square) matrix via LU with residual-guarded ``pinv`` fallback.
+
+    LU inversion is 7-15x faster than SVD ``pinv`` on well-conditioned square
+    matrices. Because floating-point rounding can prevent an exact zero pivot
+    on rank-deficient matrices (returning large finite entries rather than
+    NaN/Inf), the fast path checks both finiteness and
+    ``max(|A @ W - I|) < 1e-3`` before skipping ``pinv``.
+    """
+    dtype = A_safe.dtype
+    eye = jnp.eye(A_safe.shape[-1], dtype=dtype)
+    if HAS_JAX:
+        W_lu = jnp.linalg.inv(A_safe).astype(dtype)
+        res_ok = jnp.all(jnp.isfinite(W_lu)) & (jnp.max(jnp.abs(A_safe @ W_lu - eye)) < 1e-3)
+        return jax.lax.cond(
+            res_ok,
+            lambda _: W_lu,
+            lambda _: jnp.linalg.pinv(A_safe).astype(dtype),
+            None,
+        )
+    try:
+        W_lu = np.linalg.inv(A_safe).astype(dtype)
+    except np.linalg.LinAlgError:
+        return np.linalg.pinv(A_safe).astype(dtype)
+    if not np.all(np.isfinite(W_lu)) or float(np.max(np.abs(A_safe @ W_lu - eye))) >= 1e-3:
+        return np.linalg.pinv(A_safe).astype(dtype)
+    return W_lu
+
+
 def _update_A_W(
     A: jnp.ndarray,
     W: jnp.ndarray,
@@ -846,15 +877,20 @@ def _update_A_W(
 ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Step mixing matrix ``A`` along ``dAk``, invert to ``W``, and check finiteness.
 
-    Masks non-finite ``A_new`` with identity before calling ``pinv`` so the
-    NumPy backend never raises ``LinAlgError`` on an overflowed step.
+    Supports both single-model ``(n, n)`` and batched multi-model ``(M, n, n)``
+    inputs so multi-model callers avoid running ``lax.cond`` inside ``vmap``.
+    Masks non-finite ``A_new`` slices with identity before inverting so the
+    NumPy backend never raises on an overflowed step.
     """
     dtype = W.dtype
     A_new = A - lrate * dAk
-    A_ok = jnp.all(jnp.isfinite(A_new))
-    A_safe = jnp.where(A_ok, A_new, jnp.eye(W.shape[0], dtype=dtype))
-    W_new = jnp.where(A_ok, jnp.linalg.pinv(A_safe).astype(dtype), W)
-    ok = A_ok & jnp.all(jnp.isfinite(W_new))
+    A_ok = jnp.all(jnp.isfinite(A_new), axis=(-2, -1))
+    mask = A_ok[..., None, None]
+    eye = jnp.eye(W.shape[-1], dtype=dtype)
+    A_safe = jnp.where(mask, A_new, eye)
+    W_inv = _safe_inv(A_safe)
+    W_new = jnp.where(mask, W_inv, W)
+    ok = A_ok & jnp.all(jnp.isfinite(W_new), axis=(-2, -1))
     return A_new, W_new, ok
 
 

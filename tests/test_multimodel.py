@@ -906,3 +906,52 @@ def test_fixed_rho_fit_matches_classic_estep(num_models, rho0, num_mix_comps):
         rtol=1e-8,
         atol=1e-10,
     )
+
+
+def test_single_model_chunked_rejection_matches_full_batch():
+    """Chunked single-model sample rejection matches full-batch rejection."""
+    from jamica import Amica
+
+    rng = _rng(35)
+    X = rng.laplace(size=(4, 600))
+    X[:, [50, 250, 450]] *= 50.0
+
+    rej_common = {
+        "num_models": 1,
+        "num_mix_comps": 3,
+        "max_iter": 10,
+        "do_newton": False,
+        "do_reject": True,
+        "rejstart": 2,
+        "rejint": 3,
+        "numrej": 2,
+        "rejsig": 3.0,
+    }
+    res_full = Amica(AmicaConfig(**rej_common, chunk_size=None), random_state=0).fit(X)
+    res_chunk = Amica(AmicaConfig(**rej_common, chunk_size=128), random_state=0).fit(X)
+    assert res_full.sample_mask_ is not None and res_chunk.sample_mask_ is not None
+    assert res_full.n_rejected_ > 0
+    assert np.array_equal(res_full.sample_mask_, res_chunk.sample_mask_)
+    np.testing.assert_allclose(res_full.log_likelihood, res_chunk.log_likelihood, rtol=1e-12)
+
+
+def test_no_newton_fused_matches_classic():
+    """do_newton=False (which skips Newton stats) matches estep='classic'."""
+    from jamica import Amica
+
+    rng = _rng(36)
+    X = rng.laplace(size=(4, 600))
+    nn_common = {"num_models": 1, "num_mix_comps": 3, "max_iter": 8, "do_newton": False}
+    res_fused = Amica(AmicaConfig(**nn_common, estep="fused", chunk_size=None), random_state=0).fit(
+        X
+    )
+    res_classic = Amica(
+        AmicaConfig(**nn_common, estep="classic", chunk_size=None), random_state=0
+    ).fit(X)
+    np.testing.assert_allclose(res_fused.log_likelihood, res_classic.log_likelihood, rtol=1e-12)
+    np.testing.assert_allclose(
+        res_fused.unmixing_matrix_white_,
+        res_classic.unmixing_matrix_white_,
+        rtol=1e-10,
+        atol=1e-12,
+    )

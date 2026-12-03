@@ -87,6 +87,20 @@ def _ggd_log_coeff(
     )[:, :, None]
 
 
+def ggd_log_coeff(
+    alpha: jnp.ndarray,
+    beta: jnp.ndarray,
+    rho: jnp.ndarray,
+    dtype,
+) -> jnp.ndarray:
+    """Precompute per-(component, mixture) log normalizing weights ``(C, J, 1)``.
+
+    Hoisted outside time-blocking loops so ``gammaln`` is evaluated once per EM
+    iteration rather than once per chunk.
+    """
+    return _ggd_log_coeff(alpha.T, beta.T, rho.T, dtype)
+
+
 def _ggd_scaled_and_power(
     y: jnp.ndarray,
     mu_t: jnp.ndarray,
@@ -174,6 +188,7 @@ def ggd_forward_terms(
     *,
     rho_mode: str = "general",
     need_log_abs: bool = True,
+    log_coeff: jnp.ndarray | None = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Single-pass GGD forward terms, responsibilities, and component LL.
 
@@ -191,6 +206,8 @@ def ggd_forward_terms(
         Static specialization for fixed ``rho``.
     need_log_abs : bool, default=True
         Whether ``log_abs`` is required by downstream ``rho`` accumulation.
+    log_coeff : jnp.ndarray or None, shape (n_comp, n_mix, 1)
+        Optional precomputed normalizing weights from :func:`ggd_log_coeff`.
 
     Returns
     -------
@@ -211,7 +228,8 @@ def ggd_forward_terms(
     n_mix = alpha.shape[0]
 
     a_t, m_t, b_t, r_t = alpha.T, mu.T, beta.T, rho.T
-    log_coeff = _ggd_log_coeff(a_t, b_t, r_t, dtype)
+    if log_coeff is None:
+        log_coeff = _ggd_log_coeff(a_t, b_t, r_t, dtype)
     y_scaled, log_abs, tmpy = _ggd_scaled_and_power(
         y, m_t, b_t, r_t, rho_mode=rho_mode, need_log_abs=need_log_abs
     )
@@ -244,6 +262,7 @@ def accumulate_from_ggd_terms(
     *,
     rho_mode: str = "general",
     compute_rho: bool = True,
+    compute_newton: bool = True,
 ) -> tuple[tuple[jnp.ndarray, ...], jnp.ndarray]:
     """Derive all 7 mixture sufficient statistics and score ``g`` without extra ``log``/``exp``.
 
@@ -262,6 +281,9 @@ def accumulate_from_ggd_terms(
         Static specialization for fixed ``rho``.
     compute_rho : bool, default=True
         Whether to accumulate ``rho_numer``. When ``False``, returns zeros.
+    compute_newton : bool, default=True
+        Whether to accumulate ``kappa_numer`` and ``lambda_numer``. When
+        ``False``, returns zeros for both.
 
     Returns
     -------
@@ -282,6 +304,7 @@ def accumulate_from_ggd_terms(
     b3 = b_t[:, :, None]
     u = resp if sample_weight is None else resp * sample_weight[None, None, :]
     u_sum = jnp.sum(u, axis=2).T
+    zeros_jc = jnp.zeros_like(u_sum)
 
     # For mu_d_le2 in all branches: fp / y_scaled = |fp| / |y_scaled| >= 0
     # everywhere; clamping |y_scaled| at 1e-12 prevents a sign flip for
@@ -294,9 +317,13 @@ def accumulate_from_ggd_terms(
         mu_n = jnp.sum(ufp, axis=2).T
         mu_d_le2 = (b_t * jnp.sum(u / jnp.maximum(abs_y, eps12), axis=2)).T
         beta_d_le2 = jnp.sum(u * abs_y, axis=2).T
-        kappa_n = u_sum
-        lambda_tmp = abs_y - one
-        lambda_n = jnp.sum(u * lambda_tmp * lambda_tmp, axis=2).T
+        if compute_newton:
+            kappa_n = u_sum
+            lambda_tmp = abs_y - one
+            lambda_n = jnp.sum(u * lambda_tmp * lambda_tmp, axis=2).T
+        else:
+            kappa_n = zeros_jc
+            lambda_n = zeros_jc
     elif rho_mode == "gaussian":
         abs_y = jnp.abs(y_scaled)
         ufp = (two * u) * y_scaled
@@ -305,9 +332,13 @@ def accumulate_from_ggd_terms(
         mu_d_le2 = (two * b_t * jnp.sum(u * abs_y / jnp.maximum(abs_y, eps12), axis=2)).T
         r_tmpy = two * tmpy
         beta_d_le2 = jnp.sum(u * r_tmpy, axis=2).T
-        kappa_n = two * beta_d_le2
-        lambda_tmp = r_tmpy - one
-        lambda_n = jnp.sum(u * lambda_tmp * lambda_tmp, axis=2).T
+        if compute_newton:
+            kappa_n = two * beta_d_le2
+            lambda_tmp = r_tmpy - one
+            lambda_n = jnp.sum(u * lambda_tmp * lambda_tmp, axis=2).T
+        else:
+            kappa_n = zeros_jc
+            lambda_n = zeros_jc
     else:
         r3 = r_t[:, :, None]
         abs_y = jnp.abs(y_scaled)
@@ -326,11 +357,15 @@ def accumulate_from_ggd_terms(
         mu_d_le2 = (b_t * jnp.sum(u * abs_fp / jnp.maximum(abs_y, eps12), axis=2)).T
         r_tmpy = r3 * tmpy
         beta_d_le2 = jnp.sum(u * r_tmpy, axis=2).T
-        kappa_n = jnp.sum(u * abs_fp * abs_fp, axis=2).T
-        lambda_tmp = r_tmpy - one
-        lambda_n = jnp.sum(u * lambda_tmp * lambda_tmp, axis=2).T
+        if compute_newton:
+            kappa_n = jnp.sum(u * abs_fp * abs_fp, axis=2).T
+            lambda_tmp = r_tmpy - one
+            lambda_n = jnp.sum(u * lambda_tmp * lambda_tmp, axis=2).T
+        else:
+            kappa_n = zeros_jc
+            lambda_n = zeros_jc
 
-    rho_n = (r_t * jnp.sum(u * tmpy * log_abs, axis=2)).T if compute_rho else jnp.zeros_like(u_sum)
+    rho_n = (r_t * jnp.sum(u * tmpy * log_abs, axis=2)).T if compute_rho else zeros_jc
 
     return (u_sum, mu_n, mu_d_le2, beta_d_le2, rho_n, kappa_n, lambda_n), g
 
@@ -345,10 +380,12 @@ def fused_component_estep(
     *,
     rho_mode: str = "general",
     compute_rho: bool = True,
+    compute_newton: bool = True,
+    log_coeff: jnp.ndarray | None = None,
 ) -> tuple[tuple[jnp.ndarray, ...], jnp.ndarray, jnp.ndarray]:
     """Single-model fused GGD E-step returning ``(stats7, g, source_ll)``."""
     y_scaled, log_abs, tmpy, resp, source_ll = ggd_forward_terms(
-        y, alpha, mu, beta, rho, rho_mode=rho_mode, need_log_abs=compute_rho
+        y, alpha, mu, beta, rho, rho_mode=rho_mode, need_log_abs=compute_rho, log_coeff=log_coeff
     )
     stats7, g = accumulate_from_ggd_terms(
         y_scaled,
@@ -360,5 +397,6 @@ def fused_component_estep(
         sample_weight,
         rho_mode=rho_mode,
         compute_rho=compute_rho,
+        compute_newton=compute_newton,
     )
     return stats7, g, source_ll

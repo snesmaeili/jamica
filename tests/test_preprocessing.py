@@ -242,3 +242,38 @@ def test_preprocessing_keyword_only_and_removed_args():
         AmicaConfig(do_pca=True)  # type: ignore[call-arg]
     with pytest.raises(TypeError):
         AmicaConfig(do_approx_sphere=True)  # type: ignore[call-arg]
+
+
+def test_chunked_preprocessing_matches_full_batch_with_dc_offset():
+    """Chunked mean, cov, and sphering match full-batch math across >1 chunk with DC offset."""
+    from jamica.preprocessing import (
+        apply_sphering,
+        compute_covariance,
+        compute_mean,
+        preprocess_data,
+    )
+
+    rng = np.random.default_rng(12)
+    # 40,000 samples exceeds the 32,768 chunk size and leaves a non-dividing tail.
+    dc = np.array([1e5, -2e5, 5e4, -1e5, 3e5, 0.0], dtype=np.float64)[:, None]
+    data = rng.standard_normal((6, 40_000)) + dc
+
+    mean_ref = data.mean(axis=1)
+    mean_got = np.asarray(compute_mean(data))
+    np.testing.assert_allclose(mean_got, mean_ref, rtol=1e-14, atol=1e-14)
+
+    centered_ref = data - mean_got[:, None]
+    cov_ref = (centered_ref @ centered_ref.T) / data.shape[1]
+    cov_got = np.asarray(compute_covariance(data, mean_got))
+    np.testing.assert_allclose(cov_got, cov_ref, rtol=1e-13, atol=1e-13)
+
+    white_got, _, sphere_got, _, n_comp, _ = preprocess_data(data, pcakeep=4, sphere_type="zca")
+    assert n_comp == 4
+    white_ref = np.asarray(sphere_got) @ centered_ref
+    np.testing.assert_allclose(np.asarray(white_got), white_ref, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(
+        np.asarray(apply_sphering(data, mean_got, sphere_got)),
+        white_ref,
+        rtol=1e-13,
+        atol=1e-13,
+    )
