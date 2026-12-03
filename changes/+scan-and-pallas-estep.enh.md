@@ -15,7 +15,9 @@ dependencies). GPU execution is controlled through `AmicaConfig.estep`: `"auto"`
 on a GPU and the XLA fused E-step otherwise (CPU, NumPy, and multi-model fits);
 `"fused"` always uses the XLA fused E-step and never dispatches to the GPU
 kernel (identical to `"auto"` on CPU and NumPy); and `"classic"` keeps the
-reference eager/classic path and never uses the GPU kernel. On GPU, results are
-not bit-identical to the XLA E-step: `float64` fits differ at rounding level,
-while `mixed` fits can stop at a different iteration under default stopping
-(exact GPU validation figures to be filled in after GPU verification).
+reference eager/classic path and never uses the GPU kernel. Calling `Amica.fit`
+on a single-device JAX array now runs on that array's device. `chunk_size="auto"`
+now follows `jax.default_device` when one is set. On GPU, results are not
+bit-identical to the XLA E-step: `float64` fits differ at rounding level, while
+`mixed` fits can stop at a different iteration under default stopping (exact GPU
+validation figures to be filled in after GPU verification).
