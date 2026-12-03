@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 
 from ._ggd import resolve_rho_mode
+from ._pallas_ggd import array_is_on_gpu
 from ._schedule import (
     ScheduleConfig,
     ScheduleState,
@@ -655,7 +656,17 @@ def _amica_step_chunked(
         stop = min(start + chunk_size, n_samples)
         data_chunk = data_white[:, start:stop] - c[:, None]
         w_chunk = None if sample_weight is None else sample_weight[start:stop]
-        stats = compute_chunk_stats(data_chunk, W, alpha, mu, beta, rho, log_det_sphere, w_chunk)
+        stats = compute_chunk_stats(
+            data_chunk,
+            W,
+            alpha,
+            mu,
+            beta,
+            rho,
+            log_det_sphere,
+            w_chunk,
+            estep="fused",
+        )
         totals = add_stats(totals, stats)
         if sample_weight is None:
             data_sum_total = data_sum_total + jnp.sum(data_white[:, start:stop], axis=1)
@@ -833,6 +844,7 @@ def _amica_step_fused_body(
     rho_mode: str = "general",
     compute_newton: bool = True,
     estep_dtype=None,
+    estep: str = "auto",
     data_sum_unweighted=None,
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
@@ -857,6 +869,7 @@ def _amica_step_fused_body(
         compute_newton=compute_newton,
         compute_data_sum=False,
         estep_dtype=estep_dtype,
+        estep=estep,
     )
     if sample_weight is None:
         n_total = float(n_samples)
@@ -923,6 +936,7 @@ def _amica_step_fused_body(
         "rho_mode",
         "compute_newton",
         "estep_dtype",
+        "estep",
         "sched_cfg",
     ],
 )
@@ -957,6 +971,7 @@ def _amica_step_fused(
     rho_mode: str = "general",
     compute_newton: bool = True,
     estep_dtype=None,
+    estep: str = "auto",
     data_sum_unweighted=None,
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
@@ -1013,6 +1028,7 @@ def _amica_step_fused(
         rho_mode=rho_mode,
         compute_newton=compute_newton,
         estep_dtype=estep_dtype,
+        estep=estep,
         data_sum_unweighted=data_sum_unweighted,
         sched_state=sched_state,
         sched_cfg=sched_cfg,
@@ -1038,6 +1054,7 @@ _DEFAULT_AMICA_STEP_FUSED = _amica_step_fused
         "rho_mode",
         "compute_newton",
         "estep_dtype",
+        "estep",
         "sched_cfg",
         "block_steps",
     ],
@@ -1073,6 +1090,7 @@ def _amica_scan_fused(
     rho_mode: str = "general",
     compute_newton: bool = True,
     estep_dtype=None,
+    estep: str = "auto",
     data_sum_unweighted=None,
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
@@ -1112,6 +1130,7 @@ def _amica_scan_fused(
             rho_mode=rho_mode,
             compute_newton=compute_newton,
             estep_dtype=estep_dtype,
+            estep=estep,
             data_sum_unweighted=data_sum_unweighted,
             sched_state=sched_s,
             sched_cfg=sched_cfg,
@@ -1748,7 +1767,10 @@ def _gpu_memory_budget_bytes(memory_fraction: float) -> float | None:
 
 
 def _active_device_is_gpu() -> bool:
-    """True when JAX's default device is a GPU."""
+    """True when JAX's active default device is a GPU."""
+    default_dev = getattr(jax.config, "jax_default_device", None) if HAS_JAX else None
+    if default_dev is not None:
+        return getattr(default_dev, "platform", "") in ("gpu", "cuda", "rocm")
     try:
         return any(getattr(d, "platform", "") in ("gpu", "cuda", "rocm") for d in jax.devices())
     except Exception:
@@ -2018,6 +2040,39 @@ class Amica:
             Fitted model containing mixing/unmixing matrices and
             all model parameters.
         """
+        _input_device = None
+        if HAS_JAX and isinstance(data, jax.Array) and not isinstance(data, jax.core.Tracer):
+            try:
+                _devs = data.devices()
+                if len(_devs) == 1:
+                    _input_device = next(iter(_devs))
+            except Exception:
+                _input_device = None
+        if _input_device is not None and getattr(jax.config, "jax_default_device", None) is None:
+            with jax.default_device(_input_device):
+                return self._fit_on_device(
+                    data,
+                    init_mean=init_mean,
+                    init_sphere=init_sphere,
+                    init_weights=init_weights,
+                    init_params=init_params,
+                )
+        return self._fit_on_device(
+            data,
+            init_mean=init_mean,
+            init_sphere=init_sphere,
+            init_weights=init_weights,
+            init_params=init_params,
+        )
+
+    def _fit_on_device(
+        self,
+        data: np.ndarray,
+        init_mean: np.ndarray | None = None,
+        init_sphere: np.ndarray | None = None,
+        init_weights: np.ndarray | None = None,
+        init_params: dict | None = None,
+    ) -> AmicaResult:
         # Multi-model (num_models > 1) is handled by a separate, fully-isolated
         # step path selected below; the single-model path is left untouched so
         # M=1 results stay bit-for-bit identical.
@@ -2197,6 +2252,14 @@ class Amica:
             # fused steps instead of reducing data_white on every iteration.
             data_sum_unweighted = jnp.sum(data_white, axis=1)
 
+        # Resolve single-model fused E-step mode against the actual device of
+        # data_white so CPU-placed fits on GPU hosts never compile the GPU kernel.
+        _fused_estep_static = (
+            "fused"
+            if (self.config.estep == "auto" and not array_is_on_gpu(data_white))
+            else self.config.estep
+        )
+
         # Likelihood rejection passes a per-sample good-mask as the trailing
         # `sample_weight` kwarg; the single-model fused/chunked AND the multimodel
         # paths use it (a None mask = no rejection; classic rejects a non-None mask).
@@ -2231,6 +2294,7 @@ class Amica:
                     "block_size": _eff_chunk_size,
                     "rho_mode": rho_mode_static,
                     "estep_dtype": mixed_estep_arg,
+                    "estep": _fused_estep_static,
                     "data_sum_unweighted": data_sum_unweighted,
                 }
             _step_fn = partial(_fn, **_extra, sched_cfg=sched_cfg)
@@ -2262,6 +2326,7 @@ class Amica:
                 _amica_step_fused,
                 rho_mode=rho_mode_static,
                 estep_dtype=mixed_estep_arg,
+                estep=_fused_estep_static,
                 data_sum_unweighted=data_sum_unweighted,
                 sched_cfg=sched_cfg,
             )
@@ -2283,6 +2348,7 @@ class Amica:
                     block_size=_eff_chunk_size,
                     rho_mode=rho_mode_static,
                     estep_dtype=mixed_estep_arg,
+                    estep=_fused_estep_static,
                     data_sum_unweighted=data_sum_unweighted,
                     sched_cfg=sched_cfg,
                 )

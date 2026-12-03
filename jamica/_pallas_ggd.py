@@ -53,34 +53,60 @@ if HAS_JAX:
 
 _PALLAS_MAX_MIX = 8
 _PALLAS_TILE_B = 256
-# Private module-level switch used to isolate scan vs Pallas GPU attribution
-# in benchmarks and GPU tests; enabled by default on supported GPUs.
-_ENABLE_PALLAS_ESTEP = True
+_GPU_PLATFORMS = ("gpu", "cuda", "rocm")
+
+
+def array_is_on_gpu(arr: Any) -> bool:
+    """Return whether ``arr`` resides on a GPU device.
+
+    Checks the concrete array's device placement first so CPU-placed fits on a
+    GPU host never dispatch to the GPU kernel. When ``arr`` is a JAX tracer
+    inside an outer JIT context, checks ``jax.config.jax_default_device`` if
+    set, falling back to ``jax.default_backend()`` only when no explicit device
+    context is present.
+    """
+    if not HAS_JAX:
+        return False
+    if isinstance(arr, jax.Array) and not isinstance(arr, jax.core.Tracer):
+        try:
+            devices = arr.devices()
+            return bool(devices) and all(
+                getattr(d, "platform", "") in _GPU_PLATFORMS for d in devices
+            )
+        except Exception:
+            return False
+    default_dev = getattr(jax.config, "jax_default_device", None)
+    if default_dev is not None:
+        return getattr(default_dev, "platform", "") in _GPU_PLATFORMS
+    try:
+        return jax.default_backend() in _GPU_PLATFORMS
+    except Exception:
+        return False
 
 
 def can_use_pallas_estep(
     y: Any,
     n_mix: int,
     *,
+    estep: str = "auto",
     tile_b: int = _PALLAS_TILE_B,
 ) -> bool:
     """Return whether the register-resident Pallas GPU kernel is eligible.
 
-    Requires JAX with Pallas/Triton support, an active ``"gpu"`` backend, a 2D
-    source activation tensor with at least ``tile_b`` samples, and
-    ``1 <= n_mix <= 8`` so the statically unrolled mixture loop stays
-    register-resident.
+    Requires ``estep == "auto"``, JAX with Pallas/Triton support, ``y`` placed
+    on a GPU device, a 2D source activation tensor with at least ``tile_b``
+    samples, and ``1 <= n_mix <= 8`` so the statically unrolled mixture loop
+    stays register-resident.
     """
-    if not (_ENABLE_PALLAS_ESTEP and HAS_JAX and HAS_PALLAS and HAS_PALLAS_TRITON):
+    if estep != "auto":
+        return False
+    if not (HAS_JAX and HAS_PALLAS and HAS_PALLAS_TRITON):
         return False
     if n_mix < 1 or n_mix > _PALLAS_MAX_MIX:
         return False
     if getattr(y, "ndim", 0) != 2 or y.shape[1] < tile_b:
         return False
-    try:
-        return jax.default_backend() == "gpu"
-    except Exception:
-        return False
+    return array_is_on_gpu(y)
 
 
 def _canonical_ll_dtype(y_dtype: Any, ll_acc_dtype: Any) -> Any:

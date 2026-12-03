@@ -20,7 +20,7 @@ from functools import partial
 from typing import NamedTuple
 
 from ._ggd import fused_component_estep, ggd_log_coeff
-from ._pallas_ggd import can_use_pallas_estep, pallas_fused_component_estep
+from ._pallas_ggd import array_is_on_gpu, can_use_pallas_estep, pallas_fused_component_estep
 from .backend import HAS_JAX, jax, jnp
 from .likelihood import compute_log_det_W
 
@@ -56,9 +56,16 @@ class ChunkStats(NamedTuple):
 
 @partial(
     jax.jit,
-    static_argnames=("rho_mode", "compute_rho", "compute_newton", "compute_data_sum", "acc_dtype"),
+    static_argnames=(
+        "rho_mode",
+        "compute_rho",
+        "compute_newton",
+        "compute_data_sum",
+        "acc_dtype",
+        "estep",
+    ),
 )
-def compute_chunk_stats(
+def _compute_chunk_stats_jit(
     data_chunk: jnp.ndarray,
     W: jnp.ndarray,
     alpha: jnp.ndarray,
@@ -75,52 +82,9 @@ def compute_chunk_stats(
     log_det_W: jnp.ndarray | None = None,
     log_coeff: jnp.ndarray | None = None,
     acc_dtype=None,
+    estep: str = "auto",
 ) -> ChunkStats:
-    """Compute all sufficient statistics for one time-chunk.
-
-    Parameters
-    ----------
-    data_chunk : jnp.ndarray, shape (n_comp, n_chunk)
-        The pre-centered chunk slice of data (data_white - c).
-    W : jnp.ndarray, shape (n_comp, n_comp)
-        Unmixing matrix.
-    alpha : jnp.ndarray, shape (n_mix, n_comp)
-        Mixture weights.
-    mu : jnp.ndarray, shape (n_mix, n_comp)
-        Mixture centers.
-    beta : jnp.ndarray, shape (n_mix, n_comp)
-        Mixture scales.
-    rho : jnp.ndarray, shape (n_mix, n_comp)
-        Mixture shape parameters.
-    log_det_sphere : float
-        Log determinant of the sphering matrix, added to per-sample LL.
-    sample_weight : jnp.ndarray or None, shape (n_chunk,)
-        Optional 0/1 mask for likelihood-based sample rejection.
-    rho_mode : {"general", "laplace", "gaussian"}, default="general"
-        Static shape specialization when ``rho`` is fixed.
-    compute_rho : bool, default=True
-        Whether to accumulate ``rho_numer``.
-    compute_newton : bool, default=True
-        Whether to accumulate ``sigma2_partial``, ``kappa_numer``, and
-        ``lambda_numer``.
-    compute_data_sum : bool, default=True
-        Whether to accumulate ``data_sum`` for this chunk.
-    log_det_W : jnp.ndarray or None
-        Optional precomputed ``log |det(W)|`` hoisted outside a block loop.
-    log_coeff : jnp.ndarray or None, shape (n_comp, n_mix, 1)
-        Optional precomputed GGD log normalizing weights from
-        :func:`~jamica._ggd.ggd_log_coeff`.
-    acc_dtype : dtype or None, default=None
-        Optional higher precision dtype (e.g. ``jnp.float64`` in mixed mode)
-        used when summing per-sample log-likelihoods, sample weights, and
-        ``data_sum`` so within-chunk summation does not quantize at
-        ``float32`` precision.
-
-    Returns
-    -------
-    stats : ChunkStats
-        Sufficient statistics with all partial sums (not divided by n).
-    """
+    """JIT-compiled implementation of :func:`compute_chunk_stats`."""
     n_comp = W.shape[0]
     n_chunk = data_chunk.shape[1]
     dtype = W.dtype
@@ -151,9 +115,10 @@ def compute_chunk_stats(
     else:
         data_sum = jnp.zeros((n_comp,), dtype=dtype)
 
-    # Single fused E-step pass: on GPU use the register-resident Pallas/Triton
-    # kernel (accumulating per-tile source LL directly without writing an
-    # (n_comp, n_chunk) tensor); on CPU and NumPy keep the vectorized XLA path.
+    # Single fused E-step pass: under estep="auto" on GPU, use the register-resident
+    # Pallas/Triton kernel (accumulating per-tile source LL directly without writing
+    # an (n_comp, n_chunk) tensor); under estep="fused" or on CPU/NumPy, use the
+    # vectorized XLA path.
     ldW = compute_log_det_W(W) if log_det_W is None else log_det_W
     if sample_weight is None:
         n_eff = jnp.asarray(n_chunk, dtype=jnp.float64)
@@ -161,7 +126,7 @@ def compute_chunk_stats(
         sw_sum = sample_weight if acc_dtype is None else sample_weight.astype(acc_dtype)
         n_eff = jnp.sum(sw_sum).astype(jnp.float64)
 
-    if can_use_pallas_estep(y, alpha.shape[0]):
+    if can_use_pallas_estep(y, alpha.shape[0], estep=estep):
         (
             (u_sum, mu_n, mu_d_le2, beta_d_le2, rho_n, kappa_n, lambda_n),
             g,
@@ -227,6 +192,104 @@ def compute_chunk_stats(
         lambda_numer=lambda_n,
         ll_sum=ll_sum,
         n_chunk=n_eff,
+    )
+
+
+def compute_chunk_stats(
+    data_chunk: jnp.ndarray,
+    W: jnp.ndarray,
+    alpha: jnp.ndarray,
+    mu: jnp.ndarray,
+    beta: jnp.ndarray,
+    rho: jnp.ndarray,
+    log_det_sphere: float,
+    sample_weight: jnp.ndarray | None = None,
+    *,
+    rho_mode: str = "general",
+    compute_rho: bool = True,
+    compute_newton: bool = True,
+    compute_data_sum: bool = True,
+    log_det_W: jnp.ndarray | None = None,
+    log_coeff: jnp.ndarray | None = None,
+    acc_dtype=None,
+    estep: str = "auto",
+) -> ChunkStats:
+    """Compute all sufficient statistics for one time-chunk.
+
+    Parameters
+    ----------
+    data_chunk : jnp.ndarray, shape (n_comp, n_chunk)
+        The pre-centered chunk slice of data (data_white - c).
+    W : jnp.ndarray, shape (n_comp, n_comp)
+        Unmixing matrix.
+    alpha : jnp.ndarray, shape (n_mix, n_comp)
+        Mixture weights.
+    mu : jnp.ndarray, shape (n_mix, n_comp)
+        Mixture centers.
+    beta : jnp.ndarray, shape (n_mix, n_comp)
+        Mixture scales.
+    rho : jnp.ndarray, shape (n_mix, n_comp)
+        Mixture shape parameters.
+    log_det_sphere : float
+        Log determinant of the sphering matrix, added to per-sample LL.
+    sample_weight : jnp.ndarray or None, shape (n_chunk,)
+        Optional 0/1 mask for likelihood-based sample rejection.
+    rho_mode : {"general", "laplace", "gaussian"}, default="general"
+        Static shape specialization when ``rho`` is fixed.
+    compute_rho : bool, default=True
+        Whether to accumulate ``rho_numer``.
+    compute_newton : bool, default=True
+        Whether to accumulate ``sigma2_partial``, ``kappa_numer``, and
+        ``lambda_numer``.
+    compute_data_sum : bool, default=True
+        Whether to accumulate ``data_sum`` for this chunk.
+    log_det_W : jnp.ndarray or None
+        Optional precomputed ``log |det(W)|`` hoisted outside a block loop.
+    log_coeff : jnp.ndarray or None, shape (n_comp, n_mix, 1)
+        Optional precomputed GGD log normalizing weights from
+        :func:`~jamica._ggd.ggd_log_coeff`.
+    acc_dtype : dtype or None, default=None
+        Optional higher precision dtype (e.g. ``jnp.float64`` in mixed mode)
+        used when summing per-sample log-likelihoods, sample weights, and
+        ``data_sum`` so within-chunk summation does not quantize at
+        ``float32`` precision.
+    estep : {"auto", "fused", "classic"}, default="auto"
+        E-step implementation selector. ``"auto"`` allows dispatching to the
+        GPU kernel when ``data_chunk`` resides on a GPU and is eligible;
+        ``"fused"`` (or ``"classic"``) always uses the XLA fused E-step.
+
+    Returns
+    -------
+    stats : ChunkStats
+        Sufficient statistics with all partial sums (not divided by n).
+    """
+    ref_arr = (
+        data_chunk
+        if (
+            HAS_JAX
+            and isinstance(data_chunk, jax.Array)
+            and not isinstance(data_chunk, jax.core.Tracer)
+        )
+        else W
+    )
+    eff_estep = "fused" if (estep == "auto" and not array_is_on_gpu(ref_arr)) else estep
+    return _compute_chunk_stats_jit(
+        data_chunk,
+        W,
+        alpha,
+        mu,
+        beta,
+        rho,
+        log_det_sphere,
+        sample_weight,
+        rho_mode=rho_mode,
+        compute_rho=compute_rho,
+        compute_newton=compute_newton,
+        compute_data_sum=compute_data_sum,
+        log_det_W=log_det_W,
+        log_coeff=log_coeff,
+        acc_dtype=acc_dtype,
+        estep=eff_estep,
     )
 
 
@@ -358,6 +421,7 @@ def accumulate_stats(
     compute_newton: bool = True,
     compute_data_sum: bool = True,
     estep_dtype=None,
+    estep: str = "auto",
 ) -> ChunkStats:
     """Accumulate the E-step statistics, optionally blocking the time axis.
 
@@ -404,6 +468,8 @@ def accumulate_stats(
         When different from ``W.dtype``, per-block sufficient statistics are
         cast up to ``W.dtype`` before cross-block accumulation and the exact
         ``log_det_W + log_det_sphere`` offset is added once in ``W.dtype``.
+    estep : {"auto", "fused", "classic"}, default="auto"
+        E-step implementation selector forwarded to :func:`compute_chunk_stats`.
 
     Returns
     -------
@@ -415,6 +481,16 @@ def accumulate_stats(
     acc_dtype = W.dtype
     e_dtype = acc_dtype if estep_dtype is None else jnp.dtype(estep_dtype)
     mixed = e_dtype != acc_dtype
+    ref_arr = (
+        data_white
+        if (
+            HAS_JAX
+            and isinstance(data_white, jax.Array)
+            and not isinstance(data_white, jax.core.Tracer)
+        )
+        else W
+    )
+    eff_estep = "fused" if (estep == "auto" and not array_is_on_gpu(ref_arr)) else estep
 
     if not mixed and (block_size is None or block_size >= n_samples):
         return compute_chunk_stats(
@@ -430,6 +506,7 @@ def accumulate_stats(
             compute_rho=compute_rho,
             compute_newton=compute_newton,
             compute_data_sum=compute_data_sum,
+            estep=eff_estep,
         )
 
     # Hoist block-invariant quantities outside fori_loop (one slogdet + gammaln
@@ -476,6 +553,7 @@ def accumulate_stats(
                 log_det_W=chunk_ldW,
                 log_coeff=log_coeff_e,
                 acc_dtype=acc_dtype,
+                estep=eff_estep,
             ),
             acc_dtype,
         )
@@ -514,6 +592,7 @@ def accumulate_stats(
             log_det_W=chunk_ldW,
             log_coeff=log_coeff_e,
             acc_dtype=acc_dtype if mixed else None,
+            estep=eff_estep,
         )
         return _cast_stats(stats, acc_dtype) if mixed else stats
 
