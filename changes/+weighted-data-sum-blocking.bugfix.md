@@ -1,0 +1,1 @@
+Bound the internal block size of `_weighted_data_sum` at 4,096 samples so unblocked mixed-precision fits with `do_reject=True` (`chunk_size=None`, `chunk_size >= n_samples`, or full-batch `chunk_size="auto"`) avoid casting the full `data_white` array to `float64` at once.

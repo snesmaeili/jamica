@@ -404,3 +404,104 @@ def test_accumulate_stats_mixed_matches_float64(block_size, use_weight, data_is_
             err_msg=f"mixed accumulate_stats diverged from float64 in {field}",
         )
     assert float(np.asarray(got.n_chunk)) == float(np.asarray(ref64.n_chunk))
+
+
+@pytest.mark.parametrize("block_size", [None, 200, 10_000])
+def test_weighted_data_sum_blocks_large_mixed_cast(block_size):
+    """_weighted_data_sum blocks large unchunked float32->float64 casts accurately."""
+    from jamica.accumulators import _WEIGHTED_DATA_SUM_BLOCK, _weighted_data_sum
+    from jamica.backend import jnp
+
+    rng = np.random.default_rng(29)
+    n_comp, n_samples = 6, _WEIGHTED_DATA_SUM_BLOCK * 2 + 123
+    data_f32 = rng.standard_normal((n_comp, n_samples)).astype(np.float32)
+    weights_f32 = (rng.random(n_samples) > 0.2).astype(np.float32)
+
+    ref = np.dot(data_f32.astype(np.float64), weights_f32.astype(np.float64))
+    got = _weighted_data_sum(
+        jnp.asarray(data_f32),
+        jnp.asarray(weights_f32),
+        block_size,
+        jnp.float64,
+    )
+    got_np = np.asarray(got)
+    assert got_np.dtype == np.float64
+    np.testing.assert_allclose(got_np, ref, rtol=1e-12, atol=1e-12)
+
+    if block_size is None or block_size >= _WEIGHTED_DATA_SUM_BLOCK:
+        # Unblocked and oversized block_size both cap at _WEIGHTED_DATA_SUM_BLOCK,
+        # so they follow the exact same block summation order.
+        blocked_ref = _weighted_data_sum(
+            jnp.asarray(data_f32),
+            jnp.asarray(weights_f32),
+            _WEIGHTED_DATA_SUM_BLOCK,
+            jnp.float64,
+        )
+        np.testing.assert_array_equal(got_np, np.asarray(blocked_ref))
+
+
+def test_weighted_data_sum_numpy_memory_bounded():
+    """On NumPy, unblocked _weighted_data_sum avoids a full-size float64 copy."""
+    import tracemalloc
+
+    from jamica.accumulators import _WEIGHTED_DATA_SUM_BLOCK, _weighted_data_sum
+    from jamica.backend import HAS_JAX, jnp
+
+    if HAS_JAX:
+        pytest.skip("tracemalloc measures Python/NumPy heap allocations directly")
+
+    rng = np.random.default_rng(31)
+    n_comp, n_samples = 64, _WEIGHTED_DATA_SUM_BLOCK * 8  # 64 x 32768 -> 16 MiB in float64
+    data_f32 = rng.standard_normal((n_comp, n_samples)).astype(np.float32)
+    weights_f32 = (rng.random(n_samples) > 0.1).astype(np.float32)
+    full_f64_bytes = n_comp * n_samples * 8
+
+    tracemalloc.start()
+    try:
+        out = _weighted_data_sum(
+            jnp.asarray(data_f32),
+            jnp.asarray(weights_f32),
+            None,
+            jnp.float64,
+        )
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert out.dtype == np.float64
+    assert peak_bytes < full_f64_bytes // 2, (
+        f"peak allocation {peak_bytes} B too close to full float64 copy ({full_f64_bytes} B)"
+    )
+
+
+def test_fit_mixed_full_batch_rejection_large_recording():
+    """Full-batch mixed fit with sample rejection (>4096 samples) rejects outliers cleanly."""
+    from jamica import Amica, AmicaConfig
+
+    rng = np.random.default_rng(37)
+    n_comp, n_samples = 4, 5_000
+    S = rng.laplace(0.0, 1.0, (n_comp, n_samples))
+    A = rng.standard_normal((n_comp, n_comp))
+    X = A @ S
+    X[:, :50] += rng.standard_normal((n_comp, 50)) * 25.0
+
+    cfg_base = {
+        "max_iter": 10,
+        "do_reject": True,
+        "rejstart": 1,
+        "rejint": 2,
+        "numrej": 2,
+        "chunk_size": None,
+    }
+    res_f64 = Amica(AmicaConfig(dtype="float64", **cfg_base), random_state=0).fit(X)
+    res_mix = Amica(AmicaConfig(dtype="mixed", **cfg_base), random_state=0).fit(X)
+
+    assert res_f64.n_rejected_ > 0
+    assert res_mix.n_rejected_ > 0
+    assert np.all(np.isfinite(res_mix.unmixing_matrix_white_))
+    np.testing.assert_allclose(
+        res_mix.log_likelihood[-1],
+        res_f64.log_likelihood[-1],
+        rtol=1e-4,
+        atol=1e-4,
+    )
