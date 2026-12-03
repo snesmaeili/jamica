@@ -119,7 +119,10 @@ def _model_posteriors_from_data(
         v     (M, T)  softmax_h(P)    (model posteriors)
         y_all (M, n, T) per-model sources
     """
-    y_all = jax.vmap(lambda W, c: jnp.dot(W, data_white - c[:, None]))(W_all, c_all)
+    dot_kwargs = (
+        {"precision": jax.lax.Precision.HIGHEST} if (HAS_JAX and W_all.dtype == jnp.float32) else {}
+    )
+    y_all = jax.vmap(lambda W, c: jnp.dot(W, data_white - c[:, None], **dot_kwargs))(W_all, c_all)
     log_det_W_all = jax.vmap(compute_log_det_W)(W_all)  # (M,)
     src_ll_all = jax.vmap(ggd_source_loglik)(y_all, alpha_all, mu_all, beta_all, rho_all)
     model_ll = src_ll_all + log_det_W_all[:, None] + log_det_sphere
@@ -158,8 +161,15 @@ def compute_chunk_stats_mm(
     """
     n_chunk = data_white_chunk.shape[1]
     dtype = W_all.dtype
+    # Force IEEE float32 (not 10-bit TF32) on GPU matmuls in float32/mixed mode
+    # so per-model E-step projections and g @ y.T preserve full 24-bit mantissa.
+    dot_kwargs = (
+        {"precision": jax.lax.Precision.HIGHEST} if (HAS_JAX and dtype == jnp.float32) else {}
+    )
 
-    y_all = jax.vmap(lambda W, c: jnp.dot(W, data_white_chunk - c[:, None]))(W_all, c_all)
+    y_all = jax.vmap(lambda W, c: jnp.dot(W, data_white_chunk - c[:, None], **dot_kwargs))(
+        W_all, c_all
+    )
     ldW_all = jax.vmap(compute_log_det_W)(W_all) if log_det_W_all is None else log_det_W_all
 
     if log_coeff_all is None:
@@ -201,12 +211,12 @@ def compute_chunk_stats_mm(
 
     # v-weighted center numerator and second moment (per model)
     data_sum = (
-        jnp.dot(vw, data_white_chunk.T)
+        jnp.dot(vw, data_white_chunk.T, **dot_kwargs)
         if acc_dtype is None
         else jnp.dot(vw.astype(acc_dtype), data_white_chunk.astype(acc_dtype).T)
     )  # (M, n)
     sigma2_partial = (
-        jnp.einsum("mct,mt->mc", y_all * y_all, vw)
+        jnp.einsum("mct,mt->mc", y_all * y_all, vw, **dot_kwargs)
         if compute_newton
         else jnp.zeros((W_all.shape[0], W_all.shape[1]), dtype=dtype)
     )
@@ -224,7 +234,7 @@ def compute_chunk_stats_mm(
             compute_rho=compute_rho,
             compute_newton=compute_newton,
         )
-        gy = jnp.dot(g, y_h.T)
+        gy = jnp.dot(g, y_h.T, **dot_kwargs)
         return (gy, *stats7)
 
     (

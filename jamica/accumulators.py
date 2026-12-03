@@ -88,9 +88,14 @@ def _compute_chunk_stats_jit(
     n_comp = W.shape[0]
     n_chunk = data_chunk.shape[1]
     dtype = W.dtype
+    # Force IEEE float32 (not 10-bit TF32) on GPU matmuls in float32/mixed mode
+    # so E-step projections and g @ y.T do not inject ~1e-3 truncation noise.
+    dot_kwargs = (
+        {"precision": jax.lax.Precision.HIGHEST} if (HAS_JAX and dtype == jnp.float32) else {}
+    )
 
     # Sources
-    y = jnp.dot(W, data_chunk)  # (n_comp, n_chunk)
+    y = jnp.dot(W, data_chunk, **dot_kwargs)  # (n_comp, n_chunk)
 
     # Per-sample good-mask weighting for sample rejection (M=1). sample_weight is
     # None on the validated no-rejection path -> the None branch is taken at trace
@@ -145,7 +150,7 @@ def _compute_chunk_stats_jit(
             return_ll_sum=True,
             ll_acc_dtype=acc_dtype,
         )
-        gy_partial = jnp.dot(g, y.T)  # (n_comp, n_comp)
+        gy_partial = jnp.dot(g, y.T, **dot_kwargs)  # (n_comp, n_comp)
         ll_sum = source_ll_sum + n_eff * (ldW + log_det_sphere)
     else:
         (
@@ -166,7 +171,7 @@ def _compute_chunk_stats_jit(
         )
 
         # Natural-gradient numerator (sum over time — NOT mean yet)
-        gy_partial = jnp.dot(g, y.T)  # (n_comp, n_comp)
+        gy_partial = jnp.dot(g, y.T, **dot_kwargs)  # (n_comp, n_comp)
 
         # Per-sample log-likelihood sum: fold constant (log_det_W + log_det_sphere)
         # once per chunk instead of adding it to every sample.
