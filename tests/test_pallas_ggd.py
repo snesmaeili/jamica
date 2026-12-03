@@ -11,7 +11,6 @@ from jamica import _pallas_ggd as pallas_mod
 from jamica._ggd import fused_component_estep
 from jamica._pallas_ggd import (
     HAS_PALLAS,
-    can_use_pallas_estep,
     pallas_fused_component_estep,
 )
 from jamica.backend import HAS_JAX, jax, jnp
@@ -57,42 +56,35 @@ def _make_ggd_inputs(
     return y, alpha, mu, beta, rho, sw
 
 
-def test_can_use_pallas_estep_disabled_on_non_gpu_backend(monkeypatch):
-    """Pallas E-step dispatch stays off for CPU-placed arrays even if default_backend is gpu."""
-    y = jnp.zeros((4, 512), dtype=jnp.float64)
-    if not HAS_JAX or not pallas_mod.array_is_on_gpu(y):
-        assert can_use_pallas_estep(y, n_mix=3) is False
-        if HAS_JAX:
-            monkeypatch.setattr(pallas_mod.jax, "default_backend", lambda: "gpu")
-            assert pallas_mod.array_is_on_gpu(y) is False
-            assert can_use_pallas_estep(y, n_mix=3) is False
-
-
 @requires_pallas
-def test_can_use_pallas_estep_eligibility_gates(monkeypatch):
-    """GPU eligibility checks estep='auto', GPU device, 2D shape >= tile_b, and 1 <= n_mix <= 8."""
-    monkeypatch.setattr(pallas_mod, "array_is_on_gpu", lambda _arr: True)
+def test_cpu_fit_estep_auto_never_calls_pallas_kernel(monkeypatch, make_mixed_sources):
+    """Amica.fit with estep='auto' on CPU never dispatches to the GPU Pallas kernel."""
+    from jamica import Amica, AmicaConfig, accumulators
 
-    y_ok = jnp.zeros((4, 256), dtype=jnp.float32)
-    assert can_use_pallas_estep(y_ok, n_mix=1, estep="auto") is True
-    assert can_use_pallas_estep(y_ok, n_mix=8, estep="auto") is True
-    assert can_use_pallas_estep(y_ok, n_mix=3, estep="fused") is False
-    assert can_use_pallas_estep(y_ok, n_mix=3, estep="classic") is False
-    assert can_use_pallas_estep(y_ok, n_mix=0) is False
-    assert can_use_pallas_estep(y_ok, n_mix=9) is False
+    try:
+        cpu_devs = jax.devices("cpu")
+    except RuntimeError:
+        pytest.skip("requires a reachable JAX CPU device")
 
-    y_short = jnp.zeros((4, 255), dtype=jnp.float32)
-    assert can_use_pallas_estep(y_short, n_mix=3) is False
+    X = make_mixed_sources(n_comp=4, n_samples=600, seed=13)
+    orig = accumulators.pallas_fused_component_estep
+    calls = {"count": 0}
 
-    y_1d = jnp.zeros((512,), dtype=jnp.float32)
-    assert can_use_pallas_estep(y_1d, n_mix=3) is False
+    def _spy(*args, **kwargs):
+        calls["count"] += 1
+        return orig(*args, **kwargs)
 
-    monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", False)
-    assert can_use_pallas_estep(y_ok, n_mix=3) is False
-    monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", True)
-
-    monkeypatch.setattr(pallas_mod, "HAS_PALLAS", False)
-    assert can_use_pallas_estep(y_ok, n_mix=3) is False
+    monkeypatch.setattr(accumulators, "pallas_fused_component_estep", _spy)
+    jax.clear_caches()
+    try:
+        with jax.default_device(cpu_devs[0]):
+            Amica(
+                AmicaConfig(max_iter=3, do_newton=False, chunk_size=None, estep="auto"),
+                random_state=0,
+            ).fit(X)
+    finally:
+        jax.clear_caches()
+    assert calls["count"] == 0
 
 
 @requires_pallas
@@ -391,18 +383,6 @@ def test_compute_chunk_stats_pallas_dispatch_matches_default(monkeypatch, dtype,
         )
 
 
-@requires_pallas
-def test_canonical_ll_dtype_respects_disabled_x64():
-    """Requesting float64 LL accumulation degrades cleanly to float32 when x64 is off."""
-    prev = bool(pallas_mod.jax.config.x64_enabled)
-    pallas_mod.jax.config.update("jax_enable_x64", False)
-    try:
-        assert pallas_mod._canonical_ll_dtype(jnp.float32, jnp.float64) == jnp.float32
-        assert pallas_mod._canonical_ll_dtype(jnp.float32, None) == jnp.float32
-    finally:
-        pallas_mod.jax.config.update("jax_enable_x64", prev)
-
-
 @pytest.mark.gpu
 @requires_pallas
 @pytest.mark.parametrize("dtype", [jnp.float64, jnp.float32])
@@ -648,5 +628,31 @@ def test_gpu_estep_dispatch_policy(monkeypatch):
             random_state=0,
         ).fit(X_cpu)
         assert calls["count"] == 0
+
+    # 6. Eligibility boundaries: num_mix_comps=8 uses the kernel, 9 does not.
+    jax.clear_caches()
+    calls["count"] = 0
+    Amica(
+        AmicaConfig(num_mix_comps=8, max_iter=3, do_newton=False, chunk_size=None, estep="auto"),
+        random_state=0,
+    ).fit(X)
+    assert calls["count"] >= 1
+
+    jax.clear_caches()
+    calls["count"] = 0
+    Amica(
+        AmicaConfig(num_mix_comps=9, max_iter=3, do_newton=False, chunk_size=None, estep="auto"),
+        random_state=0,
+    ).fit(X)
+    assert calls["count"] == 0
+
+    # 7. Fewer than 256 samples falls back to the XLA fused E-step.
+    jax.clear_caches()
+    calls["count"] = 0
+    Amica(
+        AmicaConfig(max_iter=3, do_newton=False, chunk_size=None, estep="auto"),
+        random_state=0,
+    ).fit(X[:, :255])
+    assert calls["count"] == 0
 
     jax.clear_caches()
