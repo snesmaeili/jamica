@@ -631,6 +631,10 @@ def test_gpu_mixed_fit_avoids_tf32_early_minlrate_stop():
     res = Amica(cfg, random_state=0).fit(X)
     final_ll = float(res.log_likelihood[-1])
 
-    # Midpoints between TF32 (293 iter, -1.458758) and IEEE float32 (903 iter, -1.457622).
-    assert res.n_iter >= 600, f"expected >= 600 iterations (non-TF32 ~903), got {res.n_iter}"
-    assert final_ll > -1.4582, f"expected final LL > -1.4582 (non-TF32 ~-1.4576), got {final_ll}"
+    # Measured on H100 MIG 3g.40gb in job 8410630 (6 x 5,000 toy shifts, estep="auto"
+    # and "fused"): branch (IEEE float32) ended at -1.45764 to -1.45758 (897-995 iters)
+    # and main (TF32) at -1.45876 to -1.45842 (and -1.45833 in Part C); -1.4580 lies
+    # between the two groups with >= 3.6e-4 margin on the branch side and >= 4.2e-4 on
+    # the Part B main side (3.3e-4 in Part C).
+    assert res.n_iter >= 600, f"expected >= 600 iterations (non-TF32 ~900+), got {res.n_iter}"
+    assert final_ll > -1.4580, f"expected final LL > -1.4580 (non-TF32 ~-1.4576), got {final_ll}"
