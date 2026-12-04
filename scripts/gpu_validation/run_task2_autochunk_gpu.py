@@ -274,8 +274,12 @@ def child_run(spec_json: str) -> None:
     orig_gpu_budget_fn = solver_mod._gpu_memory_budget_bytes
     actual_gpu_memory_budgets_bytes: list[float | None] = []
 
-    def _spy_gpu_budget(memory_fraction: float = 0.25) -> float | None:
-        val = orig_gpu_budget_fn(memory_fraction)
+    def _spy_gpu_budget(memory_fraction: float = 0.25, *, device: Any = None) -> float | None:
+        val = (
+            orig_gpu_budget_fn(memory_fraction, device=device)
+            if device is not None
+            else orig_gpu_budget_fn(memory_fraction)
+        )
         actual_gpu_memory_budgets_bytes.append(None if val is None else float(val))
         return val
 

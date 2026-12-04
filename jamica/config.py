@@ -29,30 +29,33 @@ class AmicaConfig:
         ``log |det(sphere)|`` (and ``log |det(W)|`` for ``num_models == 1``) is
         added once in ``float64``. Sample-rejection log-likelihood passes and
         post-fit multi-model posteriors run in ``float64`` on ``float32``-rounded
-        data with chunks sized by the ``float32`` memory estimate. With default
-        stopping, ``"mixed"`` fits usually end at the learning-rate floor
-        (``minlrate``) rather than through ``min_dll`` because ``float32``
-        E-step LL quantization noise (~``6e-9`` per sample on synthetic
-        benchmarks) exceeds ``min_dll`` (``1e-9``): LL decreases halve the
-        learning-rate ceiling every ``max_decs`` decreases until
-        ``lrate <= minlrate`` (``3 * 27 + 1 = 82`` decreases under defaults).
-        On real 64-channel EEG (``ds004505`` sub-01, ``pcakeep=64``,
-        ``max_iter=5000``, tamia H100, job ``874221``), ``"mixed"`` stopped at
-        2,654 and 2,890 iterations while ``"float64"`` was still running at
-        5,000, with unmixing agreement Amari ``1.3e-4`` to ``3.3e-4`` and
-        ``|ΔLL|`` ``4.6e-5`` to ``8.3e-5``. If you want full ``"float64"``-level
-        convergence after a fast ``"mixed"`` fit, continue in ``"float64"`` from
-        the ``"mixed"`` result by passing ``init_weights`` and ``init_params``
-        including ``"A"`` (``223`` to ``1,022`` extra iterations on the
-        6 x 5,000 Laplace benchmark). On GPU, default TF32 matrix
-        multiplication triggered that ``minlrate`` stop much earlier and
-        lowered the final LL; ``"mixed"`` mode requests full IEEE ``float32``
-        precision (``jax.lax.Precision.HIGHEST``) on GPU E-step matrix
-        multiplications to avoid TF32 truncation. By contrast, ``"float32"``
-        leaves JAX's default matrix multiplication precision unchanged, which
-        uses 10-bit-mantissa TF32 on NVIDIA Ampere/Hopper and newer GPUs. On
-        real 64-channel EEG (``ds004505``, 1,000-iteration cap), ``"float32"``
-        fits stopped early at 511-551 iterations on an H100 MIG 3g.40gb slice
+        data, with chunks sized by the ``float64`` XLA memory estimate under
+        ``chunk_size="auto"``. Near convergence, iteration-to-iteration
+        ``|dLL|`` in ``"mixed"`` mode carries ``float32`` noise of roughly
+        ``1e-8`` (vs ``~5e-10`` in ``"float64"``), and per-sample ``float32``
+        E-step LL quantization noise (~``6e-9`` on synthetic benchmarks)
+        exceeds ``min_dll`` (``1e-9``). With default stopping, ``"mixed"`` fits
+        therefore usually end at the learning-rate floor (``minlrate``) rather
+        than through ``min_dll``: LL decreases halve the learning-rate ceiling
+        every ``max_decs`` decreases until ``lrate <= minlrate``
+        (``3 * 27 + 1 = 82`` decreases under defaults). On real 64-channel EEG
+        (``ds004505`` sub-01, ``pcakeep=64``, ``max_iter=5000``, tamia H100,
+        job ``874221``), ``"mixed"`` stopped at 2,654 and 2,890 iterations
+        while ``"float64"`` was still running at 5,000, with unmixing agreement
+        Amari ``1.3e-4`` to ``3.3e-4`` and ``|ΔLL|`` ``4.6e-5`` to ``8.3e-5``.
+        If you want full ``"float64"``-level convergence after a fast
+        ``"mixed"`` fit, continue in ``"float64"`` from the ``"mixed"`` result
+        by passing ``init_weights`` and ``init_params`` including ``"A"``
+        (``223`` to ``1,022`` extra iterations on the 6 x 5,000 Laplace
+        benchmark). On GPU, default TF32 matrix multiplication triggered that
+        ``minlrate`` stop much earlier and lowered the final LL; ``"mixed"``
+        mode requests full IEEE ``float32`` precision
+        (``jax.lax.Precision.HIGHEST``) on GPU E-step matrix multiplications
+        to avoid TF32 truncation. By contrast, ``"float32"`` leaves JAX's
+        default matrix multiplication precision unchanged, which uses
+        10-bit-mantissa TF32 on NVIDIA Ampere/Hopper and newer GPUs. On real
+        64-channel EEG (``ds004505``, 1,000-iteration cap), ``"float32"`` fits
+        stopped early at 511-551 iterations on an H100 MIG 3g.40gb slice
         (final LL ``1.8e-3`` to ``2.1e-3`` below ``"float64"``) and 423
         iterations on a full H100 (final LL ``6.4e-3`` below ``"float64"``),
         whereas ``"mixed"`` and ``"float64"`` both ran all 1,000 iterations on
@@ -162,11 +165,15 @@ class AmicaConfig:
         (default) blocks CPU fits at a cache-friendly size and blocks GPU fits
         only under VRAM pressure; ``None`` forces full-batch evaluation. On GPU
         with ``estep="auto"``, single-model fits size against the
-        register-resident kernel footprint and give rejection passes their own
-        chunk size from the XLA estimate in state dtype (``float64`` for
-        ``"float64"`` and ``"mixed"``, ``float32`` for ``"float32"``), whereas
-        ``num_models > 1`` keeps the XLA memory estimate because post-fit
-        posteriors and rejection passes run XLA.
+        register-resident kernel footprint, whereas ``num_models > 1`` keeps
+        the XLA memory estimate because post-fit posteriors and rejection
+        passes run XLA. Whenever sample-rejection log-likelihood passes or
+        post-fit multi-model posteriors run on a different path or in a
+        different dtype than the E-step (such as XLA passes on a kernel-sized
+        GPU fit, or ``float64`` passes under ``dtype="mixed"``), ``"auto"``
+        sizes those passes from the XLA memory estimate in state dtype
+        (``float64`` for ``"float64"`` and ``"mixed"``, ``float32`` for
+        ``"float32"``).
     estep : {"auto", "fused", "classic"}
         E-step implementation selector. Default is ``"auto"``.
 

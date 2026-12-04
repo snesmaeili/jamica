@@ -1202,8 +1202,10 @@ def test_fit_auto_chunk_size_gpu_pallas_contract(monkeypatch, make_mixed_sources
     # 1 MiB budget sits strictly between the Pallas (~328 KiB) and XLA (~2.25 MiB)
     # footprints for (8 components, 1000 samples, n_mix=3, float64).
     budget_bytes = 1024 * 1024
-    monkeypatch.setattr(solver_mod, "_active_device_is_gpu", lambda: True)
-    monkeypatch.setattr(solver_mod, "_gpu_memory_budget_bytes", lambda _frac: float(budget_bytes))
+    monkeypatch.setattr(solver_mod, "array_is_on_gpu", lambda _arr: True)
+    monkeypatch.setattr(
+        solver_mod, "_gpu_memory_budget_bytes", lambda _frac, **_kw: float(budget_bytes)
+    )
 
     xla_bps_3 = (1 + 2 * n_comp + 11 * n_comp * 3) * 8
     xla_chunk_3 = budget_bytes // xla_bps_3  # 466
@@ -1281,7 +1283,7 @@ def test_fit_auto_chunk_size_gpu_pallas_chunking_and_tile_fallbacks(
     pallas_bps = (1 + solver_mod._PALLAS_GPU_BUFFER_MULT * n_comp) * 8
     xla_bps_3 = (1 + 2 * n_comp + 11 * n_comp * 3) * 8
 
-    monkeypatch.setattr(solver_mod, "_active_device_is_gpu", lambda: True)
+    monkeypatch.setattr(solver_mod, "array_is_on_gpu", lambda _arr: True)
     if HAS_JAX:
         monkeypatch.setattr(pallas_mod, "HAS_PALLAS", True)
         monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", True)
@@ -1289,7 +1291,9 @@ def test_fit_auto_chunk_size_gpu_pallas_chunking_and_tile_fallbacks(
     # 1. Recording exceeding the Pallas hot-buffer budget still chunks cleanly into
     #    blocks >= _PALLAS_TILE_B while staying strictly larger than XLA's chunk.
     budget_chunked = 500 * pallas_bps  # 500 samples under Pallas, 72 under XLA
-    monkeypatch.setattr(solver_mod, "_gpu_memory_budget_bytes", lambda _frac: float(budget_chunked))
+    monkeypatch.setattr(
+        solver_mod, "_gpu_memory_budget_bytes", lambda _frac, **_kw: float(budget_chunked)
+    )
 
     m_pallas = Amica(
         AmicaConfig(max_iter=2, do_newton=False, chunk_size="auto", estep="auto"),
@@ -1317,7 +1321,9 @@ def test_fit_auto_chunk_size_gpu_pallas_chunking_and_tile_fallbacks(
     # 2. Budget too small for one 256-sample Pallas tile falls back to the XLA footprint
     #    because runtime dispatch falls back to XLA below _PALLAS_TILE_B.
     tiny_budget = 65_536  # fits ~199 samples under Pallas (< 256), 29 under XLA
-    monkeypatch.setattr(solver_mod, "_gpu_memory_budget_bytes", lambda _frac: float(tiny_budget))
+    monkeypatch.setattr(
+        solver_mod, "_gpu_memory_budget_bytes", lambda _frac, **_kw: float(tiny_budget)
+    )
     m_tiny = Amica(
         AmicaConfig(max_iter=2, do_newton=False, chunk_size="auto", estep="auto"),
         random_state=0,
@@ -1328,7 +1334,9 @@ def test_fit_auto_chunk_size_gpu_pallas_chunking_and_tile_fallbacks(
     # 3. Recording shorter than _PALLAS_TILE_B falls back to XLA even when the budget
     #    would fit all samples under the Pallas estimate.
     short_budget = 100_000  # fits 304 >= 255 under Pallas, 44 < 255 under XLA
-    monkeypatch.setattr(solver_mod, "_gpu_memory_budget_bytes", lambda _frac: float(short_budget))
+    monkeypatch.setattr(
+        solver_mod, "_gpu_memory_budget_bytes", lambda _frac, **_kw: float(short_budget)
+    )
     m_short = Amica(
         AmicaConfig(max_iter=2, do_newton=False, chunk_size="auto", estep="auto"),
         random_state=0,
@@ -1342,7 +1350,7 @@ def test_fit_auto_chunk_size_cpu_unchanged(monkeypatch, make_mixed_sources):
     import jamica.solver as solver_mod
     from jamica import Amica, AmicaConfig
 
-    monkeypatch.setattr(solver_mod, "_active_device_is_gpu", lambda: False)
+    monkeypatch.setattr(solver_mod, "array_is_on_gpu", lambda _arr: False)
     if HAS_JAX:
         monkeypatch.setattr(pallas_mod, "HAS_PALLAS", True)
         monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", True)
@@ -1394,8 +1402,10 @@ def test_fit_auto_chunk_size_gpu_pallas_rejection_uses_xla_chunk(monkeypatch, ma
     xla_bps_f64 = (1 + 2 * n_comp + 11 * n_comp * 3) * 8
     xla_chunk_f64 = budget_bytes // xla_bps_f64  # 466
 
-    monkeypatch.setattr(solver_mod, "_active_device_is_gpu", lambda: True)
-    monkeypatch.setattr(solver_mod, "_gpu_memory_budget_bytes", lambda _frac: float(budget_bytes))
+    monkeypatch.setattr(solver_mod, "array_is_on_gpu", lambda _arr: True)
+    monkeypatch.setattr(
+        solver_mod, "_gpu_memory_budget_bytes", lambda _frac, **_kw: float(budget_bytes)
+    )
 
     orig_loglik = solver_mod._compute_single_sample_loglik
     seen_chunk_sizes: list[int | None] = []
@@ -1469,8 +1479,10 @@ def test_fit_auto_chunk_size_gpu_pallas_rejection_uses_xla_chunk(monkeypatch, ma
         assert seen_chunk_sizes == [explicit_cs]
 
 
-def test_fit_auto_chunk_size_mixed_fused_rejection_matches_estep(monkeypatch, make_mixed_sources):
-    """Non-kernel mixed fits keep the E-step chunk size for rejection passes (main behaviour)."""
+def test_fit_auto_chunk_size_mixed_fused_rejection_uses_float64_xla_chunk(
+    monkeypatch, make_mixed_sources
+):
+    """Mixed estep='fused' sizes single-model float64 rejection with the float64 XLA estimate."""
     import jamica.solver as solver_mod
     from jamica import Amica, AmicaConfig
 
@@ -1479,10 +1491,14 @@ def test_fit_auto_chunk_size_mixed_fused_rejection_matches_estep(monkeypatch, ma
 
     budget_bytes = 1024 * 1024
     xla_bps_f32 = (1 + 2 * n_comp + 11 * n_comp * 3) * 4
-    xla_chunk_f32 = budget_bytes // xla_bps_f32  # 932 (< 1000, distinct from float64's 466)
+    xla_bps_f64 = (1 + 2 * n_comp + 11 * n_comp * 3) * 8
+    xla_chunk_f32 = budget_bytes // xla_bps_f32  # 932 (< 1000)
+    xla_chunk_f64 = budget_bytes // xla_bps_f64  # 466
 
-    monkeypatch.setattr(solver_mod, "_active_device_is_gpu", lambda: True)
-    monkeypatch.setattr(solver_mod, "_gpu_memory_budget_bytes", lambda _frac: float(budget_bytes))
+    monkeypatch.setattr(solver_mod, "array_is_on_gpu", lambda _arr: True)
+    monkeypatch.setattr(
+        solver_mod, "_gpu_memory_budget_bytes", lambda _frac, **_kw: float(budget_bytes)
+    )
     if HAS_JAX:
         monkeypatch.setattr(pallas_mod, "HAS_PALLAS", True)
         monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", True)
@@ -1511,7 +1527,283 @@ def test_fit_auto_chunk_size_mixed_fused_rejection_matches_estep(monkeypatch, ma
     )
     model.fit(X)
     assert model.effective_chunk_size_ == xla_chunk_f32
-    assert seen_chunk_sizes == [model.effective_chunk_size_]
+    assert seen_chunk_sizes == [xla_chunk_f64]
+
+
+def test_fit_auto_chunk_size_mixed_fused_multimodel_passes_use_float64_xla_chunk(
+    monkeypatch, make_mixed_sources
+):
+    """Mixed multi-model fits size both rejection and post-fit posteriors with float64 XLA."""
+    import jamica.multimodel as mm_mod
+    import jamica.solver as solver_mod
+    from jamica import Amica, AmicaConfig
+
+    n_comp, n_samples, n_models = 8, 1000, 2
+    X = make_mixed_sources(n_comp=n_comp, n_samples=n_samples, seed=47)
+
+    budget_bytes = 1024 * 1024
+    eff_nmix = 3 * n_models
+    xla_bps_f32 = (1 + 2 * n_comp + 11 * n_comp * eff_nmix) * 4
+    xla_bps_f64 = (1 + 2 * n_comp + 11 * n_comp * eff_nmix) * 8
+    xla_chunk_f32 = budget_bytes // xla_bps_f32  # 480 (< 1000)
+    xla_chunk_f64 = budget_bytes // xla_bps_f64  # 240
+
+    monkeypatch.setattr(solver_mod, "array_is_on_gpu", lambda _arr: True)
+    monkeypatch.setattr(
+        solver_mod, "_gpu_memory_budget_bytes", lambda _frac, **_kw: float(budget_bytes)
+    )
+
+    orig_mm_loglik = mm_mod.compute_model_sample_loglik
+    orig_mm_post = mm_mod.compute_model_posteriors
+    seen_reject: list[int | None] = []
+    seen_post: list[int | None] = []
+
+    def _spy_mm_loglik(*args, **kwargs):
+        seen_reject.append(kwargs.get("chunk_size"))
+        return orig_mm_loglik(*args, **kwargs)
+
+    def _spy_mm_post(*args, **kwargs):
+        seen_post.append(kwargs.get("chunk_size"))
+        return orig_mm_post(*args, **kwargs)
+
+    monkeypatch.setattr(mm_mod, "compute_model_sample_loglik", _spy_mm_loglik)
+    monkeypatch.setattr(mm_mod, "compute_model_posteriors", _spy_mm_post)
+
+    model = Amica(
+        AmicaConfig(
+            dtype="mixed",
+            num_models=n_models,
+            max_iter=2,
+            do_newton=False,
+            do_reject=True,
+            rejstart=1,
+            numrej=1,
+            chunk_size="auto",
+            estep="fused",
+        ),
+        random_state=0,
+    )
+    model.fit(X)
+    assert model.effective_chunk_size_ == xla_chunk_f32
+    assert seen_reject == [xla_chunk_f64]
+    assert seen_post == [xla_chunk_f64]
+
+    # Explicit chunk_size (int or None) is forwarded unchanged to both passes.
+    for explicit_cs in (300, None):
+        seen_reject.clear()
+        seen_post.clear()
+        model_exp = Amica(
+            AmicaConfig(
+                dtype="mixed",
+                num_models=n_models,
+                max_iter=2,
+                do_newton=False,
+                do_reject=True,
+                rejstart=1,
+                numrej=1,
+                chunk_size=explicit_cs,
+                estep="fused",
+            ),
+            random_state=0,
+        )
+        model_exp.fit(X)
+        assert model_exp.effective_chunk_size_ == explicit_cs
+        assert seen_reject == [explicit_cs]
+        assert seen_post == [explicit_cs]
+
+
+def test_fit_auto_chunk_size_mixed_auto_multimodel_posteriors_use_float64_xla_chunk(
+    monkeypatch, make_mixed_sources
+):
+    """Mixed multi-model fits with do_reject=False still size posteriors with float64 XLA."""
+    import jamica.multimodel as mm_mod
+    import jamica.solver as solver_mod
+    from jamica import Amica, AmicaConfig
+
+    n_comp, n_samples, n_models = 8, 1000, 2
+    X = make_mixed_sources(n_comp=n_comp, n_samples=n_samples, seed=53)
+
+    budget_bytes = 1024 * 1024
+    eff_nmix = 3 * n_models
+    xla_bps_f32 = (1 + 2 * n_comp + 11 * n_comp * eff_nmix) * 4
+    xla_bps_f64 = (1 + 2 * n_comp + 11 * n_comp * eff_nmix) * 8
+    xla_chunk_f32 = budget_bytes // xla_bps_f32  # 480
+    xla_chunk_f64 = budget_bytes // xla_bps_f64  # 240
+
+    monkeypatch.setattr(solver_mod, "array_is_on_gpu", lambda _arr: True)
+    monkeypatch.setattr(
+        solver_mod, "_gpu_memory_budget_bytes", lambda _frac, **_kw: float(budget_bytes)
+    )
+
+    orig_mm_post = mm_mod.compute_model_posteriors
+    seen_post: list[int | None] = []
+
+    def _spy_mm_post(*args, **kwargs):
+        seen_post.append(kwargs.get("chunk_size"))
+        return orig_mm_post(*args, **kwargs)
+
+    monkeypatch.setattr(mm_mod, "compute_model_posteriors", _spy_mm_post)
+
+    model = Amica(
+        AmicaConfig(
+            dtype="mixed",
+            num_models=n_models,
+            max_iter=2,
+            do_newton=False,
+            do_reject=False,
+            chunk_size="auto",
+            estep="auto",
+        ),
+        random_state=0,
+    )
+    model.fit(X)
+    assert model.effective_chunk_size_ == xla_chunk_f32
+    assert seen_post == [xla_chunk_f64]
+
+
+def test_fit_auto_chunk_size_cpu_data_on_gpu_host_uses_cpu_blocking(
+    monkeypatch, make_mixed_sources
+):
+    """CPU-placed data on a GPU host uses CPU cache blocking under chunk_size='auto'."""
+    import jamica.solver as solver_mod
+    from jamica import Amica, AmicaConfig
+
+    # Simulate a GPU host where the global default device is a GPU, while the
+    # whitened array actually resides on CPU (array_is_on_gpu(data_white) is False).
+    monkeypatch.setattr(solver_mod, "_active_device_is_gpu", lambda: True)
+    monkeypatch.setattr(
+        solver_mod, "_gpu_memory_budget_bytes", lambda _frac, **_kw: float(4 * 1024**3)
+    )
+    if HAS_JAX:
+        monkeypatch.setattr(pallas_mod, "HAS_PALLAS", True)
+        monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", True)
+
+    X = make_mixed_sources(n_comp=2, n_samples=solver_mod._CPU_TARGET_BLOCK + 4096, seed=59)
+    X_cpu = jax.device_put(X, jax.devices("cpu")[0]) if HAS_JAX else X
+
+    model = Amica(
+        AmicaConfig(max_iter=1, do_newton=False, chunk_size="auto", estep="auto"),
+        random_state=0,
+    )
+    model.fit(X_cpu)
+    assert model.effective_chunk_size_ == solver_mod._CPU_TARGET_BLOCK
+
+
+def test_fit_auto_chunk_size_queries_target_gpu_memory_stats(monkeypatch, make_mixed_sources):
+    """Multi-GPU auto-chunking queries data_white's GPU, with safe fallback to jax.devices()."""
+    import jamica.solver as solver_mod
+    from jamica import Amica, AmicaConfig
+
+    n_comp, n_samples = 8, 1000
+    X = make_mixed_sources(n_comp=n_comp, n_samples=n_samples, seed=61)
+    xla_bps = (1 + 2 * n_comp + 11 * n_comp * 3) * 8
+
+    class _FakeDevice:
+        def __init__(self, platform: str, stats: dict[str, int] | None):
+            self.platform = platform
+            self._stats = stats
+            self.calls = 0
+
+        def memory_stats(self) -> dict[str, int] | None:
+            self.calls += 1
+            return self._stats
+
+    # gpu0 has a tight budget (500-sample XLA chunk); gpu1 fits full-batch (2000-sample budget).
+    fake_gpu0 = _FakeDevice("cuda", {"bytes_limit": 4 * 500 * xla_bps, "bytes_in_use": 0})
+    fake_gpu1 = _FakeDevice("cuda", {"bytes_limit": 4 * 2000 * xla_bps, "bytes_in_use": 0})
+    fake_cpu = _FakeDevice("cpu", None)
+
+    devices_box: dict[str, object] = {"fn": lambda: [fake_gpu0, fake_gpu1]}
+    orig_jax = solver_mod.jax
+
+    class _JaxDevicesProxy:
+        def devices(self):
+            fn = devices_box["fn"]
+            assert callable(fn)
+            return fn()
+
+        def __getattr__(self, name: str):
+            return getattr(orig_jax, name)
+
+    monkeypatch.setattr(solver_mod, "jax", _JaxDevicesProxy())
+    monkeypatch.setattr(solver_mod, "array_is_on_gpu", lambda _arr: True)
+
+    # 1. Concrete GPU device on data_white queries gpu1 directly, not gpu0.
+    monkeypatch.setattr(solver_mod, "_array_gpu_device", lambda _arr: fake_gpu1)
+    m_gpu1 = Amica(
+        AmicaConfig(max_iter=1, do_newton=False, chunk_size="auto", estep="fused"),
+        random_state=0,
+    )
+    m_gpu1.fit(X)
+    assert m_gpu1.effective_chunk_size_ is None
+    assert fake_gpu1.calls == 1
+    assert fake_gpu0.calls == 0
+
+    # 2. When no concrete GPU device is extracted, falls back to first GPU in jax.devices().
+    monkeypatch.setattr(solver_mod, "_array_gpu_device", lambda _arr: None)
+    m_fallback = Amica(
+        AmicaConfig(max_iter=1, do_newton=False, chunk_size="auto", estep="fused"),
+        random_state=0,
+    )
+    m_fallback.fit(X)
+    assert m_fallback.effective_chunk_size_ == 500
+    assert fake_gpu0.calls == 1
+
+    # 3. If jax.devices() reports no GPUs or raises, falls back cleanly to system-RAM sizing.
+    devices_box["fn"] = lambda: [fake_cpu]
+    m_no_gpu = Amica(
+        AmicaConfig(max_iter=1, do_newton=False, chunk_size="auto", estep="fused"),
+        random_state=0,
+    )
+    m_no_gpu.fit(X)
+    assert m_no_gpu.effective_chunk_size_ is None
+
+    def _raise_devices():
+        raise RuntimeError("backend unavailable")
+
+    devices_box["fn"] = _raise_devices
+    m_err = Amica(
+        AmicaConfig(max_iter=1, do_newton=False, chunk_size="auto", estep="fused"),
+        random_state=0,
+    )
+    m_err.fit(X)
+    assert m_err.effective_chunk_size_ is None
+
+
+def test_array_gpu_device_handles_gpu_non_jax_and_device_errors(monkeypatch):
+    """_array_gpu_device extracts single concrete GPU devices and safely returns None otherwise."""
+    from types import SimpleNamespace
+
+    import jamica.solver as solver_mod
+
+    class _FakeTracer:
+        pass
+
+    class _FakeArray:
+        def __init__(self, devices=None, *, raise_on_devices: bool = False):
+            self._devices = devices
+            self._raise = raise_on_devices
+
+        def devices(self):
+            if self._raise:
+                raise RuntimeError("devices unavailable")
+            return self._devices
+
+    fake_jax = SimpleNamespace(Array=_FakeArray, core=SimpleNamespace(Tracer=_FakeTracer))
+    monkeypatch.setattr(solver_mod, "HAS_JAX", True)
+    monkeypatch.setattr(solver_mod, "jax", fake_jax)
+
+    class _Dev:
+        def __init__(self, platform: str):
+            self.platform = platform
+
+    gpu_dev = _Dev("cuda")
+    cpu_dev = _Dev("cpu")
+
+    assert solver_mod._array_gpu_device(np.zeros((2, 2))) is None
+    assert solver_mod._array_gpu_device(_FakeArray(raise_on_devices=True)) is None
+    assert solver_mod._array_gpu_device(_FakeArray({gpu_dev})) is gpu_dev
+    assert solver_mod._array_gpu_device(_FakeArray({cpu_dev})) is None
 
 
 @pytest.mark.gpu

@@ -56,6 +56,54 @@ jobs:
             uv pip install -e ".[mne,test,viz,icalabel]" --system
           fi
 
+      - name: Print CPU and BLAS diagnostics
+        shell: bash
+        continue-on-error: true
+        run: |
+          python - <<'PY'
+          import platform
+          import pprint
+          import subprocess
+          import sys
+
+          import numpy as np
+
+          print("=== Platform / CPU ===")
+          print("platform.platform():", platform.platform())
+          print("platform.machine():", platform.machine())
+          print("platform.processor():", platform.processor())
+
+          if sys.platform == "win32":
+              cmd = [
+                  "powershell",
+                  "-NoProfile",
+                  "-Command",
+                  "Get-CimInstance Win32_Processor | Select-Object -ExpandProperty Name",
+              ]
+          elif sys.platform == "darwin":
+              cmd = ["sysctl", "-n", "machdep.cpu.brand_string"]
+          else:
+              cmd = ["lscpu"]
+
+          try:
+              out = subprocess.run(cmd, check=False, capture_output=True, text=True)
+              print(f"CPU model ({' '.join(cmd)}):")
+              print(out.stdout.strip() or out.stderr.strip())
+          except Exception as exc:
+              print(f"CPU model lookup failed: {exc}")
+
+          print("=== NumPy config ===")
+          np.show_config()
+
+          print("=== threadpoolctl ===")
+          try:
+              import threadpoolctl
+
+              pprint.pprint(threadpoolctl.threadpool_info())
+          except ImportError:
+              print("threadpoolctl not installed")
+          PY
+
       - name: Run tests
         shell: bash
         env:
