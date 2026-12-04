@@ -1,4 +1,4 @@
-"""Shared measurement helpers for ``jamica.benchmark`` scripts."""
+"""Shared measurement helpers for profiling scripts under ``benchmarks/``."""
 
 from __future__ import annotations
 

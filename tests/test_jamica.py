@@ -1688,13 +1688,9 @@ def test_transform_inverse_handles_center_multimodel_and_meg_scale():
     np.testing.assert_allclose(m_meg.inverse_transform(m_meg.transform(X_meg)), X_meg, rtol=1e-8)
 
 
-def test_save_load_pca_scaled_and_multimodel(tmp_path, monkeypatch):
+def test_save_load_pca_scaled_and_multimodel(tmp_path):
     """save/load preserves pcakeep < n_channels, data_scale != 1, and num_models > 1."""
-    import sys
-    from types import SimpleNamespace
-
     from jamica import Amica, AmicaConfig
-    from jamica.benchmark._measure import peak_rss_gib
 
     rng = np.random.default_rng(17)
 
@@ -1750,7 +1746,23 @@ def test_save_load_pca_scaled_and_multimodel(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="W file size"):
         Amica.load(tmp_path / "mm")
 
-    # Shared benchmark peak_rss_gib helper and Windows/psutil/unavailable fallbacks
+
+def test_benchmark_peak_rss_gib(monkeypatch):
+    """Shared benchmark peak_rss_gib helper and Windows/psutil/unavailable fallbacks."""
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    measure_path = Path(__file__).resolve().parents[1] / "benchmarks" / "_measure.py"
+    if not measure_path.is_file():
+        pytest.skip("benchmarks/_measure.py is not packaged in sdist distributions")
+
+    spec = importlib.util.spec_from_file_location("benchmarks._measure", measure_path)
+    assert spec is not None and spec.loader is not None
+    measure_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(measure_mod)
+    peak_rss_gib = measure_mod.peak_rss_gib
+
     rss = peak_rss_gib()
     assert np.isfinite(rss) and rss > 0.0
 
