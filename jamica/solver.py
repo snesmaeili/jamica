@@ -715,8 +715,8 @@ def _steps_until_scan_boundary(
     iteration: int,
     max_iter: int,
     *,
-    do_newton: bool,
-    newt_start: int,
+    do_newton: bool = False,
+    newt_start: int = 0,
     do_reject: bool,
     rejstart: int,
     rejint: int,
@@ -728,15 +728,14 @@ def _steps_until_scan_boundary(
     """Return consecutive iterations from ``iteration`` before the next phase boundary.
 
     A batched ``jax.lax.scan`` block may run across ``k`` iterations only when
-    none of them crosses ``max_iter``, enters the Newton phase mid-block,
-    triggers likelihood-based sample rejection, or lands on a checkpoint write
-    boundary.
+    none of them crosses ``max_iter``, triggers likelihood-based sample
+    rejection, or lands on a checkpoint write boundary. The Newton transition
+    at ``newt_start`` is handled dynamically inside the compiled scan graph, so
+    it does not require splitting blocks or triggering a second XLA compile.
     """
+    del do_newton, newt_start
     rem = max_iter - iteration
     step = iteration + 1
-
-    if do_newton and step < newt_start:
-        rem = min(rem, newt_start - step)
 
     if do_reject and numrej > 0 and rej_count < numrej and rejint > 0:
         if step <= rejstart:
@@ -2553,7 +2552,7 @@ class Amica:
                 )
 
         iteration = 0
-        compiled_scan_keys: set[tuple[bool, bool]] = set()
+        compiled_scan_keys: set[bool] = set()
         while iteration < self.config.max_iter:
             steps_before_boundary = (
                 _steps_until_scan_boundary(
@@ -2574,14 +2573,14 @@ class Amica:
             )
             if _scan_fn is not None and steps_before_boundary >= 1:
                 block_start = time.perf_counter()
-                in_newton_phase = bool(
-                    newton_active(do_newton_static, iteration, self.config.newt_start)
-                )
                 # Isolate first-call XLA compilation to a single iteration whenever
-                # the compiled scan signature changes (fit start, Newton-phase entry,
-                # or first masked iteration after sample rejection activates
-                # sample_weight_jax) without compiling a separate single-step graph.
-                scan_compile_key = (in_newton_phase, sample_weight_jax is not None)
+                # the compiled scan signature changes (fit start, or first masked
+                # iteration after sample rejection activates sample_weight_jax)
+                # without compiling a separate single-step graph. Keeping
+                # compute_newton=do_newton_static avoids a second large XLA
+                # compile at newt_start while still skipping Newton accumulators
+                # statically when do_newton=False.
+                scan_compile_key = sample_weight_jax is not None
                 is_phase_compile_iter = scan_compile_key not in compiled_scan_keys
                 compiled_scan_keys.add(scan_compile_key)
                 n_steps_now = (
@@ -2624,7 +2623,7 @@ class Amica:
                     update_beta_static,
                     update_rho_static,
                     sample_weight=sample_weight_jax,
-                    compute_newton=in_newton_phase,
+                    compute_newton=do_newton_static,
                     sched_state=sched_state,
                     n_steps=jnp.asarray(n_steps_now, dtype=jnp.int32),
                     block_steps=_scan_steps,
@@ -2671,14 +2670,17 @@ class Amica:
                         elapsed_times.append(iter_elapsed)
                         break
 
-                    if in_newton_phase:
+                    iter_in_newton = bool(
+                        newton_active(do_newton_static, iter_k, self.config.newt_start)
+                    )
+                    if iter_in_newton:
                         if newton_used_val:
                             newton_count += 1
                         else:
                             natgrad_fallback_count += 1
 
                     if iter_k % 10 == 0:
-                        if in_newton_phase:
+                        if iter_in_newton:
                             mode = "N" if newton_used_val else "ng"
                             logger.info(
                                 "Iter %4d: LL = %.6f, lrate = %.2e [%s]",
@@ -2756,10 +2758,7 @@ class Amica:
                     )
 
             if _scan_fn is not None:
-                in_newton_phase_single = bool(
-                    newton_active(do_newton_static, iteration, self.config.newt_start)
-                )
-                compiled_scan_keys.add((in_newton_phase_single, sample_weight_jax is not None))
+                compiled_scan_keys.add(sample_weight_jax is not None)
                 (
                     W_new,
                     A_new,
@@ -2797,7 +2796,7 @@ class Amica:
                     update_beta_static,
                     update_rho_static,
                     sample_weight=sample_weight_jax,
-                    compute_newton=in_newton_phase_single,
+                    compute_newton=do_newton_static,
                     sched_state=sched_state,
                     n_steps=jnp.asarray(1, dtype=jnp.int32),
                     block_steps=_scan_steps,
@@ -2815,8 +2814,10 @@ class Amica:
                     "sched_state": sched_state,
                 }
                 if _supports_newton_skip:
-                    step_kwargs["compute_newton"] = bool(
-                        newton_active(do_newton_static, iteration, self.config.newt_start)
+                    step_kwargs["compute_newton"] = (
+                        do_newton_static
+                        if HAS_JAX
+                        else bool(newton_active(do_newton_static, iteration, self.config.newt_start))
                     )
 
                 (
