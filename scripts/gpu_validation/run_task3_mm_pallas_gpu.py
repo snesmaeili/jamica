@@ -177,7 +177,7 @@ def array_sha256(arr: np.ndarray) -> str:
     """Return a deterministic SHA-256 digest of a NumPy array's dtype, shape, and bytes."""
     c_arr = np.ascontiguousarray(arr)
     h = hashlib.sha256()
-    h.update(f"{c_arr.dtype.str}:{c_arr.shape}:".encode("utf-8"))
+    h.update(f"{c_arr.dtype.str}:{c_arr.shape}:".encode())
     h.update(c_arr.tobytes())
     return h.hexdigest()
 
@@ -263,7 +263,7 @@ def child_run(spec_json: str) -> None:
     num_models = int(spec["num_models"])
     n_mix = int(spec.get("num_mix_comps", 3))
     estep_mode = _parse_estep(str(spec.get("estep", "auto")))
-    chunk_size = spec.get("chunk_size", None)
+    chunk_size = spec.get("chunk_size")
 
     # Spy on multi-model Pallas kernel entrypoints (tracing-time only; zero steady overhead).
     mm_pallas_calls = {"sll": 0, "est": 0}
@@ -355,7 +355,9 @@ def child_run(spec_json: str) -> None:
     w_arr = np.asarray(res.unmixing_matrix_white_)
     gm_arr = np.asarray(res.gm_)
     post_arr = (
-        np.asarray(res.model_posteriors_) if getattr(res, "model_posteriors_", None) is not None else None
+        np.asarray(res.model_posteriors_)
+        if getattr(res, "model_posteriors_", None) is not None
+        else None
     )
 
     save_prefix = spec.get("save_arrays_prefix")
@@ -829,9 +831,7 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def _compare_pair_arrays(
-    a_rec: dict[str, Any], b_rec: dict[str, Any]
-) -> dict[str, Any]:
+def _compare_pair_arrays(a_rec: dict[str, Any], b_rec: dict[str, Any]) -> dict[str, Any]:
     """Compare saved W, gm, and model_posteriors arrays between two runs."""
     w_a = np.load(a_rec["saved_paths"]["W"])
     w_b = np.load(b_rec["saved_paths"]["W"])
@@ -953,7 +953,10 @@ def main(argv: list[str] | None = None) -> None:
             f"{spec['part']}/r{spec.get('round')}/{spec['build']}/M{spec['num_models']}"
             f"/{spec['dtype']}/estep={spec['estep']}/cs={spec['chunk_size']}"
         )
-        print(f"[RUN] {tag} max_iter={spec['max_iter']} det={spec.get('deterministic_ops')}", flush=True)
+        print(
+            f"[RUN] {tag} max_iter={spec['max_iter']} det={spec.get('deterministic_ops')}",
+            flush=True,
+        )
         rec, warns = run_child(spec)
         if warns:
             all_ptxas_warnings.append({"tag": tag, "warnings": warns})
@@ -964,7 +967,8 @@ def main(argv: list[str] | None = None) -> None:
             print(
                 f"  -> n_iter={rec['n_iter']} final_ll={rec['final_ll']:.8f} "
                 f"steady_ms={rec['steady_ms_per_iter']} mm_pallas={rec['mm_pallas_dispatched']} "
-                f"peak_gib={rec['peak_vram_gib']} before_post_gib={rec['peak_vram_before_posteriors_gib']} "
+                f"peak_gib={rec['peak_vram_gib']} "
+                f"before_post_gib={rec['peak_vram_before_posteriors_gib']} "
                 f"W_sha={rec['W_sha256'][:12]} ptxas_warn={len(warns)}",
                 flush=True,
             )
@@ -1004,7 +1008,12 @@ def main(argv: list[str] | None = None) -> None:
         for m in models_a:
             f64_auto = a_recs.get(("A1_1iter_kernel_check", 1, "branch", m, "float64", "auto"))
             f64_fused = a_recs.get(("A1_1iter_kernel_check", 1, "branch", m, "float64", "fused"))
-            if f64_auto and f64_fused and f64_auto.get("status") == "ok" and f64_fused.get("status") == "ok":
+            if (
+                f64_auto
+                and f64_fused
+                and f64_auto.get("status") == "ok"
+                and f64_fused.get("status") == "ok"
+            ):
                 diff64 = _compare_pair_arrays(f64_auto, f64_fused)
                 thresh64 = 1e-10 * diff64["max_abs_W_ref"]
                 part_a1_1iter_comparisons.append(
