@@ -53,12 +53,6 @@ from ._ggd import (
     ggd_log_coeff,
     ggd_source_loglik,
 )
-from ._pallas_ggd import (
-    array_is_on_gpu,
-    can_use_pallas_estep_mm,
-    pallas_mm_source_loglik,
-    pallas_mm_weighted_estep,
-)
 from ._schedule import (
     ScheduleConfig,
     ScheduleState,
@@ -68,7 +62,7 @@ from ._schedule import (
     newton_active,
     select_schedule,
 )
-from .backend import HAS_JAX, jax, jnp
+from .backend import HAS_JAX, array_is_on_gpu, jax, jnp
 from .likelihood import compute_log_det_W
 from .updates import (
     _rescale_columns,
@@ -181,14 +175,24 @@ def _compute_chunk_stats_mm_jit(
     )
     ldW_all = jax.vmap(compute_log_det_W)(W_all) if log_det_W_all is None else log_det_W_all
 
-    use_pallas = can_use_pallas_estep_mm(y_all, alpha_all.shape[1], estep=estep)
+    use_pallas = False
+    if estep == "auto" and array_is_on_gpu(y_all):
+        # Import _pallas_ggd lazily on the GPU auto-estep path only so CPU and
+        # NumPy fits never import jax.experimental.pallas.
+        _can_use_pallas_mm = globals().get("can_use_pallas_estep_mm")
+        if _can_use_pallas_mm is None:
+            from ._pallas_ggd import can_use_pallas_estep_mm as _can_use_pallas_mm
+        use_pallas = _can_use_pallas_mm(y_all, alpha_all.shape[1], estep=estep)
     if use_pallas:
         lc_all = (
             jax.vmap(partial(ggd_log_coeff, dtype=dtype))(alpha_all, beta_all, rho_all)
             if log_coeff_all is None
             else log_coeff_all
         )
-        src_ll_all = pallas_mm_source_loglik(
+        _pallas_mm_sll = globals().get("pallas_mm_source_loglik")
+        if _pallas_mm_sll is None:
+            from ._pallas_ggd import pallas_mm_source_loglik as _pallas_mm_sll
+        src_ll_all = _pallas_mm_sll(
             y_all,
             alpha_all,
             mu_all,
@@ -257,6 +261,9 @@ def _compute_chunk_stats_mm_jit(
     )
 
     if use_pallas:
+        _pallas_mm_est = globals().get("pallas_mm_weighted_estep")
+        if _pallas_mm_est is None:
+            from ._pallas_ggd import pallas_mm_weighted_estep as _pallas_mm_est
         (
             (
                 resp_sum,
@@ -268,7 +275,7 @@ def _compute_chunk_stats_mm_jit(
                 lambda_numer,
             ),
             g_all,
-        ) = pallas_mm_weighted_estep(
+        ) = _pallas_mm_est(
             y_all,
             alpha_all,
             mu_all,
@@ -868,3 +875,16 @@ def compute_model_posteriors(
     """
     args = (W_all, c_all, alpha_all, mu_all, beta_all, rho_all, gm)
     return _blocked_posteriors(data_white, args, log_det_sphere, chunk_size, lambda r: r[2])
+
+
+def __getattr__(name: str):
+    """Lazily resolve GPU-only Pallas helpers on explicit attribute access."""
+    if name in (
+        "can_use_pallas_estep_mm",
+        "pallas_mm_source_loglik",
+        "pallas_mm_weighted_estep",
+    ):
+        from . import _pallas_ggd
+
+        return getattr(_pallas_ggd, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

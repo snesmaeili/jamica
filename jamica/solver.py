@@ -16,11 +16,6 @@ from typing import Any
 import numpy as np
 
 from ._ggd import resolve_rho_mode
-from ._pallas_ggd import (
-    _PALLAS_TILE_B,
-    array_is_on_gpu,
-    pallas_estep_eligible_for_shape,
-)
 from ._schedule import (
     ScheduleConfig,
     ScheduleState,
@@ -33,7 +28,7 @@ from ._schedule import (
     rejection_due,
     select_schedule,
 )
-from .backend import HAS_JAX, jax, jnp
+from .backend import HAS_JAX, array_is_on_gpu, jax, jnp
 from .config import AmicaConfig
 from .exceptions import JamicaConvergenceWarning
 from .likelihood import (
@@ -1913,10 +1908,17 @@ def _choose_chunk_size_with_source(
     eff_nmix = n_mix_comps * max(1, num_models)
     xla_bytes_per_sample = int((1 + 2 * n_components + 11 * n_components * eff_nmix) * dtype_size)
 
-    use_pallas = on_gpu and pallas_estep_eligible_for_shape(
-        n_samples, n_mix_comps, estep=estep, num_models=num_models
-    )
     used_pallas = False
+    if on_gpu and estep == "auto" and num_models == 1:
+        # Import _pallas_ggd lazily on the GPU auto-estep path only so CPU and
+        # NumPy fits never import jax.experimental.pallas.
+        from ._pallas_ggd import _PALLAS_TILE_B, pallas_estep_eligible_for_shape
+
+        use_pallas = pallas_estep_eligible_for_shape(
+            n_samples, n_mix_comps, estep=estep, num_models=num_models
+        )
+    else:
+        use_pallas = False
     if use_pallas:
         pallas_bytes_per_sample = int((1 + _PALLAS_GPU_BUFFER_MULT * n_components) * dtype_size)
         pallas_max_chunk = int(budget // pallas_bytes_per_sample)
