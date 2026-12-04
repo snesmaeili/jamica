@@ -33,6 +33,13 @@ Shapes (leading model axis M; n = n_components, J = num_mix_comps):
     c_all                 (M, n)
     alpha/mu/beta/rho_all (M, J, n)
     gm                    (M,)
+
+GPU notes: on GPU, bit-identical results between runs require
+``XLA_FLAGS="--xla_gpu_deterministic_ops=true"`` (29--35 s without vs
+77--87 s with on the four multi-model scan tests). Automatic chunk sizing
+(``chunk_size="auto"``) also keeps the XLA memory estimate for
+``num_models > 1`` because post-fit :func:`compute_model_posteriors` and
+sample-rejection :func:`compute_model_sample_loglik` run XLA.
 """
 
 from __future__ import annotations
@@ -45,6 +52,12 @@ from ._ggd import (
     ggd_forward_terms,
     ggd_log_coeff,
     ggd_source_loglik,
+)
+from ._pallas_ggd import (
+    array_is_on_gpu,
+    can_use_pallas_estep_mm,
+    pallas_mm_source_loglik,
+    pallas_mm_weighted_estep,
 )
 from ._schedule import (
     ScheduleConfig,
@@ -127,8 +140,11 @@ def _model_posteriors_from_data(
     return P, LL_t, v, y_all
 
 
-@partial(jax.jit, static_argnames=("rho_mode", "compute_rho", "compute_newton", "acc_dtype"))
-def compute_chunk_stats_mm(
+@partial(
+    jax.jit,
+    static_argnames=("rho_mode", "compute_rho", "compute_newton", "acc_dtype", "estep"),
+)
+def _compute_chunk_stats_mm_jit(
     data_white_chunk: jnp.ndarray,
     W_all: jnp.ndarray,
     c_all: jnp.ndarray,
@@ -146,16 +162,9 @@ def compute_chunk_stats_mm(
     log_det_W_all: jnp.ndarray | None = None,
     log_coeff_all: jnp.ndarray | None = None,
     acc_dtype=None,
+    estep: str = "auto",
 ) -> MMChunkStats:
-    """Multimodel E-step sufficient statistics for one time-chunk.
-
-    Evaluates the generalized-Gaussian forward terms once per model to obtain
-    per-model log-likelihoods and mixture responsibilities, computes model
-    posteriors ``v`` with a single shifted exponential, and derives every
-    v-weighted M-step accumulator from the cached forward terms without
-    repeating any ``log`` or ``exp`` pass. ``data_white_chunk`` is the
-    uncentered whitened data (each model subtracts its own ``c_h``).
-    """
+    """JIT-compiled implementation of :func:`compute_chunk_stats_mm`."""
     n_chunk = data_white_chunk.shape[1]
     dtype = W_all.dtype
     # Force IEEE float32 (not 10-bit TF32) on GPU matmuls in mixed mode
@@ -172,22 +181,48 @@ def compute_chunk_stats_mm(
     )
     ldW_all = jax.vmap(compute_log_det_W)(W_all) if log_det_W_all is None else log_det_W_all
 
-    if log_coeff_all is None:
-        fwd_fn = partial(ggd_forward_terms, rho_mode=rho_mode, need_log_abs=compute_rho)
-        y_sc_all, log_abs_all, tmpy_all, resp_all, src_ll_comp_all = jax.vmap(fwd_fn)(
-            y_all, alpha_all, mu_all, beta_all, rho_all
+    use_pallas = can_use_pallas_estep_mm(y_all, alpha_all.shape[1], estep=estep)
+    if use_pallas:
+        lc_all = (
+            jax.vmap(partial(ggd_log_coeff, dtype=dtype))(alpha_all, beta_all, rho_all)
+            if log_coeff_all is None
+            else log_coeff_all
         )
+        src_ll_all = pallas_mm_source_loglik(
+            y_all,
+            alpha_all,
+            mu_all,
+            beta_all,
+            rho_all,
+            rho_mode=rho_mode,
+            log_coeff_all=lc_all,
+        )
+        model_ll = src_ll_all + ldW_all[:, None] + log_det_sphere
     else:
-
-        def _fwd_with_coeff(y_h, a_h, m_h, b_h, r_h, lc_h):
-            return ggd_forward_terms(
-                y_h, a_h, m_h, b_h, r_h, rho_mode=rho_mode, need_log_abs=compute_rho, log_coeff=lc_h
+        if log_coeff_all is None:
+            fwd_fn = partial(ggd_forward_terms, rho_mode=rho_mode, need_log_abs=compute_rho)
+            y_sc_all, log_abs_all, tmpy_all, resp_all, src_ll_comp_all = jax.vmap(fwd_fn)(
+                y_all, alpha_all, mu_all, beta_all, rho_all
             )
+        else:
 
-        y_sc_all, log_abs_all, tmpy_all, resp_all, src_ll_comp_all = jax.vmap(_fwd_with_coeff)(
-            y_all, alpha_all, mu_all, beta_all, rho_all, log_coeff_all
-        )
-    model_ll = jnp.sum(src_ll_comp_all, axis=1) + ldW_all[:, None] + log_det_sphere
+            def _fwd_with_coeff(y_h, a_h, m_h, b_h, r_h, lc_h):
+                return ggd_forward_terms(
+                    y_h,
+                    a_h,
+                    m_h,
+                    b_h,
+                    r_h,
+                    rho_mode=rho_mode,
+                    need_log_abs=compute_rho,
+                    log_coeff=lc_h,
+                )
+
+            y_sc_all, log_abs_all, tmpy_all, resp_all, src_ll_comp_all = jax.vmap(_fwd_with_coeff)(
+                y_all, alpha_all, mu_all, beta_all, rho_all, log_coeff_all
+            )
+        model_ll = jnp.sum(src_ll_comp_all, axis=1) + ldW_all[:, None] + log_det_sphere
+
     _P, LL_t, v = _model_softmax(model_ll, gm)
 
     # Likelihood sample rejection (single global mask across models): fold the 0/1
@@ -221,34 +256,61 @@ def compute_chunk_stats_mm(
         else jnp.zeros((W_all.shape[0], W_all.shape[1]), dtype=dtype)
     )
 
-    def _accum_model(y_h, y_sc, log_abs_h, tmpy_h, resp_h, vw_h, beta_h, rho_h):
-        stats7, g = accumulate_from_ggd_terms(
-            y_sc,
-            log_abs_h,
-            tmpy_h,
-            resp_h,
-            beta_h,
-            rho_h,
-            vw_h,
+    if use_pallas:
+        (
+            (
+                resp_sum,
+                mu_numer,
+                mu_denom_le2,
+                beta_denom_le2,
+                rho_numer,
+                kappa_numer,
+                lambda_numer,
+            ),
+            g_all,
+        ) = pallas_mm_weighted_estep(
+            y_all,
+            alpha_all,
+            mu_all,
+            beta_all,
+            rho_all,
+            vw,
             rho_mode=rho_mode,
             compute_rho=compute_rho,
             compute_newton=compute_newton,
+            log_coeff_all=lc_all,
         )
-        gy = jnp.dot(g, y_h.T, **dot_kwargs)
-        return (gy, *stats7)
+        gy = jax.vmap(lambda g_h, y_h: jnp.dot(g_h, y_h.T, **dot_kwargs))(g_all, y_all)
+    else:
 
-    (
-        gy,
-        resp_sum,
-        mu_numer,
-        mu_denom_le2,
-        beta_denom_le2,
-        rho_numer,
-        kappa_numer,
-        lambda_numer,
-    ) = jax.vmap(_accum_model)(
-        y_all, y_sc_all, log_abs_all, tmpy_all, resp_all, vw, beta_all, rho_all
-    )
+        def _accum_model(y_h, y_sc, log_abs_h, tmpy_h, resp_h, vw_h, beta_h, rho_h):
+            stats7, g = accumulate_from_ggd_terms(
+                y_sc,
+                log_abs_h,
+                tmpy_h,
+                resp_h,
+                beta_h,
+                rho_h,
+                vw_h,
+                rho_mode=rho_mode,
+                compute_rho=compute_rho,
+                compute_newton=compute_newton,
+            )
+            gy = jnp.dot(g, y_h.T, **dot_kwargs)
+            return (gy, *stats7)
+
+        (
+            gy,
+            resp_sum,
+            mu_numer,
+            mu_denom_le2,
+            beta_denom_le2,
+            rho_numer,
+            kappa_numer,
+            lambda_numer,
+        ) = jax.vmap(_accum_model)(
+            y_all, y_sc_all, log_abs_all, tmpy_all, resp_all, vw, beta_all, rho_all
+        )
 
     return MMChunkStats(
         gy_partial=gy,
@@ -264,6 +326,69 @@ def compute_chunk_stats_mm(
         lambda_numer=lambda_numer,
         ll_sum=ll_sum,
         n_chunk=n_eff,
+    )
+
+
+def compute_chunk_stats_mm(
+    data_white_chunk: jnp.ndarray,
+    W_all: jnp.ndarray,
+    c_all: jnp.ndarray,
+    alpha_all: jnp.ndarray,
+    mu_all: jnp.ndarray,
+    beta_all: jnp.ndarray,
+    rho_all: jnp.ndarray,
+    gm: jnp.ndarray,
+    log_det_sphere: float,
+    sample_weight: jnp.ndarray | None = None,
+    *,
+    rho_mode: str = "general",
+    compute_rho: bool = True,
+    compute_newton: bool = True,
+    log_det_W_all: jnp.ndarray | None = None,
+    log_coeff_all: jnp.ndarray | None = None,
+    acc_dtype=None,
+    estep: str = "auto",
+) -> MMChunkStats:
+    """Multimodel E-step sufficient statistics for one time-chunk.
+
+    On GPU with ``estep="auto"`` and an eligible shape, dispatches to the
+    two-pass register-resident Pallas/Triton kernels (Pass 1 computes per-model
+    source log-likelihoods and posteriors ``v`` without materializing
+    ``(M, n_comp, n_mix, n_chunk)`` or ``(M, n_comp, n_chunk)`` intermediates;
+    Pass 2 accumulates all seven v-weighted sufficient statistics and score
+    ``g`` in registers). Otherwise evaluates the vectorized XLA generalized-
+    Gaussian forward pass once per model and derives every v-weighted M-step
+    accumulator from the cached forward terms. ``data_white_chunk`` is the
+    uncentered whitened data (each model subtracts its own ``c_h``).
+    """
+    ref_arr = (
+        data_white_chunk
+        if (
+            HAS_JAX
+            and isinstance(data_white_chunk, jax.Array)
+            and not isinstance(data_white_chunk, jax.core.Tracer)
+        )
+        else W_all
+    )
+    eff_estep = "fused" if (estep == "auto" and not array_is_on_gpu(ref_arr)) else estep
+    return _compute_chunk_stats_mm_jit(
+        data_white_chunk,
+        W_all,
+        c_all,
+        alpha_all,
+        mu_all,
+        beta_all,
+        rho_all,
+        gm,
+        log_det_sphere,
+        sample_weight,
+        rho_mode=rho_mode,
+        compute_rho=compute_rho,
+        compute_newton=compute_newton,
+        log_det_W_all=log_det_W_all,
+        log_coeff_all=log_coeff_all,
+        acc_dtype=acc_dtype,
+        estep=eff_estep,
     )
 
 
@@ -320,6 +445,7 @@ def accumulate_stats_mm(
     compute_rho: bool = True,
     compute_newton: bool = True,
     estep_dtype=None,
+    estep: str = "auto",
 ) -> MMChunkStats:
     """Accumulate multi-model E-step statistics, optionally blocking the time axis.
 
@@ -337,6 +463,16 @@ def accumulate_stats_mm(
     acc_dtype = W_all.dtype
     e_dtype = acc_dtype if estep_dtype is None else jnp.dtype(estep_dtype)
     mixed = e_dtype != acc_dtype
+    ref_arr = (
+        data_white
+        if (
+            HAS_JAX
+            and isinstance(data_white, jax.Array)
+            and not isinstance(data_white, jax.core.Tracer)
+        )
+        else W_all
+    )
+    eff_estep = "fused" if (estep == "auto" and not array_is_on_gpu(ref_arr)) else estep
 
     if not mixed and (block_size is None or block_size >= n_samples):
         return compute_chunk_stats_mm(
@@ -353,6 +489,7 @@ def accumulate_stats_mm(
             rho_mode=rho_mode,
             compute_rho=compute_rho,
             compute_newton=compute_newton,
+            estep=eff_estep,
         )
 
     # Hoist block-invariant per-model log |det(W)| and GGD normalizing weights.
@@ -410,6 +547,7 @@ def accumulate_stats_mm(
                 log_det_W_all=ldW_e,
                 log_coeff_all=log_coeff_e,
                 acc_dtype=acc_dtype,
+                estep=eff_estep,
             ),
             acc_dtype,
         )
@@ -445,6 +583,7 @@ def accumulate_stats_mm(
             log_det_W_all=ldW_e,
             log_coeff_all=log_coeff_e,
             acc_dtype=acc_dtype if mixed else None,
+            estep=eff_estep,
         )
         return _cast_stats_mm(stats, acc_dtype) if mixed else stats
 

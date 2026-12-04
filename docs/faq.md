@@ -76,7 +76,7 @@ ______________________________________________________________________
 
 Yes.
 
-AMICA supports fitting multiple ICA models (`num_models > 1`) to capture non-stationary data. See the examples and API documentation for details.
+AMICA supports fitting multiple ICA models (`num_models > 1`) to capture non-stationary data. On GPU, bit-identical results between runs require `XLA_FLAGS="--xla_gpu_deterministic_ops=true"` (on the four multi-model scan tests, enabling deterministic ops increased runtime from 29–35 s to 77–87 s), and `chunk_size="auto"` keeps the XLA memory estimate for `num_models > 1` because post-fit model posteriors and sample-rejection passes run XLA. See the examples and API documentation for details.
 
 ______________________________________________________________________
 

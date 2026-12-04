@@ -10,9 +10,10 @@ tensors are materialized in device memory.
 
 Availability is feature-detected lazily from :mod:`jax.experimental.pallas` so
 installations running the NumPy fallback or JAX versions without Pallas import
-this module with zero extra dependencies. The kernel is only dispatched on GPU
-backends via :func:`can_use_pallas_estep`; CPU and NumPy fits continue to use
-:func:`jamica._ggd.fused_component_estep` unchanged.
+this module with zero extra dependencies. The kernels are only dispatched on
+GPU backends via :func:`can_use_pallas_estep` (single-model) and
+:func:`can_use_pallas_estep_mm` (multi-model); CPU and NumPy fits continue to
+use the vectorized XLA path unchanged.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from typing import Any
 
 import numpy as np
 
-from ._ggd import _validate_rho_mode, fused_component_estep, ggd_log_coeff
+from ._ggd import _validate_rho_mode, fused_component_estep, ggd_log_coeff, ggd_source_loglik
 from .backend import HAS_JAX, jax, jnp
 
 pl: Any = None
@@ -92,11 +93,20 @@ def pallas_estep_eligible_for_shape(
     num_models: int = 1,
     tile_b: int = _PALLAS_TILE_B,
 ) -> bool:
-    """Return whether runtime, config, and shape support the Pallas GPU kernel.
+    """Return whether runtime, config, and shape support single-model Pallas auto-chunking.
 
     Checks everything required by :func:`can_use_pallas_estep` except device
     placement so auto-chunking and runtime dispatch share a single source of
     truth for eligibility boundaries.
+
+    Intentionally returns ``False`` for ``num_models > 1``: although the
+    multi-model EM loop dispatches to the register-resident Pallas GPU kernels
+    via :func:`can_use_pallas_estep_mm`, post-fit
+    :func:`~jamica.multimodel.compute_model_posteriors` and sample-rejection
+    :func:`~jamica.multimodel.compute_model_sample_loglik` still run XLA
+    (~0.56x XLA = 14.6-21.7 GiB full-batch on 64 x 785,328 float64, ~4.6x
+    above the Pallas EM peak), so multi-model auto-chunking keeps the XLA
+    memory estimate.
     """
     if estep != "auto" or num_models != 1:
         return False
@@ -107,6 +117,26 @@ def pallas_estep_eligible_for_shape(
     return n_samples >= tile_b
 
 
+def _can_use_pallas_common(
+    y: Any,
+    n_mix: int,
+    *,
+    estep: str,
+    tile_b: int,
+    expected_ndim: int,
+) -> bool:
+    """Shared eligibility check for 2D single-model and 3D multi-model kernels."""
+    if getattr(y, "ndim", 0) != expected_ndim:
+        return False
+    if any(dim < 1 for dim in y.shape[:-1]):
+        return False
+    if not pallas_estep_eligible_for_shape(
+        y.shape[-1], n_mix, estep=estep, num_models=1, tile_b=tile_b
+    ):
+        return False
+    return array_is_on_gpu(y)
+
+
 def can_use_pallas_estep(
     y: Any,
     n_mix: int,
@@ -114,20 +144,31 @@ def can_use_pallas_estep(
     estep: str = "auto",
     tile_b: int = _PALLAS_TILE_B,
 ) -> bool:
-    """Return whether the register-resident Pallas GPU kernel is eligible.
+    """Return whether the single-model register-resident Pallas GPU kernel is eligible.
 
     Requires ``estep == "auto"``, JAX with Pallas/Triton support, ``y`` placed
     on a GPU device, a 2D source activation tensor with at least ``tile_b``
     samples, and ``1 <= n_mix <= 8`` so the statically unrolled mixture loop
     stays register-resident.
     """
-    if getattr(y, "ndim", 0) != 2:
-        return False
-    if not pallas_estep_eligible_for_shape(
-        y.shape[1], n_mix, estep=estep, num_models=1, tile_b=tile_b
-    ):
-        return False
-    return array_is_on_gpu(y)
+    return _can_use_pallas_common(y, n_mix, estep=estep, tile_b=tile_b, expected_ndim=2)
+
+
+def can_use_pallas_estep_mm(
+    y_all: Any,
+    n_mix: int,
+    *,
+    estep: str = "auto",
+    tile_b: int = _PALLAS_TILE_B,
+) -> bool:
+    """Return whether the multi-model register-resident Pallas GPU kernel is eligible.
+
+    Requires ``estep == "auto"``, JAX with Pallas/Triton support, ``y_all``
+    placed on a GPU device, a 3D source activation tensor
+    ``(n_models, n_comp, n_samples)`` with at least ``tile_b`` samples, and
+    ``1 <= n_mix <= 8``.
+    """
+    return _can_use_pallas_common(y_all, n_mix, estep=estep, tile_b=tile_b, expected_ndim=3)
 
 
 def _canonical_ll_dtype(y_dtype: Any, ll_acc_dtype: Any) -> Any:
@@ -168,6 +209,7 @@ def pallas_fused_component_estep(
     tile_b: int = _PALLAS_TILE_B,
     return_ll_sum: bool = False,
     ll_acc_dtype: Any = None,
+    compute_ll: bool = True,
     interpret: bool = False,
 ) -> tuple[tuple[jnp.ndarray, ...], jnp.ndarray, jnp.ndarray]:
     """Register-resident Pallas/Triton fused GGD E-step.
@@ -207,6 +249,11 @@ def pallas_fused_component_estep(
     ll_acc_dtype : dtype or None, default=None
         Optional accumulation dtype (e.g. ``jnp.float64`` in mixed precision)
         used when ``return_ll_sum=True``.
+    compute_ll : bool, default=True
+        Whether to compute and return the source log-likelihood output. When
+        ``False`` (used by multi-model Pass 2, which already evaluated source
+        log-likelihoods in Pass 1), skips the ``log`` and output write and
+        returns a zero scalar placeholder.
     interpret : bool, default=False
         Run Pallas in CPU interpreter mode (for testing without a GPU).
 
@@ -218,8 +265,10 @@ def pallas_fused_component_estep(
         Weighted score function.
     source_ll_or_sum : jnp.ndarray
         Per-component log-likelihood of shape ``(n_comp, n_samples)`` when
-        ``return_ll_sum=False``, or the scalar weighted sum of dtype
-        ``ll_acc_dtype`` (default ``y.dtype``) when ``return_ll_sum=True``.
+        ``compute_ll=True`` and ``return_ll_sum=False``, the scalar weighted
+        sum of dtype ``ll_acc_dtype`` (default ``y.dtype``) when
+        ``compute_ll=True`` and ``return_ll_sum=True``, or a zero scalar
+        placeholder when ``compute_ll=False``.
     """
     _validate_rho_mode(rho_mode)
     if tile_b < 1 or (tile_b & (tile_b - 1)) != 0:
@@ -250,6 +299,8 @@ def pallas_fused_component_estep(
             compute_newton=compute_newton,
             log_coeff=log_coeff,
         )
+        if not compute_ll:
+            return stats7_fb, g_fb, jnp.asarray(0.0, dtype=ll_dtype)
         if return_ll_sum:
             return stats7_fb, g_fb, _reduce_source_ll(sll_fb, sample_weight, ll_dtype)
         return stats7_fb, g_fb, sll_fb
@@ -288,8 +339,10 @@ def pallas_fused_component_estep(
 
         g_out = refs[idx]
         idx += 1
-        sll_out = refs[idx]
-        idx += 1
+        sll_out = None
+        if compute_ll:
+            sll_out = refs[idx]
+            idx += 1
 
         u_sum_outs = refs[idx : idx + n_mix]
         idx += n_mix
@@ -356,7 +409,7 @@ def pallas_fused_component_estep(
 
         # Pass 2: mixture log-sum-exp and floored responsibilities in registers.
         if n_mix == 1:
-            sll_vec = log_w_list[0]
+            sll_vec = log_w_list[0] if compute_ll else None
             resp_list = [jnp.ones_like(y_vec)]
         else:
             shift = log_w_list[0]
@@ -366,20 +419,22 @@ def pallas_fused_component_estep(
             denom = shifted_list[0]
             for j in range(1, n_mix):
                 denom = denom + shifted_list[j]
-            sll_vec = shift + jnp.log(denom)
+            sll_vec = shift + jnp.log(denom) if compute_ll else None
             raw_resp = [shifted_list[j] / denom + eps15_v for j in range(n_mix)]
             r_sum = raw_resp[0]
             for j in range(1, n_mix):
                 r_sum = r_sum + raw_resp[j]
             resp_list = [raw_resp[j] / r_sum for j in range(n_mix)]
 
-        if return_ll_sum:
-            sll_terms = sll_vec * sw_vec if sw_vec is not None else sll_vec
-            if ll_dtype != dtype:
-                sll_terms = sll_terms.astype(ll_dtype)
-            sll_out[0, 0] = jnp.sum(sll_terms)
-        else:
-            sll_out[0, :] = sll_vec
+        if compute_ll:
+            assert sll_out is not None and sll_vec is not None
+            if return_ll_sum:
+                sll_terms = sll_vec * sw_vec if sw_vec is not None else sll_vec
+                if ll_dtype != dtype:
+                    sll_terms = sll_terms.astype(ll_dtype)
+                sll_out[0, 0] = jnp.sum(sll_terms)
+            else:
+                sll_out[0, :] = sll_vec
 
         # Pass 3: weighted score g and tile reductions for M-step statistics.
         g_acc = jnp.zeros_like(y_vec)
@@ -452,24 +507,22 @@ def pallas_fused_component_estep(
             in_args.append(arr)
             in_specs.append(pl.BlockSpec((1,), lambda c, t: (c,)))
 
-    if return_ll_sum:
-        sll_shape = jax.ShapeDtypeStruct((n_comp, n_tiles), ll_dtype)
-        sll_spec = pl.BlockSpec((1, 1), lambda c, t: (c, t))
-    else:
-        sll_shape = jax.ShapeDtypeStruct((n_comp, n_samples), dtype)
-        sll_spec = pl.BlockSpec((1, tile_b), lambda c, t: (c, t))
-
     n_stat_groups = 4 + int(compute_rho) + 2 * int(compute_newton)
-    out_shapes = [
-        jax.ShapeDtypeStruct((n_comp, n_samples), dtype),
-        sll_shape,
-        *(jax.ShapeDtypeStruct((n_comp, n_tiles), dtype) for _ in range(n_stat_groups * n_mix)),
-    ]
-    out_specs = [
-        pl.BlockSpec((1, tile_b), lambda c, t: (c, t)),
-        sll_spec,
-        *(pl.BlockSpec((1, 1), lambda c, t: (c, t)) for _ in range(n_stat_groups * n_mix)),
-    ]
+    out_shapes: list[Any] = [jax.ShapeDtypeStruct((n_comp, n_samples), dtype)]
+    out_specs: list[Any] = [pl.BlockSpec((1, tile_b), lambda c, t: (c, t))]
+    if compute_ll:
+        if return_ll_sum:
+            out_shapes.append(jax.ShapeDtypeStruct((n_comp, n_tiles), ll_dtype))
+            out_specs.append(pl.BlockSpec((1, 1), lambda c, t: (c, t)))
+        else:
+            out_shapes.append(jax.ShapeDtypeStruct((n_comp, n_samples), dtype))
+            out_specs.append(pl.BlockSpec((1, tile_b), lambda c, t: (c, t)))
+    out_shapes.extend(
+        jax.ShapeDtypeStruct((n_comp, n_tiles), dtype) for _ in range(n_stat_groups * n_mix)
+    )
+    out_specs.extend(
+        pl.BlockSpec((1, 1), lambda c, t: (c, t)) for _ in range(n_stat_groups * n_mix)
+    )
 
     compiler_params = (
         pltriton.CompilerParams() if (not interpret and pltriton is not None) else None
@@ -485,9 +538,12 @@ def pallas_fused_component_estep(
     )(*in_args)
 
     g_full = outs[0]
-    sll_full = jnp.sum(outs[1]) if return_ll_sum else outs[1]
-
-    idx = 2
+    if compute_ll:
+        sll_full = jnp.sum(outs[1]) if return_ll_sum else outs[1]
+        idx = 2
+    else:
+        sll_full = jnp.asarray(0.0, dtype=ll_dtype)
+        idx = 1
 
     def _next_stat() -> jnp.ndarray:
         nonlocal idx
@@ -530,10 +586,199 @@ def pallas_fused_component_estep(
         )
         stats7 = tuple(a + b for a, b in zip(stats7_full, stats7_tail, strict=True))
         g = jax.lax.dynamic_update_slice(g_full, g_tail, (0, n_full))
-        if return_ll_sum:
+        if not compute_ll:
+            sll_out_val = sll_full
+        elif return_ll_sum:
             sll_out_val = sll_full + _reduce_source_ll(sll_tail, sw_tail, ll_dtype)
         else:
             sll_out_val = jax.lax.dynamic_update_slice(sll_full, sll_tail, (0, n_full))
         return stats7, g, sll_out_val
 
     return stats7_full, g_full, sll_full
+
+
+def pallas_mm_source_loglik(
+    y_all: jnp.ndarray,
+    alpha_all: jnp.ndarray,
+    mu_all: jnp.ndarray,
+    beta_all: jnp.ndarray,
+    rho_all: jnp.ndarray,
+    *,
+    rho_mode: str = "general",
+    log_coeff_all: jnp.ndarray | None = None,
+    tile_b: int = _PALLAS_TILE_B,
+    interpret: bool = False,
+) -> jnp.ndarray:
+    """Register-resident Pallas/Triton Pass 1 for multi-model source log-likelihoods.
+
+    Computes the per-model total source log-likelihood summed over components,
+    shape ``(n_models, n_samples)``, matching
+    ``jax.vmap(ggd_source_loglik)(y_all, alpha_all, mu_all, beta_all, rho_all)``
+    without materializing ``(n_models, n_comp, n_mix, n_samples)`` or
+    ``(n_models, n_comp, n_samples)`` tensors in device memory.
+
+    Each ``(model, tile)`` program loops over components inside registers,
+    unrolling statically across the mixture axis ``n_mix``, and writes only
+    the summed ``(n_models, n_samples)`` result. Any trailing remainder shorter
+    than ``tile_b`` is evaluated with :func:`~jamica._ggd.ggd_source_loglik`
+    and written in place with :func:`jax.lax.dynamic_update_slice`.
+    """
+    _validate_rho_mode(rho_mode)
+    if tile_b < 1 or (tile_b & (tile_b - 1)) != 0:
+        raise ValueError(f"tile_b must be a positive power of two, got {tile_b}")
+    if y_all.ndim != 3:
+        raise ValueError(f"y_all must be 3D (n_models, n_comp, n_samples), got shape {y_all.shape}")
+    if not (HAS_JAX and HAS_PALLAS):
+        raise RuntimeError("jax.experimental.pallas is not available in this environment")
+
+    n_models, n_comp, n_samples = y_all.shape
+    n_mix = alpha_all.shape[1]
+    dtype = y_all.dtype
+    n_tiles = n_samples // tile_b
+    n_full = n_tiles * tile_b
+
+    if log_coeff_all is None:
+        log_coeff_all = jax.vmap(lambda a, b, r: ggd_log_coeff(a, b, r, dtype))(
+            alpha_all, beta_all, rho_all
+        )
+
+    def _xla_sll(y_slice: jnp.ndarray) -> jnp.ndarray:
+        return jax.vmap(
+            lambda y_h, a_h, m_h, b_h, r_h, lc_h: ggd_source_loglik(
+                y_h, a_h, m_h, b_h, r_h, rho_mode=rho_mode, log_coeff=lc_h
+            )
+        )(y_slice, alpha_all, mu_all, beta_all, rho_all, log_coeff_all)
+
+    if n_tiles == 0:
+        return _xla_sll(y_all)
+
+    need_rho = rho_mode == "general"
+    tiny = float(np.finfo(np.dtype(dtype)).tiny)
+
+    def _kernel(*refs):
+        idx = 0
+        y_ref = refs[idx]
+        idx += 1
+        mu_ref = refs[idx]
+        idx += 1
+        beta_ref = refs[idx]
+        idx += 1
+        rho_ref = refs[idx] if need_rho else None
+        if need_rho:
+            idx += 1
+        lc_ref = refs[idx]
+        idx += 1
+        out_ref = refs[idx]
+
+        m = pl.program_id(0)
+        t0 = pl.program_id(1) * tile_b
+        tiny_v = jnp.asarray(tiny, dtype=dtype)
+
+        def _body(c, acc):
+            y_vec = y_ref[m, c, pl.dslice(t0, tile_b)]
+            log_w_list = []
+            for j in range(n_mix):
+                m_j = mu_ref[m, j, c]
+                b_j = beta_ref[m, j, c]
+                lc_j = lc_ref[m, c, j, 0]
+                ys = b_j * (y_vec - m_j)
+                if rho_mode == "laplace":
+                    tmpy = jnp.abs(ys)
+                elif rho_mode == "gaussian":
+                    tmpy = ys * ys
+                else:
+                    assert rho_ref is not None
+                    r_j = rho_ref[m, j, c]
+                    safe_ay = jnp.maximum(jnp.abs(ys), tiny_v)
+                    tmpy = jnp.exp(r_j * jnp.log(safe_ay))
+                log_w_list.append(lc_j - tmpy)
+
+            if n_mix == 1:
+                comp_ll = log_w_list[0]
+            else:
+                shift = log_w_list[0]
+                for j in range(1, n_mix):
+                    shift = jnp.maximum(shift, log_w_list[j])
+                denom = jnp.exp(log_w_list[0] - shift)
+                for j in range(1, n_mix):
+                    denom = denom + jnp.exp(log_w_list[j] - shift)
+                comp_ll = shift + jnp.log(denom)
+            return acc + comp_ll
+
+        acc0 = jnp.zeros((tile_b,), dtype=dtype)
+        out_ref[m, pl.dslice(t0, tile_b)] = jax.lax.fori_loop(0, n_comp, _body, acc0)
+
+    # Pass y_all unsliced; grid (n_models, n_tiles) reads only the first n_tiles
+    # blocks, avoiding a full-array copy when n_samples % tile_b != 0.
+    in_args: list[Any] = [y_all, mu_all, beta_all]
+    if need_rho:
+        in_args.append(rho_all)
+    in_args.append(log_coeff_all)
+
+    compiler_params = (
+        pltriton.CompilerParams() if (not interpret and pltriton is not None) else None
+    )
+    src_ll_full = pl.pallas_call(
+        _kernel,
+        grid=(n_models, n_tiles),
+        out_shape=jax.ShapeDtypeStruct((n_models, n_samples), dtype),
+        compiler_params=compiler_params,
+        interpret=interpret,
+    )(*in_args)
+
+    if n_full < n_samples:
+        sll_tail = _xla_sll(y_all[:, :, n_full:])
+        return jax.lax.dynamic_update_slice(src_ll_full, sll_tail, (0, n_full))
+
+    return src_ll_full
+
+
+def pallas_mm_weighted_estep(
+    y_all: jnp.ndarray,
+    alpha_all: jnp.ndarray,
+    mu_all: jnp.ndarray,
+    beta_all: jnp.ndarray,
+    rho_all: jnp.ndarray,
+    model_weights: jnp.ndarray,
+    *,
+    rho_mode: str = "general",
+    compute_rho: bool = True,
+    compute_newton: bool = True,
+    log_coeff_all: jnp.ndarray | None = None,
+    tile_b: int = _PALLAS_TILE_B,
+    interpret: bool = False,
+) -> tuple[tuple[jnp.ndarray, ...], jnp.ndarray]:
+    """Register-resident Pallas/Triton Pass 2 for multi-model E-step stats and score ``g``.
+
+    Vmaps :func:`pallas_fused_component_estep` (with ``compute_ll=False``) over
+    the leading model axis so Triton launches a single
+    ``(n_models, n_comp, n_tiles)`` kernel without materializing
+    ``(n_models, n_comp, n_mix, n_samples)`` intermediates in device memory.
+    """
+    dtype = y_all.dtype
+    if log_coeff_all is None:
+        log_coeff_all = jax.vmap(lambda a, b, r: ggd_log_coeff(a, b, r, dtype))(
+            alpha_all, beta_all, rho_all
+        )
+
+    def _one_model(y_h, a_h, m_h, b_h, r_h, lc_h, w_h):
+        stats7, g, _ = pallas_fused_component_estep(
+            y_h,
+            a_h,
+            m_h,
+            b_h,
+            r_h,
+            w_h,
+            rho_mode=rho_mode,
+            compute_rho=compute_rho,
+            compute_newton=compute_newton,
+            log_coeff=lc_h,
+            tile_b=tile_b,
+            compute_ll=False,
+            interpret=interpret,
+        )
+        return stats7, g
+
+    return jax.vmap(_one_model)(
+        y_all, alpha_all, mu_all, beta_all, rho_all, log_coeff_all, model_weights
+    )

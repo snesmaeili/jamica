@@ -151,18 +151,20 @@ class AmicaConfig:
         Time-axis block size in samples for the E-step accumulator. ``"auto"``
         (default) blocks CPU fits at a cache-friendly size and blocks GPU fits
         only under VRAM pressure; ``None`` forces full-batch evaluation. On GPU
-        with ``estep="auto"``, when the auto size comes from the
-        register-resident kernel estimate, rejection passes get their own chunk
-        size from the XLA estimate in state dtype (``float64`` for ``"float64"``
-        and ``"mixed"``, ``float32`` for ``"float32"``).
+        with ``estep="auto"``, single-model fits size against the
+        register-resident kernel footprint and give rejection passes their own
+        chunk size from the XLA estimate in state dtype (``float64`` for
+        ``"float64"`` and ``"mixed"``, ``float32`` for ``"float32"``), whereas
+        ``num_models > 1`` keeps the XLA memory estimate because post-fit
+        posteriors and rejection passes run XLA.
     estep : {"auto", "fused", "classic"}
         E-step implementation selector. Default is ``"auto"``.
 
         - ``"auto"``: uses the register-resident GPU E-step kernel for
-          single-model fits when the data reside on a GPU and the kernel is
-          eligible (Triton support available, ``1 <= num_mix_comps <= 8``, and
-          chunk length >= 256); otherwise uses the XLA fused E-step (including
-          all CPU, NumPy, and multi-model fits).
+          single-model and multi-model fits when the data reside on a GPU and
+          the kernel is eligible (Triton support available,
+          ``1 <= num_mix_comps <= 8``, and chunk length >= 256); otherwise uses
+          the XLA fused E-step (including all CPU and NumPy fits).
         - ``"fused"``: always uses the XLA fused E-step and never dispatches
           to the GPU kernel (identical to ``"auto"`` on CPU and NumPy).
         - ``"classic"``: uses the reference eager/classic E-step path and
@@ -261,8 +263,8 @@ class AmicaConfig:
     chunk_size: int | Literal["auto"] | None = "auto"
 
     # E-step implementation selector (advanced; most users should leave "auto"):
-    #   "auto"    — register-resident GPU kernel for eligible single-model GPU
-    #               fits; XLA fused E-step otherwise (CPU, NumPy, multi-model).
+    #   "auto"    — register-resident GPU kernel for eligible single-model and
+    #               multi-model GPU fits; XLA fused E-step otherwise (CPU, NumPy).
     #   "fused"   — always the XLA fused E-step, never the GPU kernel.
     #   "classic" — reference eager/classic path, never the GPU kernel.
     estep: Literal["auto", "fused", "classic"] = "auto"
