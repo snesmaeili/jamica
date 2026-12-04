@@ -29,20 +29,23 @@ class AmicaConfig:
         ``log |det(sphere)|`` (and ``log |det(W)|`` for ``num_models == 1``) is
         added once in ``float64``. Sample-rejection log-likelihood passes and
         post-fit multi-model posteriors run in ``float64`` on ``float32``-rounded
-        data with chunks sized by the ``float32`` memory estimate. Near
-        convergence, ``float32`` E-step noise can cause ``"mixed"`` fits to
-        stop via ``minlrate`` on some data (LL decreases halve the
-        learning-rate ceiling every ``max_decs`` decreases until
-        ``lrate <= minlrate``; ``3 * 27 + 1 = 82`` decreases under defaults)
-        rather than through ``min_dll``. On GPU, default TF32 matrix
-        multiplication triggered that ``minlrate`` stop much earlier and
-        lowered the final LL; ``"mixed"`` mode requests full IEEE ``float32``
-        precision (``jax.lax.Precision.HIGHEST``) on GPU E-step matrix
-        multiplications to avoid TF32 truncation. By contrast, ``"float32"``
-        leaves JAX's default matrix multiplication precision unchanged, which
-        uses 10-bit-mantissa TF32 on NVIDIA Ampere/Hopper and newer GPUs. On
-        real 64-channel EEG (``ds004505``, 1,000-iteration cap), ``"float32"``
-        fits stopped early at 511-551 iterations on an H100 MIG 3g.40gb slice
+        data, with chunks sized by the ``float64`` XLA memory estimate under
+        ``chunk_size="auto"``. Near convergence, iteration-to-iteration
+        ``|dLL|`` in ``"mixed"`` mode carries ``float32`` noise of roughly
+        ``1e-8`` (vs ``~5e-10`` in ``"float64"``). With the default
+        ``min_dll=1e-9``, ``"mixed"`` fits therefore typically stop via
+        ``minlrate`` (``float32``-noise LL decreases halve the learning-rate
+        ceiling every ``max_decs`` decreases until ``lrate <= minlrate``;
+        ``3 * 27 + 1 = 82`` decreases under defaults) rather than through
+        ``min_dll``. On GPU, default TF32 matrix multiplication triggered that
+        ``minlrate`` stop much earlier and lowered the final LL; ``"mixed"``
+        mode requests full IEEE ``float32`` precision
+        (``jax.lax.Precision.HIGHEST``) on GPU E-step matrix multiplications
+        to avoid TF32 truncation. By contrast, ``"float32"`` leaves JAX's
+        default matrix multiplication precision unchanged, which uses
+        10-bit-mantissa TF32 on NVIDIA Ampere/Hopper and newer GPUs. On real
+        64-channel EEG (``ds004505``, 1,000-iteration cap), ``"float32"`` fits
+        stopped early at 511-551 iterations on an H100 MIG 3g.40gb slice
         (final LL ``1.8e-3`` to ``2.1e-3`` below ``"float64"``) and 423
         iterations on a full H100 (final LL ``6.4e-3`` below ``"float64"``),
         whereas ``"mixed"`` and ``"float64"`` both ran all 1,000 iterations on
@@ -152,11 +155,15 @@ class AmicaConfig:
         (default) blocks CPU fits at a cache-friendly size and blocks GPU fits
         only under VRAM pressure; ``None`` forces full-batch evaluation. On GPU
         with ``estep="auto"``, single-model fits size against the
-        register-resident kernel footprint and give rejection passes their own
-        chunk size from the XLA estimate in state dtype (``float64`` for
-        ``"float64"`` and ``"mixed"``, ``float32`` for ``"float32"``), whereas
-        ``num_models > 1`` keeps the XLA memory estimate because post-fit
-        posteriors and rejection passes run XLA.
+        register-resident kernel footprint, whereas ``num_models > 1`` keeps
+        the XLA memory estimate because post-fit posteriors and rejection
+        passes run XLA. Whenever sample-rejection log-likelihood passes or
+        post-fit multi-model posteriors run on a different path or in a
+        different dtype than the E-step (such as XLA passes on a kernel-sized
+        GPU fit, or ``float64`` passes under ``dtype="mixed"``), ``"auto"``
+        sizes those passes from the XLA memory estimate in state dtype
+        (``float64`` for ``"float64"`` and ``"mixed"``, ``float32`` for
+        ``"float32"``).
     estep : {"auto", "fused", "classic"}
         E-step implementation selector. Default is ``"auto"``.
 
