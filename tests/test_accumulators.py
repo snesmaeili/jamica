@@ -476,11 +476,15 @@ def test_accumulate_stats_mixed_ll_sum_accumulates_in_float64():
         sll_per_sample = jnp.sum(sll_comp, axis=0)
         ref_ll_sum = float(np.sum(np.asarray(sll_per_sample, dtype=np.float64))) + n_samples * ldW
 
-    assert abs(ll_full - ref_ll_sum) < 1e-6, (
+    # Tolerance rationale: smallest pre-fix error observed is 1.16e-3 (80316a6,
+    # NumPy multi-model), while a 1-ULP float32 shift in per-sample LL between
+    # the separately computed reference and accumulate_stats gave 8.1e-6 on
+    # tamia CPU; 1e-4 leaves >10x margin from both.
+    assert abs(ll_full - ref_ll_sum) < 1e-4, (
         f"mixed full-batch ll_sum={ll_full!r} differs from float64 sum of per-sample "
         f"float32 source_ll {ref_ll_sum!r} by {abs(ll_full - ref_ll_sum):.3e}"
     )
-    assert abs(ll_full - ll_blocked) < 1e-6, (
+    assert abs(ll_full - ll_blocked) < 1e-4, (
         f"mixed full-batch ll_sum={ll_full!r} differs from block_size=1024 "
         f"ll_sum={ll_blocked!r} by {abs(ll_full - ll_blocked):.3e}"
     )

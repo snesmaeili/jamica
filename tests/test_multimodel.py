@@ -1032,9 +1032,7 @@ def test_accumulate_stats_mm_mixed_ll_sum_accumulates_in_float64():
 
     rng = np.random.default_rng(7)
     # 3,584 = 14 * 256 (exact multiple of the 256-sample GPU Pallas tile) and
-    # 3 * 1024 + 512 (non-trivial remainder tail for block_size=1024), while
-    # keeping M*C*J*T = 86,016 below XLA CPU's ~100k parallel-fusion threshold
-    # so float32 E-step per-sample LL_t stays identical between full and blocked.
+    # 3 * 1024 + 512 (non-trivial remainder tail for block_size=1024).
     n_comp, n_mix, n_samples, n_models = 4, 3, 3584, 2
     X = 2.0 * (rng.standard_normal((n_comp, n_comp)) @ rng.laplace(size=(n_comp, n_samples)))
     data_f32 = jnp.asarray(X, dtype=jnp.float32)
@@ -1110,11 +1108,15 @@ def test_accumulate_stats_mm_mixed_ll_sum_accumulates_in_float64():
     _, LL_t, _ = mm._model_softmax(src_ll_all + ldW_all[:, None], gm_e)
     ref_ll_sum = float(np.sum(np.asarray(LL_t, dtype=np.float64)))
 
-    assert abs(ll_full - ref_ll_sum) < 1e-6, (
+    # Tolerance rationale: smallest pre-fix error observed is 1.16e-3 (80316a6,
+    # NumPy multi-model), while a 1-ULP float32 shift in per-sample LL between
+    # the separately computed reference and accumulate_stats gave 8.1e-6 on
+    # tamia CPU; 1e-4 leaves >10x margin from both.
+    assert abs(ll_full - ref_ll_sum) < 1e-4, (
         f"mixed multimodel full-batch ll_sum={ll_full!r} differs from float64 sum of "
         f"per-sample float32 LL_t {ref_ll_sum!r} by {abs(ll_full - ref_ll_sum):.3e}"
     )
-    assert abs(ll_full - ll_blocked) < 1e-6, (
+    assert abs(ll_full - ll_blocked) < 1e-4, (
         f"mixed multimodel full-batch ll_sum={ll_full!r} differs from block_size=1024 "
         f"ll_sum={ll_blocked!r} by {abs(ll_full - ll_blocked):.3e}"
     )
