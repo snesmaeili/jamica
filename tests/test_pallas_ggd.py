@@ -1110,6 +1110,82 @@ def test_multimodel_fit_pallas_interpret_matches_xla(
     )
 
 
+@requires_pallas
+@pytest.mark.parametrize("estep", ["auto", "fused"])
+def test_multimodel_pallas_mixed_precision_gate(monkeypatch, estep):
+    """Multi-model E-step requests Precision.HIGHEST on float32 matmuls only in mixed mode."""
+    from jamica import multimodel
+    from jamica.multimodel import compute_chunk_stats_mm
+
+    data, W, c, alpha, mu, beta, rho, gm, _ = _make_mm_ggd_inputs(
+        n_models=2, n_comp=4, n_mix=3, n_samples=300, dtype=jnp.float32, seed=611
+    )
+    calls = {"sll": 0, "est": 0}
+
+    def _sll_interpret(*args, **kwargs):
+        calls["sll"] += 1
+        return partial(pallas_mm_source_loglik, interpret=True)(*args, **kwargs)
+
+    def _est_interpret(*args, **kwargs):
+        calls["est"] += 1
+        return partial(pallas_mm_weighted_estep, interpret=True)(*args, **kwargs)
+
+    def _collect_f32_dot_precisions(jaxpr):
+        found = []
+        for eqn in jaxpr.eqns:
+            if eqn.primitive.name == "dot_general" and all(
+                v.aval.dtype == np.float32 for v in eqn.invars
+            ):
+                found.append(eqn.params.get("precision"))
+            for val in eqn.params.values():
+                sub = getattr(val, "jaxpr", None)
+                if sub is not None and hasattr(sub, "eqns"):
+                    found.extend(_collect_f32_dot_precisions(sub))
+                elif hasattr(val, "eqns"):
+                    found.extend(_collect_f32_dot_precisions(val))
+        return found
+
+    def _trace(acc_dtype):
+        closed = jax.make_jaxpr(
+            lambda d, W_, c_, a_, m_, b_, r_, g_: compute_chunk_stats_mm(
+                d, W_, c_, a_, m_, b_, r_, g_, 0.0, acc_dtype=acc_dtype, estep=estep
+            )
+        )(data, W, c, alpha, mu, beta, rho, gm)
+        return _collect_f32_dot_precisions(closed.jaxpr)
+
+    jax.clear_caches()
+    try:
+        monkeypatch.setattr(multimodel, "array_is_on_gpu", lambda _arr: True)
+        monkeypatch.setattr(pallas_mod, "array_is_on_gpu", lambda _arr: True)
+        monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", True)
+        monkeypatch.setattr(multimodel, "pallas_mm_source_loglik", _sll_interpret)
+        monkeypatch.setattr(multimodel, "pallas_mm_weighted_estep", _est_interpret)
+
+        mixed_precs = _trace(jnp.float64)
+        f32_precs = _trace(None)
+    finally:
+        jax.clear_caches()
+
+    if estep == "auto":
+        assert calls["sll"] >= 2 and calls["est"] >= 2
+    else:
+        assert calls == {"sll": 0, "est": 0}
+
+    highest = (jax.lax.Precision.HIGHEST, jax.lax.Precision.HIGHEST)
+    # Mixed mode (float32 E-step, float64 accumulation): y_all, sigma2_partial, and gy all
+    # use Precision.HIGHEST so GPU matmuls preserve full 24-bit IEEE float32 precision.
+    assert len(mixed_precs) >= 3, f"expected >= 3 float32 dot_general ops, got {mixed_precs}"
+    assert all(p == highest for p in mixed_precs), (
+        f"every float32 E-step matmul in mixed mode must use Precision.HIGHEST, got {mixed_precs}"
+    )
+
+    # Pure float32 mode (acc_dtype=None): precision gate stays off (no Precision.HIGHEST).
+    assert len(f32_precs) >= 3
+    assert all(p != highest for p in f32_precs), (
+        f"pure float32 E-step must not force Precision.HIGHEST, got {f32_precs}"
+    )
+
+
 @pytest.mark.gpu
 @requires_pallas
 @pytest.mark.parametrize("n_samples", [100, 256, 257, 432])
