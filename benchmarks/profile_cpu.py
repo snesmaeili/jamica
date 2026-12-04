@@ -28,9 +28,9 @@ Three independent views, because no single one is trustworthy on its own:
 
 Usage::
 
-    python -m jamica.benchmark.profile_cpu                      # default fixture
-    python -m jamica.benchmark.profile_cpu --n-components 64 --n-samples 785328
-    python -m jamica.benchmark.profile_cpu --dtype float32      # precision lever
+    python benchmarks/profile_cpu.py                      # default fixture
+    python benchmarks/profile_cpu.py --n-components 64 --n-samples 785328
+    python benchmarks/profile_cpu.py --dtype float32      # precision lever
 """
 
 from __future__ import annotations

@@ -14,8 +14,8 @@ uses: worst Hungarian-matched, sign-aligned correlation between unmixing rows.
 
 Usage::
 
-    python -m jamica.benchmark.compare_precision                       # synthetic
-    python -m jamica.benchmark.compare_precision --n-components 64 \
+    python benchmarks/compare_precision.py                       # synthetic
+    python benchmarks/compare_precision.py --n-components 64 \
         --n-samples 200000 --max-iter 100
 """
 
@@ -25,10 +25,17 @@ import argparse
 import json
 import platform
 import time
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-from ._measure import peak_rss_gib
+if TYPE_CHECKING:
+    from _measure import peak_rss_gib
+else:
+    try:
+        from _measure import peak_rss_gib
+    except ImportError:
+        from benchmarks._measure import peak_rss_gib
 
 
 def worst_matched_r(a: np.ndarray, b: np.ndarray) -> float:
@@ -141,8 +148,7 @@ def main() -> int:
         cp = subprocess.run(
             [
                 sys.executable,
-                "-m",
-                "jamica.benchmark.compare_precision",
+                str(Path(__file__).resolve()),
                 "--single",
                 dtype,
                 "--n-components",
