@@ -852,29 +852,58 @@ def _amica_step_fused_body(
     data_sum_unweighted=None,
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
+    parallel_blocks: int = 1,
+    shard_mesh=None,
+    data_rem=None,
+    sample_weight_rem=None,
+    n_samples_total: int | None = None,
 ):
     """Un-jitted fused single-model EM step shared by single-step and scanned runs."""
-    from .accumulators import _weighted_data_sum, accumulate_stats
+    from .accumulators import _weighted_data_sum, accumulate_stats, accumulate_stats_sharded
 
-    n_samples = data_white.shape[1]
-    totals = accumulate_stats(
-        data_white,
-        c,
-        W,
-        alpha,
-        mu,
-        beta,
-        rho,
-        log_det_sphere,
-        sample_weight,
-        block_size,
-        rho_mode=rho_mode,
-        compute_rho=update_rho,
-        compute_newton=compute_newton,
-        compute_data_sum=False,
-        estep_dtype=estep_dtype,
-        estep=estep,
-    )
+    n_samples = data_white.shape[1] if n_samples_total is None else n_samples_total
+    if shard_mesh is not None:
+        totals = accumulate_stats_sharded(
+            data_white,
+            data_rem,
+            c,
+            W,
+            alpha,
+            mu,
+            beta,
+            rho,
+            log_det_sphere,
+            sample_weight,
+            sample_weight_rem,
+            block_size,
+            mesh=shard_mesh,
+            rho_mode=rho_mode,
+            compute_rho=update_rho,
+            compute_newton=compute_newton,
+            compute_data_sum=False,
+            estep_dtype=estep_dtype,
+            estep=estep,
+        )
+    else:
+        totals = accumulate_stats(
+            data_white,
+            c,
+            W,
+            alpha,
+            mu,
+            beta,
+            rho,
+            log_det_sphere,
+            sample_weight,
+            block_size,
+            rho_mode=rho_mode,
+            compute_rho=update_rho,
+            compute_newton=compute_newton,
+            compute_data_sum=False,
+            estep_dtype=estep_dtype,
+            estep=estep,
+            parallel_blocks=parallel_blocks,
+        )
     if sample_weight is None:
         n_total = float(n_samples)
         data_sum_total = (
@@ -942,6 +971,9 @@ def _amica_step_fused_body(
         "estep_dtype",
         "estep",
         "sched_cfg",
+        "parallel_blocks",
+        "shard_mesh",
+        "n_samples_total",
     ],
 )
 def _amica_step_fused(
@@ -979,6 +1011,11 @@ def _amica_step_fused(
     data_sum_unweighted=None,
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
+    parallel_blocks: int = 1,
+    shard_mesh=None,
+    data_rem=None,
+    sample_weight_rem=None,
+    n_samples_total: int | None = None,
 ):
     """Single-graph fused step (Stage 3D).
 
@@ -1036,6 +1073,11 @@ def _amica_step_fused(
         data_sum_unweighted=data_sum_unweighted,
         sched_state=sched_state,
         sched_cfg=sched_cfg,
+        parallel_blocks=parallel_blocks,
+        shard_mesh=shard_mesh,
+        data_rem=data_rem,
+        sample_weight_rem=sample_weight_rem,
+        n_samples_total=n_samples_total,
     )
 
 
@@ -1058,6 +1100,9 @@ def _amica_step_fused(
         "estep",
         "sched_cfg",
         "block_steps",
+        "parallel_blocks",
+        "shard_mesh",
+        "n_samples_total",
     ],
 )
 def _amica_scan_fused(
@@ -1097,6 +1142,11 @@ def _amica_scan_fused(
     sched_cfg: ScheduleConfig,
     n_steps: jnp.ndarray | None = None,
     block_steps: int = _SCAN_BLOCK_STEPS,
+    parallel_blocks: int = 1,
+    shard_mesh=None,
+    data_rem=None,
+    sample_weight_rem=None,
+    n_samples_total: int | None = None,
 ):
     """Batched single-model fused EM block executed via ``jax.lax.scan``."""
 
@@ -1135,6 +1185,11 @@ def _amica_scan_fused(
             data_sum_unweighted=data_sum_unweighted,
             sched_state=sched_s,
             sched_cfg=sched_cfg,
+            parallel_blocks=parallel_blocks,
+            shard_mesh=shard_mesh,
+            data_rem=data_rem,
+            sample_weight_rem=sample_weight_rem,
+            n_samples_total=n_samples_total,
         )
 
     eff_steps = jnp.asarray(block_steps if n_steps is None else n_steps, dtype=jnp.int32)
@@ -2267,6 +2322,33 @@ class Amica:
         else:
             n_components = n_channels
 
+        # Resolve experimental CPU parallelism before sphering so host-device
+        # sharding can whiten directly into per-device shards without allocating
+        # an unsharded full-recording copy of data_white.
+        from ._cpu_parallel import (
+            apply_sphering_sharded_cpu,
+            make_cpu_shard_mesh,
+            replicate_on_mesh,
+            resolve_cpu_parallel_config,
+            resolve_sharded_block_size,
+        )
+
+        _cpu_par_cfg = resolve_cpu_parallel_config()
+        _multimodel = self.config.num_models > 1
+        _want_cpu_shard = (
+            HAS_JAX
+            and _cpu_par_cfg.mode == "shard_map"
+            and not _active_device_is_gpu()
+            and not _multimodel
+            and self.config.estep != "classic"
+            and not self.config.do_reject
+        )
+        _shard_mesh = (
+            make_cpu_shard_mesh(_cpu_par_cfg.parallel_p) if _want_cpu_shard else None
+        )
+        if _shard_mesh is not None and n_samples < _shard_mesh.size:
+            _shard_mesh = None
+
         # ========== Preprocessing ==========
         logger.info("Preprocessing (mean removal, sphering)...")
         data_white, mean, sphere, desphere, n_components, eigenvalues = preprocess_data(
@@ -2278,6 +2360,7 @@ class Amica:
             sphere_type=self.config.sphere_type,
             init_mean=init_mean,
             init_sphere=init_sphere,
+            apply_transform=(_shard_mesh is None),
         )
 
         # Compute log |det(S)| from kept eigenvalues with a scale-aware floor
@@ -2316,7 +2399,7 @@ class Amica:
 
         # Sample rejection state (single-model likelihood rejection)
         rej_count = 0  # Number of rejection passes done
-        n_samples_orig = data_white.shape[1]  # mask is indexed over these samples
+        n_samples_orig = n_samples  # mask is indexed over these samples
         good_mask = None  # bool (n_samples_orig,), lazily created on the first rejection
         sample_weight_jax = None  # jnp 0/1 mask passed to the M=1 step; None = no rejection
 
@@ -2333,25 +2416,49 @@ class Amica:
 
         # Ensure initial state and whitened data are JAX arrays on their target
         # device before resolving auto chunk size or kernel dispatch.
-        W = jnp.asarray(W, dtype=dtype)
-        A = jnp.asarray(A, dtype=dtype)
-        c = jnp.asarray(c, dtype=dtype)
-        alpha = jnp.asarray(alpha, dtype=dtype)
-        mu = jnp.asarray(mu, dtype=dtype)
-        beta = jnp.asarray(beta, dtype=dtype)
-        rho = jnp.asarray(rho, dtype=dtype)
-        gm = jnp.asarray(gm, dtype=dtype)
-        if is_mixed:
-            # Accumulate unweighted data sum in float64 before narrowing data_white to float32.
-            data_sum_unweighted = jnp.asarray(
-                np.sum(data_white, axis=1, dtype=np.float64), dtype=dtype
+        _data_rem = None
+        _n_samples_total: int | None = None
+        if _shard_mesh is not None:
+            _n_samples_total = n_samples
+            target_data_dtype = estep_dtype if is_mixed else dtype
+            data_white, _data_rem, data_sum_np = apply_sphering_sharded_cpu(
+                data, mean, sphere, _shard_mesh, target_data_dtype
             )
-            data_white = jnp.asarray(data_white, dtype=estep_dtype)
+            W, A, c, alpha, mu, beta, rho, gm, data_sum_unweighted, sched_state = replicate_on_mesh(
+                (
+                    np.asarray(W, dtype=np.dtype(jnp.dtype(dtype))),
+                    np.asarray(A, dtype=np.dtype(jnp.dtype(dtype))),
+                    np.asarray(c, dtype=np.dtype(jnp.dtype(dtype))),
+                    np.asarray(alpha, dtype=np.dtype(jnp.dtype(dtype))),
+                    np.asarray(mu, dtype=np.dtype(jnp.dtype(dtype))),
+                    np.asarray(beta, dtype=np.dtype(jnp.dtype(dtype))),
+                    np.asarray(rho, dtype=np.dtype(jnp.dtype(dtype))),
+                    np.asarray(gm, dtype=np.dtype(jnp.dtype(dtype))),
+                    np.asarray(data_sum_np, dtype=np.dtype(jnp.dtype(dtype))),
+                    sched_state,
+                ),
+                _shard_mesh,
+            )
         else:
-            data_white = jnp.asarray(data_white, dtype=dtype)
-            # Precompute the unweighted whitened-data sum once for single-model
-            # fused steps instead of reducing data_white on every iteration.
-            data_sum_unweighted = jnp.sum(data_white, axis=1)
+            W = jnp.asarray(W, dtype=dtype)
+            A = jnp.asarray(A, dtype=dtype)
+            c = jnp.asarray(c, dtype=dtype)
+            alpha = jnp.asarray(alpha, dtype=dtype)
+            mu = jnp.asarray(mu, dtype=dtype)
+            beta = jnp.asarray(beta, dtype=dtype)
+            rho = jnp.asarray(rho, dtype=dtype)
+            gm = jnp.asarray(gm, dtype=dtype)
+            if is_mixed:
+                # Accumulate unweighted data sum in float64 before narrowing data_white to float32.
+                data_sum_unweighted = jnp.asarray(
+                    np.sum(data_white, axis=1, dtype=np.float64), dtype=dtype
+                )
+                data_white = jnp.asarray(data_white, dtype=estep_dtype)
+            else:
+                data_white = jnp.asarray(data_white, dtype=dtype)
+                # Precompute the unweighted whitened-data sum once for single-model
+                # fused steps instead of reducing data_white on every iteration.
+                data_sum_unweighted = jnp.sum(data_white, axis=1)
 
         # Size auto-chunking and resolve fused E-step kernel dispatch from the
         # actual device of data_white so CPU-placed fits on GPU hosts use CPU
@@ -2419,6 +2526,30 @@ class Amica:
         else:
             _eff_chunk_size = None  # None = full batch
             _eff_xla_pass_chunk_size = None
+        # Experimental CPU block-parallelism adjustments (strictly single-model
+        # CPU + JAX fused path; never modifies GPU or NumPy paths).
+        _cpu_parallel_blocks = 1
+        if (
+            HAS_JAX
+            and not _data_on_gpu
+            and not _multimodel
+            and self.config.estep != "classic"
+        ):
+            if _shard_mesh is not None:
+                _eff_chunk_size = resolve_sharded_block_size(
+                    _eff_chunk_size,
+                    n_samples // _shard_mesh.size,
+                    _shard_mesh.size,
+                    override=_cpu_par_cfg.block_size_override,
+                )
+            elif _cpu_par_cfg.mode == "vmap":
+                _cpu_parallel_blocks = _cpu_par_cfg.parallel_p
+                if _cpu_parallel_blocks > 1 and _eff_chunk_size is not None:
+                    if _cpu_par_cfg.block_size_override is not None:
+                        _eff_chunk_size = _cpu_par_cfg.block_size_override
+                    else:
+                        _eff_chunk_size = max(1, _eff_chunk_size // _cpu_parallel_blocks)
+
         # Recorded so a caller can tell what actually ran: "auto" resolving to
         # full batch and an explicit full batch are very different memory
         # profiles, and nothing else distinguishes them after the fact.
@@ -2430,7 +2561,6 @@ class Amica:
         # Likelihood rejection passes a per-sample good-mask as the trailing
         # `sample_weight` kwarg; the single-model fused/chunked AND the multimodel
         # paths use it (a None mask = no rejection; classic rejects a non-None mask).
-        _multimodel = self.config.num_models > 1
         _supports_newton_skip = self.config.estep != "classic"
         _step_fn: Callable[..., Any]
         if _eff_chunk_size is not None:
@@ -2464,6 +2594,10 @@ class Amica:
                     "estep_dtype": mixed_estep_arg,
                     "estep": _fused_estep_static,
                     "data_sum_unweighted": data_sum_unweighted,
+                    "parallel_blocks": _cpu_parallel_blocks,
+                    "shard_mesh": _shard_mesh,
+                    "data_rem": _data_rem,
+                    "n_samples_total": _n_samples_total,
                 }
             _step_fn = partial(_fn, **_extra, sched_cfg=sched_cfg)
         elif _multimodel:
@@ -2498,6 +2632,10 @@ class Amica:
                 estep=_fused_estep_static,
                 data_sum_unweighted=data_sum_unweighted,
                 sched_cfg=sched_cfg,
+                parallel_blocks=_cpu_parallel_blocks,
+                shard_mesh=_shard_mesh,
+                data_rem=_data_rem,
+                n_samples_total=_n_samples_total,
             )
 
         _scan_steps = _SCAN_BLOCK_STEPS
@@ -2521,7 +2659,15 @@ class Amica:
                     estep=_fused_estep_static,
                     data_sum_unweighted=data_sum_unweighted,
                     sched_cfg=sched_cfg,
+                    parallel_blocks=_cpu_parallel_blocks,
+                    shard_mesh=_shard_mesh,
+                    data_rem=_data_rem,
+                    n_samples_total=_n_samples_total,
                 )
+
+        def _as_i32_scalar(val: int):
+            arr = jnp.asarray(val, dtype=jnp.int32)
+            return replicate_on_mesh(arr, _shard_mesh) if _shard_mesh is not None else arr
 
         iteration = 0
         compiled_scan_keys: set[tuple[bool, bool]] = set()
@@ -2581,7 +2727,7 @@ class Amica:
                     data_white,
                     log_det_sphere,
                     self.config.newt_start,
-                    jnp.asarray(iteration, dtype=jnp.int32),
+                    _as_i32_scalar(iteration),
                     self.config.invsigmin,
                     self.config.invsigmax,
                     self.config.minrho,
@@ -2597,7 +2743,7 @@ class Amica:
                     sample_weight=sample_weight_jax,
                     compute_newton=in_newton_phase,
                     sched_state=sched_state,
-                    n_steps=jnp.asarray(n_steps_now, dtype=jnp.int32),
+                    n_steps=_as_i32_scalar(n_steps_now),
                     block_steps=_scan_steps,
                 )
                 ll_h, is_good_h, newton_used_h, should_stop_h, ran_h, lrate_h = history
@@ -2754,7 +2900,7 @@ class Amica:
                     data_white,
                     log_det_sphere,
                     self.config.newt_start,
-                    jnp.asarray(iteration, dtype=jnp.int32),
+                    _as_i32_scalar(iteration),
                     self.config.invsigmin,
                     self.config.invsigmax,
                     self.config.minrho,
@@ -2770,7 +2916,7 @@ class Amica:
                     sample_weight=sample_weight_jax,
                     compute_newton=in_newton_phase_single,
                     sched_state=sched_state,
-                    n_steps=jnp.asarray(1, dtype=jnp.int32),
+                    n_steps=_as_i32_scalar(1),
                     block_steps=_scan_steps,
                 )
                 ll_h_s, is_good_h_s, newton_used_h_s, should_stop_h_s, _ran_h_s, _lrate_h_s = (
@@ -3002,13 +3148,17 @@ class Amica:
             )
 
         # ========== Construct Result ==========
+        W_np = np.asarray(W)
+        A_np = np.asarray(A)
+        sphere_np = np.asarray(sphere)
+        desphere_np = np.asarray(desphere)
         self.result_ = AmicaResult(
-            unmixing_matrix_white_=np.asarray(W),
-            mixing_matrix_white_=np.asarray(A),
-            unmixing_matrix_sensor_=np.asarray(W @ sphere),
-            mixing_matrix_sensor_=np.asarray(desphere @ A),
-            whitener_=np.asarray(sphere),
-            dewhitener_=np.asarray(desphere),
+            unmixing_matrix_white_=W_np,
+            mixing_matrix_white_=A_np,
+            unmixing_matrix_sensor_=np.asarray(W_np @ sphere_np),
+            mixing_matrix_sensor_=np.asarray(desphere_np @ A_np),
+            whitener_=sphere_np,
+            dewhitener_=desphere_np,
             mean_=np.asarray(mean),
             alpha_=np.asarray(alpha),
             mu_=np.asarray(mu),

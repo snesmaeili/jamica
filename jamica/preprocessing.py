@@ -245,7 +245,8 @@ def preprocess_data(
     sphere_type: str = "pca",
     init_mean: np.ndarray | None = None,
     init_sphere: np.ndarray | None = None,
-) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, int, jnp.ndarray]:
+    apply_transform: bool = True,
+) -> tuple[jnp.ndarray | None, jnp.ndarray, jnp.ndarray, jnp.ndarray, int, jnp.ndarray]:
     """Full preprocessing pipeline for AMICA.
 
     Performs mean removal and sphering (whitening/PCA/ZCA) on input data.
@@ -330,7 +331,8 @@ def preprocess_data(
         desphere = jnp.eye(n_channels, n_components, dtype=jnp.float64)
         eigenvalues_kept = jnp.ones(n_components, dtype=jnp.float64)
 
-    # Apply preprocessing
-    data_white = apply_sphering(data_np, mean, sphere)
+    # Apply preprocessing (callers sharding directly across host CPU devices
+    # may set apply_transform=False to avoid materializing an unsharded copy).
+    data_white = apply_sphering(data_np, mean, sphere) if apply_transform else None
 
     return data_white, mean, sphere, desphere, n_components, eigenvalues_kept

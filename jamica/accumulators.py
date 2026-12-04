@@ -434,6 +434,7 @@ def accumulate_stats(
     compute_data_sum: bool = True,
     estep_dtype=None,
     estep: str = "auto",
+    parallel_blocks: int = 1,
 ) -> ChunkStats:
     """Accumulate the E-step statistics, optionally blocking the time axis.
 
@@ -589,9 +590,7 @@ def accumulate_stats(
             return jax.lax.dynamic_slice(arr, (start,), (size,))
         return arr[start : start + size]
 
-    def block_stats(start, size):
-        chunk = _cols(data_e, start, size) - c_e[:, None]
-        w = None if sw_e is None else _elems(sw_e, start, size)
+    def _chunk_stats_from_centered(chunk, w):
         stats = compute_chunk_stats(
             chunk,
             W_e,
@@ -611,6 +610,61 @@ def accumulate_stats(
             estep=eff_estep,
         )
         return _cast_stats(stats, acc_dtype) if mixed else stats
+
+    def block_stats(start, size):
+        chunk = _cols(data_e, start, size) - c_e[:, None]
+        w = None if sw_e is None else _elems(sw_e, start, size)
+        return _chunk_stats_from_centered(chunk, w)
+
+    use_vmap_blocks = (
+        HAS_JAX
+        and parallel_blocks > 1
+        and not array_is_on_gpu(ref_arr)
+        and n_samples >= parallel_blocks * block_size
+    )
+    if use_vmap_blocks:
+        super_size = parallel_blocks * block_size
+        n_super = n_samples // super_size
+        rem = n_samples - n_super * super_size
+        rem_full = rem // block_size
+        tail = rem - rem_full * block_size
+
+        def super_block_stats(start):
+            raw_super = _cols(data_e, start, super_size)
+            chunks = (
+                raw_super.reshape(n_comp, parallel_blocks, block_size).transpose(1, 0, 2)
+                - c_e[None, :, None]
+            )
+            if sw_e is None:
+                p_stats = jax.vmap(lambda ch: _chunk_stats_from_centered(ch, None))(chunks)
+            else:
+                ws = _elems(sw_e, start, super_size).reshape(parallel_blocks, block_size)
+                p_stats = jax.vmap(_chunk_stats_from_centered)(chunks, ws)
+            return jax.tree.map(lambda x: jnp.sum(x, axis=0), p_stats)
+
+        totals = super_block_stats(0)
+        if n_super > 1:
+            totals = jax.lax.fori_loop(
+                1,
+                n_super,
+                lambda k, acc: add_stats(acc, super_block_stats(k * super_size)),
+                totals,
+            )
+        if rem_full > 0:
+            rem_start = n_super * super_size
+            totals = jax.lax.fori_loop(
+                0,
+                rem_full,
+                lambda k, acc: add_stats(acc, block_stats(rem_start + k * block_size, block_size)),
+                totals,
+            )
+        if tail:
+            totals = add_stats(totals, block_stats(n_super * super_size + rem_full * block_size, tail))
+        if mixed:
+            totals = totals._replace(
+                ll_sum=totals.ll_sum + totals.n_chunk * (log_det_W + log_det_sphere)
+            )
+        return totals
 
     n_full = n_samples // block_size
     tail = n_samples - n_full * block_size
@@ -640,4 +694,124 @@ def accumulate_stats(
         totals = totals._replace(
             ll_sum=totals.ll_sum + totals.n_chunk * (log_det_W + log_det_sphere)
         )
+    return totals
+
+
+def accumulate_stats_sharded(
+    data_white: jnp.ndarray,
+    data_rem: jnp.ndarray | None,
+    c: jnp.ndarray,
+    W: jnp.ndarray,
+    alpha: jnp.ndarray,
+    mu: jnp.ndarray,
+    beta: jnp.ndarray,
+    rho: jnp.ndarray,
+    log_det_sphere: float,
+    sample_weight: jnp.ndarray | None = None,
+    sample_weight_rem: jnp.ndarray | None = None,
+    block_size: int | None = None,
+    *,
+    mesh,
+    rho_mode: str = "general",
+    compute_rho: bool = True,
+    compute_newton: bool = True,
+    compute_data_sum: bool = True,
+    estep_dtype=None,
+    estep: str = "fused",
+) -> ChunkStats:
+    """Shard time-axis blocks over JAX host CPU devices with ``shard_map`` + ``psum``.
+
+    Each host CPU device runs an independent sequential ``accumulate_stats`` over
+    its local shard with per-device block size ``block_size`` (avoiding intra-block
+    cross-core synchronization), followed by a single ``jax.lax.psum`` over the
+    small ``ChunkStats`` tuple (~44 KiB at ``C=64, K=3``). Any ``N % P`` trailing
+    samples in ``data_rem`` are accumulated outside the shard map without padding.
+    """
+    from jax.sharding import PartitionSpec
+
+    p_rep = PartitionSpec()
+    p_time_2d = PartitionSpec(None, "t")
+    p_time_1d = PartitionSpec("t")
+
+    if sample_weight is None:
+        def _local_acc(dw_loc, c_, W_, a_, m_, b_, r_):
+            local_totals = accumulate_stats(
+                dw_loc,
+                c_,
+                W_,
+                a_,
+                m_,
+                b_,
+                r_,
+                log_det_sphere,
+                None,
+                block_size,
+                rho_mode=rho_mode,
+                compute_rho=compute_rho,
+                compute_newton=compute_newton,
+                compute_data_sum=compute_data_sum,
+                estep_dtype=estep_dtype,
+                estep=estep,
+                parallel_blocks=1,
+            )
+            return jax.lax.psum(local_totals, axis_name="t")
+
+        totals = jax.shard_map(
+            _local_acc,
+            mesh=mesh,
+            in_specs=(p_time_2d, p_rep, p_rep, p_rep, p_rep, p_rep, p_rep),
+            out_specs=p_rep,
+        )(data_white, c, W, alpha, mu, beta, rho)
+    else:
+        def _local_acc_w(dw_loc, sw_loc, c_, W_, a_, m_, b_, r_):
+            local_totals = accumulate_stats(
+                dw_loc,
+                c_,
+                W_,
+                a_,
+                m_,
+                b_,
+                r_,
+                log_det_sphere,
+                sw_loc,
+                block_size,
+                rho_mode=rho_mode,
+                compute_rho=compute_rho,
+                compute_newton=compute_newton,
+                compute_data_sum=compute_data_sum,
+                estep_dtype=estep_dtype,
+                estep=estep,
+                parallel_blocks=1,
+            )
+            return jax.lax.psum(local_totals, axis_name="t")
+
+        totals = jax.shard_map(
+            _local_acc_w,
+            mesh=mesh,
+            in_specs=(p_time_2d, p_time_1d, p_rep, p_rep, p_rep, p_rep, p_rep, p_rep),
+            out_specs=p_rep,
+        )(data_white, sample_weight, c, W, alpha, mu, beta, rho)
+
+    if data_rem is not None:
+        rem_totals = accumulate_stats(
+            data_rem,
+            c,
+            W,
+            alpha,
+            mu,
+            beta,
+            rho,
+            log_det_sphere,
+            sample_weight_rem,
+            None,
+            rho_mode=rho_mode,
+            compute_rho=compute_rho,
+            compute_newton=compute_newton,
+            compute_data_sum=compute_data_sum,
+            estep_dtype=estep_dtype,
+            estep=estep,
+            parallel_blocks=1,
+        )
+        totals = add_stats(totals, rem_totals)
+
     return totals
