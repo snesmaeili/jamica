@@ -30,13 +30,15 @@ class AmicaConfig:
         added once in ``float64``. Sample-rejection log-likelihood passes and
         post-fit multi-model posteriors run in ``float64`` on ``float32``-rounded
         data with chunks sized by the ``float32`` memory estimate. Near
-        convergence, iteration-to-iteration ``|dLL|`` in ``"mixed"`` mode
-        carries ``float32`` noise of roughly ``1e-8`` (vs ``~5e-10`` in
-        ``"float64"``). With the default ``min_dll=1e-9``, ``"mixed"`` fits
-        therefore typically stop via ``minlrate`` (``float32``-noise LL
-        decreases halve the learning-rate ceiling every ``max_decs`` decreases
-        until ``lrate <= minlrate``; ``3 * 27 + 1 = 82`` decreases under
-        defaults) rather than through ``min_dll``. Default is ``"float64"``.
+        convergence, ``float32`` E-step noise can cause ``"mixed"`` fits to
+        stop via ``minlrate`` on some data (LL decreases halve the
+        learning-rate ceiling every ``max_decs`` decreases until
+        ``lrate <= minlrate``; ``3 * 27 + 1 = 82`` decreases under defaults)
+        rather than through ``min_dll``. On GPU, default TF32 matrix
+        multiplication triggered that ``minlrate`` stop much earlier and
+        lowered the final LL; ``"mixed"`` mode requests full IEEE ``float32``
+        precision (``jax.lax.Precision.HIGHEST``) on GPU E-step matrix
+        multiplications to avoid TF32 truncation. Default is ``"float64"``.
     pcakeep : int, optional
         Number of PCA components to keep. If None, uses data rank.
     max_iter : int

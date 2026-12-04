@@ -517,3 +517,124 @@ def test_weighted_data_sum_numpy_memory_bounded():
     assert peak_bytes < full_f64_bytes // 2, (
         f"peak allocation {peak_bytes} B too close to full float64 copy ({full_f64_bytes} B)"
     )
+
+
+def test_mixed_estep_matmuls_preserve_ieee_float32_precision():
+    """Mixed-mode E-step matmuls match float64 within IEEE float32 precision (not 10-bit TF32).
+
+    On NVIDIA Ampere/Hopper GPUs, default float32 matmuls truncate inputs to 10-bit TF32
+    (~5e-4 relative error on gy_partial). Requesting Precision.HIGHEST keeps relative error
+    in the ~1e-6 IEEE float32 regime on both single-model and multi-model accumulators.
+    """
+    from jamica.accumulators import compute_chunk_stats
+    from jamica.backend import jnp
+    from jamica.multimodel import compute_chunk_stats_mm
+
+    rng = np.random.default_rng(2026)
+    n_comp, n_mix, n_samples = 16, 3, 2048
+    # Float32-representable inputs so differences reflect matmul/E-step precision, not input cast.
+    data_f32 = rng.standard_normal((n_comp, n_samples)).astype(np.float32)
+    W_f32 = (np.eye(n_comp) + 0.05 * rng.standard_normal((n_comp, n_comp))).astype(np.float32)
+    alpha_f32 = rng.dirichlet(np.ones(n_mix), size=n_comp).T.astype(np.float32)
+    mu_f32 = rng.uniform(-0.3, 0.3, (n_mix, n_comp)).astype(np.float32)
+    beta_f32 = rng.uniform(0.7, 1.5, (n_mix, n_comp)).astype(np.float32)
+    rho_f32 = rng.uniform(1.2, 1.8, (n_mix, n_comp)).astype(np.float32)
+
+    ref_s = compute_chunk_stats(
+        jnp.asarray(data_f32, dtype=jnp.float64),
+        jnp.asarray(W_f32, dtype=jnp.float64),
+        jnp.asarray(alpha_f32, dtype=jnp.float64),
+        jnp.asarray(mu_f32, dtype=jnp.float64),
+        jnp.asarray(beta_f32, dtype=jnp.float64),
+        jnp.asarray(rho_f32, dtype=jnp.float64),
+        0.0,
+    )
+    got_s = compute_chunk_stats(
+        jnp.asarray(data_f32, dtype=jnp.float32),
+        jnp.asarray(W_f32, dtype=jnp.float32),
+        jnp.asarray(alpha_f32, dtype=jnp.float32),
+        jnp.asarray(mu_f32, dtype=jnp.float32),
+        jnp.asarray(beta_f32, dtype=jnp.float32),
+        jnp.asarray(rho_f32, dtype=jnp.float32),
+        0.0,
+        acc_dtype=jnp.float64,
+    )
+    rel_gy_single = float(
+        np.linalg.norm(np.asarray(got_s.gy_partial) - np.asarray(ref_s.gy_partial))
+        / np.linalg.norm(np.asarray(ref_s.gy_partial))
+    )
+    assert rel_gy_single < 2e-5, f"single-model gy_partial rel error {rel_gy_single:.3e} >= 2e-5"
+
+    # Multi-model (M=2)
+    n_models = 2
+    W_mm = np.stack(
+        [W_f32, (np.eye(n_comp) + 0.05 * rng.standard_normal((n_comp, n_comp))).astype(np.float32)]
+    )
+    c_mm = rng.uniform(-0.1, 0.1, (n_models, n_comp)).astype(np.float32)
+    alpha_mm = np.stack([alpha_f32, alpha_f32])
+    mu_mm = np.stack([mu_f32, -mu_f32])
+    beta_mm = np.stack([beta_f32, beta_f32])
+    rho_mm = np.stack([rho_f32, rho_f32])
+    gm_mm = np.array([0.5, 0.5], dtype=np.float32)
+
+    ref_mm = compute_chunk_stats_mm(
+        jnp.asarray(data_f32, dtype=jnp.float64),
+        jnp.asarray(W_mm, dtype=jnp.float64),
+        jnp.asarray(c_mm, dtype=jnp.float64),
+        jnp.asarray(alpha_mm, dtype=jnp.float64),
+        jnp.asarray(mu_mm, dtype=jnp.float64),
+        jnp.asarray(beta_mm, dtype=jnp.float64),
+        jnp.asarray(rho_mm, dtype=jnp.float64),
+        jnp.asarray(gm_mm, dtype=jnp.float64),
+        0.0,
+    )
+    got_mm = compute_chunk_stats_mm(
+        jnp.asarray(data_f32, dtype=jnp.float32),
+        jnp.asarray(W_mm, dtype=jnp.float32),
+        jnp.asarray(c_mm, dtype=jnp.float32),
+        jnp.asarray(alpha_mm, dtype=jnp.float32),
+        jnp.asarray(mu_mm, dtype=jnp.float32),
+        jnp.asarray(beta_mm, dtype=jnp.float32),
+        jnp.asarray(rho_mm, dtype=jnp.float32),
+        jnp.asarray(gm_mm, dtype=jnp.float32),
+        0.0,
+        acc_dtype=jnp.float64,
+    )
+    rel_gy_mm = float(
+        np.linalg.norm(np.asarray(got_mm.gy_partial) - np.asarray(ref_mm.gy_partial))
+        / np.linalg.norm(np.asarray(ref_mm.gy_partial))
+    )
+    assert rel_gy_mm < 2e-5, f"multimodel gy_partial rel error {rel_gy_mm:.3e} >= 2e-5"
+
+
+@pytest.mark.gpu
+def test_gpu_mixed_fit_avoids_tf32_early_minlrate_stop():
+    """GPU mixed-mode fit avoids premature TF32 minlrate stop and LL drop.
+
+    Reproduces the 6 x 5,000 seed-100 +-2^-24 shifted toy case from H100 job
+    8348495:
+      - default GPU TF32: stopped at 293 iterations, final LL = -1.458758
+      - full IEEE float32 (Precision.HIGHEST): ran 903 iterations, final LL = -1.457622
+    """
+    from jamica import Amica, AmicaConfig
+    from jamica.backend import HAS_JAX, jax
+
+    if not HAS_JAX or jax.default_backend() != "gpu":
+        pytest.skip("requires active JAX GPU backend")
+
+    rng = np.random.default_rng(3)
+    X_base = rng.standard_normal((6, 6)) @ rng.laplace(size=(6, 5000))
+    shift = np.random.default_rng(100).choice(np.array([-1.0, 1.0]), size=X_base.shape)
+    X = X_base * (1.0 + shift * (2.0**-24))
+
+    cfg = AmicaConfig(max_iter=2000, chunk_size=None, dtype="mixed")
+    res = Amica(cfg, random_state=0).fit(X)
+    final_ll = float(res.log_likelihood[-1])
+
+    # Measured on H100 MIG 3g.40gb in job 8410630 (6 x 5,000 toy shifts, estep="auto"
+    # and "fused"): branch (IEEE float32) ended at -1.45764 to -1.45758 (897-995 iters)
+    # and main (TF32) at -1.45876 to -1.45842 (and -1.45833 in Part C); -1.4580 lies
+    # between the two groups with >= 3.6e-4 margin on the branch side and >= 4.2e-4 on
+    # the Part B main side (3.3e-4 in Part C).
+    assert res.n_iter >= 600, f"expected >= 600 iterations (non-TF32 ~900+), got {res.n_iter}"
+    assert final_ll > -1.4580, f"expected final LL > -1.4580 (non-TF32 ~-1.4576), got {final_ll}"
