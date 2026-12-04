@@ -14,6 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts" / "gpu_validation"
 TASK1_SCRIPT = SCRIPTS_DIR / "run_task1_tf32_gpu.py"
 TASK2_SCRIPT = SCRIPTS_DIR / "run_task2_autochunk_gpu.py"
+TASK3_SCRIPT = SCRIPTS_DIR / "run_task3_mm_pallas_gpu.py"
 
 pytestmark = pytest.mark.skipif(
     not SCRIPTS_DIR.is_dir(),
@@ -49,6 +50,7 @@ def _run_driver(script: Path, *args: str) -> subprocess.CompletedProcess[str]:
     [
         (TASK1_SCRIPT, "B,C"),
         (TASK2_SCRIPT, "E"),
+        (TASK3_SCRIPT, "D"),
     ],
 )
 def test_dry_run_without_data_for_non_eeg_parts(
@@ -151,7 +153,47 @@ def test_task2_dry_run_three_way_builds_and_alternating_order(tmp_path: Path) ->
     assert r2_order == ["branch", "before_reject", "main"]
 
 
-@pytest.mark.parametrize("script", [TASK1_SCRIPT, TASK2_SCRIPT])
+def test_task3_dry_run_full_matrix_and_alternating_order(tmp_path: Path) -> None:
+    """Task 3 --dry-run validates builds, digests, chunk sizes, and alternating r1/r2 order."""
+    main_dir = _make_fake_build(tmp_path / "main_tree", "main_v1")
+    branch_dir = _make_fake_build(tmp_path / "branch_tree", "branch_v2")
+    data_file = _make_dummy_eeg(tmp_path / "eeg.npy")
+    out_dir = tmp_path / "out_task3"
+
+    proc = _run_driver(
+        TASK3_SCRIPT,
+        "--build",
+        f"main={main_dir}",
+        "--build",
+        f"branch={branch_dir}",
+        "--data",
+        str(data_file),
+        "--out",
+        str(out_dir),
+        "--dry-run",
+    )
+    assert proc.returncode == 0, f"STDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}"
+    assert not out_dir.exists()
+
+    plan = json.loads(proc.stdout)
+    assert plan["parts"] == ["A", "B", "C", "D"]
+    assert set(plan["builds"].keys()) == {"main", "branch"}
+
+    part_a2 = [r for r in plan["planned_matrix"]["A"] if r["part"] == "A2_fused_bit_identity"]
+    assert [r["build"] for r in part_a2 if r["round"] == 1][:2] == ["main", "branch"]
+    assert [r["build"] for r in part_a2 if r["round"] == 2][:2] == ["branch", "main"]
+    assert all(r["deterministic_ops"] is True for r in part_a2)
+
+    part_b = plan["planned_matrix"]["B"]
+    assert [r["build"] for r in part_b if r["round"] == 1][:2] == ["main", "branch"]
+    assert [r["build"] for r in part_b if r["round"] == 2][:2] == ["branch", "main"]
+    assert {r["chunk_size"] for r in part_b} == {131072}
+
+    part_c = plan["planned_matrix"]["C"]
+    assert {r["chunk_size"] for r in part_c} == {None, 131072}
+
+
+@pytest.mark.parametrize("script", [TASK1_SCRIPT, TASK2_SCRIPT, TASK3_SCRIPT])
 def test_dry_run_rejects_invalid_builds_and_missing_data(tmp_path: Path, script: Path) -> None:
     """Both drivers fail with clear errors on invalid --build specs or missing --data."""
     main_dir = _make_fake_build(tmp_path / "main_tree", "main")

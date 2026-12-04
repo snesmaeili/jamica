@@ -4,6 +4,7 @@ Standalone, paired GPU validation scripts and generic SLURM launcher templates f
 
 - `run_task1_tf32_gpu.py` — mixed-precision IEEE `float32` matmul precision vs. TF32 truncation (Task 1).
 - `run_task2_autochunk_gpu.py` — Pallas-aware `chunk_size="auto"` VRAM sizing and sample-rejection chunking (Task 2).
+- `run_task3_mm_pallas_gpu.py` — multi-model register-resident Pallas/Triton GPU E-step correctness, speed, and peak VRAM (Task 3).
 - `submit_fir_mig.sh` — single MIG-slice SLURM template (e.g., H100 `3g.40gb` on `fir`).
 - `submit_tamia_node.sh` — whole-node 4-GPU parallel SLURM template (e.g., 4x H100 80 GB on `tamia`).
 
@@ -55,6 +56,13 @@ python scripts/gpu_validation/run_task2_autochunk_gpu.py \
   --build branch="${WORK_DIR}/src/branch" \
   --data "${WORK_DIR}/data/ds004505_sub01_eeg.npy" \
   --out "${WORK_DIR}/results/task2_check" \
+  --dry-run
+
+python scripts/gpu_validation/run_task3_mm_pallas_gpu.py \
+  --build main="${WORK_DIR}/src/main" \
+  --build branch="${WORK_DIR}/src/branch" \
+  --data "${WORK_DIR}/data/ds004505_sub01_eeg.npy" \
+  --out "${WORK_DIR}/results/task3_check" \
   --dry-run
 ```
 
@@ -160,3 +168,30 @@ Hardware: NVIDIA H100 80 GB HBM3, CUDA `12.9 V12.9.86`, `main` `141090b` vs. `be
   - Note: `tamia 871234` evaluated `dc072d3` before Task 1's TF32 fix was merged (`499 passed, 32 failed, 36 skipped`, `0` `ptxas` warnings, with failures driven by pre-TF32-fix mixed-precision checks); against post-Task-1 `main`, the full GPU suite passes cleanly.
 
 **Pass criteria**: `0` `ptxas` warnings and `0` OOM/child failures; Parts A and B select `eff_chunk=None` with `used_pallas=True`, faster steady `ms/iter` than chunked XLA, and `peak/est < 1.0`; Part C chunks rejection passes via the state-dtype XLA chunk size while leaving `estep="fused"` unchanged; Part D falls back cleanly below full batch with `peak/est <= 1.0`; Part E targeted test fails on pre-fix `main` and passes on `branch`.
+
+## Task 3 (`run_task3_mm_pallas_gpu.py`): What Each Part Measures & Pass Criteria
+
+| Part  | Workload                                                                                                                                                          | What It Checks                                                                                                                                                                                                      |
+| ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **A** | Real EEG (`pcakeep=64`, `chunk_size=131072`, `M in {2, 3}`, `dtype in {float64, float32}`): A1 1-iter & 50-iter (`auto` vs. `fused`) and A2 50-iter (`fused` det) | 1-iter `float64` matches XLA (`max\|dW\| <= 1e-10 * max\|W\|`), `float32` matches within `2x` XLA error, kernel dispatches iff `branch` + `auto`, and A2 `estep="fused"` is bit-identical to `main` in `W` SHA-256. |
+| **B** | Real EEG (`pcakeep=64`, `chunk_size=131072`, `M in {2, 3}`, `dtype in {float64, float32}`, `max_iter=200`, `newt_start=50`, `estep="auto"`, `r1`/`r2`)            | Sustained multi-model throughput speedup (`branch/main` steady `ms/iter` over iterations `60..199`) across alternating rounds.                                                                                      |
+| **C** | Real EEG (`pcakeep=64`, `M in {2, 3}`, `dtype in {float64, float32}`, `max_iter=5`, `chunk_size in {None, 131072}`, `estep="auto"`)                               | Separates EM-loop peak VRAM (`peak_bytes_before_posteriors`) from full-fit peak VRAM (post-fit XLA `compute_model_posteriors`), validating why `num_models > 1` auto-chunking keeps the XLA memory estimate.        |
+| **D** | Full `pytest --backend=gpu -q` on `branch` and `main` (or targeted `test_gpu_pallas_mm` tests in `--quick` mode)                                                  | Zero branch-only failures, `jamica.__file__` provenance verified, and `0` `ptxas` warnings.                                                                                                                         |
+
+### Task 3 Reference Numbers (`fir` Jobs `8409540` / `8429722` and `tamia` Jobs `873250` / `873915`)
+
+- **Post-merge `tamia` (`873915`, NVIDIA H100 80 GB HBM3, CUDA `12.9 V12.9.86`, `main` `0230ba5` vs. `branch` `a902066`)**:
+  - **Global**: `all_criteria_passed = True`, `ptxas_warning_count = 0`, `failed_run_count = 0`.
+  - **Part A**: A1 1-iter `float64` `max|dW| = 0.0` and `|dLL| = 0.0` (`M=2, 3`); `float32` `err_ratio_kernel_over_xla = 1.0` (`1.32e-7`); A2 `estep="fused"` bit-identical `W` SHA-256 across all 8 `(round, M, dtype)` pairs.
+  - **Part B (`ds004505`, `pcakeep=64`, `chunk_size=131072`, `max_iter=200`)**:
+    - `M=2, float64`: `27.71–27.72 ms/iter` (`main`) → `13.04–13.05 ms/iter` (`branch`), `ratio = 0.4705–0.4707` (**`2.12–2.13x`**).
+    - `M=2, float32`: `12.50 ms/iter` → `5.96–5.99 ms/iter`, `ratio = 0.4771–0.4786` (**`2.09–2.10x`**).
+    - `M=3, float64`: `40.40–40.52 ms/iter` → `18.20–18.21 ms/iter`, `ratio = 0.4494–0.4504` (**`2.22–2.23x`**).
+    - `M=3, float32`: `17.72–17.79 ms/iter` → `7.83 ms/iter`, `ratio = 0.4399–0.4418` (**`2.26–2.27x`**).
+  - **Part C (memory)**: full-batch (`chunk_size=None`) `float64` EM-loop peak is `3.48 GiB` (`M=2`) / `4.97 GiB` (`M=3`) (`~0.12x` XLA formula), while post-fit XLA `compute_model_posteriors` peaks at `14.62 GiB` (`M=2`) / `21.74 GiB` (`M=3`) (`~0.56x` XLA formula, `~4.4x` above EM peak); `chunk_size=131072` keeps full-fit peak to `2.83 GiB` (`M=2`) / `4.02 GiB` (`M=3`).
+  - **Deterministic scan parity (`tamia 873915` GPU 3, `--xla_gpu_deterministic_ops=true`)**: `tests/test_scan_loop.py --backend=gpu` passed `15/15` bit-exact.
+- **Pre-merge `fir` (`8409540` & `8429722`, NVIDIA H100 MIG `3g.40gb`, CUDA `12.9 V12.9.86`)**:
+  - Part B `float64`/`float32` speedups: `2.06–2.13x` (`float64`) and `2.26–2.41x` (`float32`), `0` `ptxas` warnings.
+  - `mixed` (post-Task-1 TF32 fix, `8429722`): `272 passed, 1 skipped` on `-m gpu`; 1-iter `max|W_kernel - W_xla| = 1.4e-9`; 50-iter `err_ratio_kernel_over_xla = 1.07–1.53`.
+
+**Pass criteria**: `0` `ptxas` warnings and `0` failed child runs; Part A1 1-iter `float64` `max|dW| <= 1e-10 * max|W|` and `float32` `err_kernel <= 2 * err_xla`; kernel dispatch spy fires iff `build == "branch"` and `estep == "auto"`; Part A2 `estep="fused"` matches `main` bit-for-bit in `W` SHA-256 across all rounds; Part D pytest exits `0` with `0` `ptxas` warnings.
