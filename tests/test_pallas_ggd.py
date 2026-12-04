@@ -1150,6 +1150,123 @@ def test_fit_auto_chunk_size_cpu_data_on_gpu_host_uses_cpu_blocking(
     assert model.effective_chunk_size_ == solver_mod._CPU_TARGET_BLOCK
 
 
+def test_fit_auto_chunk_size_queries_target_gpu_memory_stats(monkeypatch, make_mixed_sources):
+    """Multi-GPU auto-chunking queries data_white's GPU, with safe fallback to jax.devices()."""
+    import jamica.solver as solver_mod
+    from jamica import Amica, AmicaConfig
+
+    n_comp, n_samples = 8, 1000
+    X = make_mixed_sources(n_comp=n_comp, n_samples=n_samples, seed=61)
+    xla_bps = (1 + 2 * n_comp + 11 * n_comp * 3) * 8
+
+    class _FakeDevice:
+        def __init__(self, platform: str, stats: dict[str, int] | None):
+            self.platform = platform
+            self._stats = stats
+            self.calls = 0
+
+        def memory_stats(self) -> dict[str, int] | None:
+            self.calls += 1
+            return self._stats
+
+    # gpu0 has a tight budget (500-sample XLA chunk); gpu1 fits full-batch (2000-sample budget).
+    fake_gpu0 = _FakeDevice("cuda", {"bytes_limit": 4 * 500 * xla_bps, "bytes_in_use": 0})
+    fake_gpu1 = _FakeDevice("cuda", {"bytes_limit": 4 * 2000 * xla_bps, "bytes_in_use": 0})
+    fake_cpu = _FakeDevice("cpu", None)
+
+    devices_box: dict[str, object] = {"fn": lambda: [fake_gpu0, fake_gpu1]}
+    orig_jax = solver_mod.jax
+
+    class _JaxDevicesProxy:
+        def devices(self):
+            fn = devices_box["fn"]
+            assert callable(fn)
+            return fn()
+
+        def __getattr__(self, name: str):
+            return getattr(orig_jax, name)
+
+    monkeypatch.setattr(solver_mod, "jax", _JaxDevicesProxy())
+    monkeypatch.setattr(solver_mod, "array_is_on_gpu", lambda _arr: True)
+
+    # 1. Concrete GPU device on data_white queries gpu1 directly, not gpu0.
+    monkeypatch.setattr(solver_mod, "_array_gpu_device", lambda _arr: fake_gpu1)
+    m_gpu1 = Amica(
+        AmicaConfig(max_iter=1, do_newton=False, chunk_size="auto", estep="fused"),
+        random_state=0,
+    )
+    m_gpu1.fit(X)
+    assert m_gpu1.effective_chunk_size_ is None
+    assert fake_gpu1.calls == 1
+    assert fake_gpu0.calls == 0
+
+    # 2. When no concrete GPU device is extracted, falls back to first GPU in jax.devices().
+    monkeypatch.setattr(solver_mod, "_array_gpu_device", lambda _arr: None)
+    m_fallback = Amica(
+        AmicaConfig(max_iter=1, do_newton=False, chunk_size="auto", estep="fused"),
+        random_state=0,
+    )
+    m_fallback.fit(X)
+    assert m_fallback.effective_chunk_size_ == 500
+    assert fake_gpu0.calls == 1
+
+    # 3. If jax.devices() reports no GPUs or raises, falls back cleanly to system-RAM sizing.
+    devices_box["fn"] = lambda: [fake_cpu]
+    m_no_gpu = Amica(
+        AmicaConfig(max_iter=1, do_newton=False, chunk_size="auto", estep="fused"),
+        random_state=0,
+    )
+    m_no_gpu.fit(X)
+    assert m_no_gpu.effective_chunk_size_ is None
+
+    def _raise_devices():
+        raise RuntimeError("backend unavailable")
+
+    devices_box["fn"] = _raise_devices
+    m_err = Amica(
+        AmicaConfig(max_iter=1, do_newton=False, chunk_size="auto", estep="fused"),
+        random_state=0,
+    )
+    m_err.fit(X)
+    assert m_err.effective_chunk_size_ is None
+
+
+def test_array_gpu_device_handles_gpu_non_jax_and_device_errors(monkeypatch):
+    """_array_gpu_device extracts single concrete GPU devices and safely returns None otherwise."""
+    from types import SimpleNamespace
+
+    import jamica.solver as solver_mod
+
+    class _FakeTracer:
+        pass
+
+    class _FakeArray:
+        def __init__(self, devices=None, *, raise_on_devices: bool = False):
+            self._devices = devices
+            self._raise = raise_on_devices
+
+        def devices(self):
+            if self._raise:
+                raise RuntimeError("devices unavailable")
+            return self._devices
+
+    fake_jax = SimpleNamespace(Array=_FakeArray, core=SimpleNamespace(Tracer=_FakeTracer))
+    monkeypatch.setattr(solver_mod, "HAS_JAX", True)
+    monkeypatch.setattr(solver_mod, "jax", fake_jax)
+
+    class _Dev:
+        def __init__(self, platform: str):
+            self.platform = platform
+
+    gpu_dev = _Dev("cuda")
+    cpu_dev = _Dev("cpu")
+
+    assert solver_mod._array_gpu_device(np.zeros((2, 2))) is None
+    assert solver_mod._array_gpu_device(_FakeArray(raise_on_devices=True)) is None
+    assert solver_mod._array_gpu_device(_FakeArray({gpu_dev})) is gpu_dev
+    assert solver_mod._array_gpu_device(_FakeArray({cpu_dev})) is None
+
+
 @pytest.mark.gpu
 @requires_pallas
 def test_gpu_auto_chunk_size_prefers_full_batch_for_pallas():
