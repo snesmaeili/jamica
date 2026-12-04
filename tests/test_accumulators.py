@@ -461,6 +461,11 @@ def test_weighted_data_sum_preserves_caller_chunk_size_when_chunked():
 
     if not HAS_JAX:
         pytest.skip("reads XLA compiled memory analysis, which only the JAX backend has")
+    if jax.default_backend() != "cpu":
+        pytest.skip(
+            "GPU XLA fuses both 4,096- and 16,384-sample _weighted_data_sum blocks to "
+            "the same constant temporary buffer size"
+        )
 
     n_comp, n_samples = 32, 65_536
     caller_block = _WEIGHTED_DATA_SUM_BLOCK * 4  # 16,384 (< n_samples)

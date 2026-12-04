@@ -41,7 +41,23 @@ class AmicaConfig:
         ``minlrate`` stop much earlier and lowered the final LL; ``"mixed"``
         mode requests full IEEE ``float32`` precision
         (``jax.lax.Precision.HIGHEST``) on GPU E-step matrix multiplications
-        to avoid TF32 truncation. Default is ``"float64"``.
+        to avoid TF32 truncation. By contrast, ``"float32"`` leaves JAX's
+        default matrix multiplication precision unchanged, which uses
+        10-bit-mantissa TF32 on NVIDIA Ampere/Hopper and newer GPUs. On real
+        64-channel EEG (``ds004505``, 1,000-iteration cap), ``"float32"`` fits
+        stopped early at 511-551 iterations on an H100 MIG 3g.40gb slice
+        (final LL ``1.8e-3`` to ``2.1e-3`` below ``"float64"``) and 423
+        iterations on a full H100 (final LL ``6.4e-3`` below ``"float64"``),
+        whereas ``"mixed"`` and ``"float64"`` both ran all 1,000 iterations on
+        both setups with final LL within ``3e-6`` of each other. Prefer
+        ``"mixed"`` (or ``"float64"``) for GPU accuracy, and use ``"float32"``
+        for speed when that accuracy loss is acceptable. Setting
+        ``jax.config.update("jax_default_matmul_precision", "highest")`` or
+        ``JAX_DEFAULT_MATMUL_PRECISION=highest`` removes the TF32 matmul error
+        for ``"float32"`` on GPU, though pure ``"float32"`` still accumulates
+        sufficient statistics, log-likelihoods, M-step updates, and Newton
+        steps in ``float32`` and remains less accurate than ``"mixed"``.
+        Default is ``"float64"``.
     pcakeep : int, optional
         Number of PCA components to keep. If None, uses data rank.
     max_iter : int
