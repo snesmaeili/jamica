@@ -1737,21 +1737,47 @@ class AmicaResult:
         )
 
 
-def _gpu_memory_budget_bytes(memory_fraction: float) -> float | None:
-    """Free VRAM (bytes) x memory_fraction on the active GPU, or None.
+def _array_gpu_device(arr: Any) -> Any:
+    """Return the single concrete GPU device holding ``arr``, or None."""
+    if not (HAS_JAX and isinstance(arr, jax.Array) and not isinstance(arr, jax.core.Tracer)):
+        return None
+    try:
+        devices = arr.devices()
+    except Exception:
+        return None
+    if len(devices) == 1:
+        dev = next(iter(devices))
+        if getattr(dev, "platform", "") in ("gpu", "cuda", "rocm"):
+            return dev
+    return None
 
+
+def _gpu_memory_budget_bytes(
+    memory_fraction: float = 0.25,
+    *,
+    device: Any = None,
+) -> float | None:
+    """Free VRAM (bytes) x memory_fraction on the target GPU, or None.
+
+    When ``device`` is provided, queries that GPU device's ``memory_stats()``
+    directly; otherwise falls back to the first GPU device in ``jax.devices()``.
     Returns None when JAX is unavailable, no GPU device is present, or the
     backend does not expose memory_stats() (e.g. some ROCm / older jaxlib).
     The caller falls back to the system-RAM (psutil) path in that case.
     """
+    target = device
+    if target is None:
+        try:
+            gpus = [
+                d for d in jax.devices() if getattr(d, "platform", "") in ("gpu", "cuda", "rocm")
+            ]
+        except Exception:
+            return None
+        if not gpus:
+            return None
+        target = gpus[0]
     try:
-        gpus = [d for d in jax.devices() if getattr(d, "platform", "") in ("gpu", "cuda", "rocm")]
-    except Exception:
-        return None
-    if not gpus:
-        return None
-    try:
-        stats = gpus[0].memory_stats()
+        stats = target.memory_stats()
     except Exception:
         return None
     if not stats:
@@ -1818,6 +1844,7 @@ def _choose_chunk_size_with_source(
     *,
     num_models: int = 1,
     estep: str = "fused",
+    gpu_device: Any = None,
 ) -> tuple[int, bool]:
     """Return ``(chunk_size, used_pallas_estimate)`` within available memory."""
     dtype_size = np.dtype(np.float64 if dtype is None else dtype).itemsize
@@ -1826,7 +1853,11 @@ def _choose_chunk_size_with_source(
     budget = None
     budget_source = "system-RAM"
     if on_gpu:
-        gpu_budget = _gpu_memory_budget_bytes(memory_fraction)
+        gpu_budget = (
+            _gpu_memory_budget_bytes(memory_fraction, device=gpu_device)
+            if gpu_device is not None
+            else _gpu_memory_budget_bytes(memory_fraction)
+        )
         if gpu_budget is not None:
             budget = min(gpu_budget, 4.0 * 1024**3)
             budget_source = "GPU-VRAM"
@@ -1910,6 +1941,7 @@ def _choose_chunk_size(
     *,
     num_models: int = 1,
     estep: str = "fused",
+    gpu_device: Any = None,
 ) -> int:
     """Return chunk_size that keeps hot-buffer allocation within available memory.
 
@@ -1948,9 +1980,9 @@ def _choose_chunk_size(
 
     Memory budget source:
       - On GPU (``device='gpu'`` or auto-detected), the budget is derived from
-        the active device's free VRAM via ``jax.devices()[0].memory_stats()``.
-        This prevents the OOM that a system-RAM estimate would cause on a
-        consumer GPU.
+        the target GPU device's free VRAM via ``memory_stats()`` (using
+        ``gpu_device`` when provided, else ``jax.devices()[0]``). This prevents
+        the OOM that a system-RAM estimate would cause on a consumer GPU.
       - On CPU (or when VRAM stats are unavailable), the budget is system RAM
         via psutil, falling back to a 2 GiB budget when psutil is missing.
 
@@ -1967,6 +1999,7 @@ def _choose_chunk_size(
         prefer_blocking=prefer_blocking,
         num_models=num_models,
         estep=estep,
+        gpu_device=gpu_device,
     )
     return chunk
 
@@ -2272,10 +2305,39 @@ class Amica:
         update_rho_static = self.config.update_rho
         rho_mode_static = resolve_rho_mode(rho, update_rho_static)
 
-        # Resolve effective chunk size once (avoids psutil call each iteration).
-        # Pass the actual compute dtype so float32 gets a correspondingly larger
-        # chunk, and let _choose_chunk_size auto-detect GPU vs CPU to size the
-        # budget against VRAM (GPU) or system RAM (CPU).
+        # Ensure initial state and whitened data are JAX arrays on their target
+        # device before resolving auto chunk size or kernel dispatch.
+        W = jnp.asarray(W, dtype=dtype)
+        A = jnp.asarray(A, dtype=dtype)
+        c = jnp.asarray(c, dtype=dtype)
+        alpha = jnp.asarray(alpha, dtype=dtype)
+        mu = jnp.asarray(mu, dtype=dtype)
+        beta = jnp.asarray(beta, dtype=dtype)
+        rho = jnp.asarray(rho, dtype=dtype)
+        gm = jnp.asarray(gm, dtype=dtype)
+        if is_mixed:
+            # Accumulate unweighted data sum in float64 before narrowing data_white to float32.
+            data_sum_unweighted = jnp.asarray(
+                np.sum(data_white, axis=1, dtype=np.float64), dtype=dtype
+            )
+            data_white = jnp.asarray(data_white, dtype=estep_dtype)
+        else:
+            data_white = jnp.asarray(data_white, dtype=dtype)
+            # Precompute the unweighted whitened-data sum once for single-model
+            # fused steps instead of reducing data_white on every iteration.
+            data_sum_unweighted = jnp.sum(data_white, axis=1)
+
+        # Size auto-chunking and resolve single-model kernel dispatch from the
+        # actual device of data_white so CPU-placed fits on GPU hosts use CPU
+        # cache blocking, system-RAM sizing, and never compile the GPU kernel.
+        _data_on_gpu = array_is_on_gpu(data_white)
+        _chunk_device = "gpu" if _data_on_gpu else "cpu"
+        _gpu_device = _array_gpu_device(data_white) if _data_on_gpu else None
+
+        # Resolve effective chunk size once (avoids psutil/memory_stats calls each
+        # iteration). Pass the actual compute dtype so float32 gets a
+        # correspondingly larger chunk, and size against the device holding
+        # data_white (its VRAM on GPU, or system RAM on CPU).
         _cfg_cs = self.config.chunk_size
         _eff_chunk_size: int | None
         _eff_xla_pass_chunk_size: int | None
@@ -2291,9 +2353,11 @@ class Amica:
                 n_components,
                 self.config.num_mix_comps,
                 dtype=_chunk_dtype,
+                device=_chunk_device,
                 prefer_blocking=(self.config.estep != "classic"),
                 num_models=self.config.num_models,
                 estep=self.config.estep,
+                gpu_device=_gpu_device,
             )
             if _eff_chunk_size >= n_samples:
                 _eff_chunk_size = None  # everything fits — full batch
@@ -2316,9 +2380,11 @@ class Amica:
                     n_components,
                     self.config.num_mix_comps,
                     dtype=_xla_pass_dtype,
+                    device=_chunk_device,
                     prefer_blocking=False,
                     num_models=self.config.num_models,
                     estep="fused",
+                    gpu_device=_gpu_device,
                 )
                 _eff_xla_pass_chunk_size = None if _xla_cs >= n_samples else _xla_cs
         elif isinstance(_cfg_cs, int):
@@ -2332,33 +2398,8 @@ class Amica:
         # profiles, and nothing else distinguishes them after the fact.
         self.effective_chunk_size_ = _eff_chunk_size
 
-        # Ensure initial state is JAX array with correct dtype
-        W = jnp.asarray(W, dtype=dtype)
-        A = jnp.asarray(A, dtype=dtype)
-        c = jnp.asarray(c, dtype=dtype)
-        alpha = jnp.asarray(alpha, dtype=dtype)
-        mu = jnp.asarray(mu, dtype=dtype)
-        beta = jnp.asarray(beta, dtype=dtype)
-        rho = jnp.asarray(rho, dtype=dtype)
-        gm = jnp.asarray(gm, dtype=dtype)
-        if is_mixed:
-            # Accumulate unweighted data sum in float64 before narrowing data_white to float32.
-            data_sum_unweighted = jnp.asarray(
-                np.sum(data_white, axis=1, dtype=np.float64), dtype=dtype
-            )
-            data_white = jnp.asarray(data_white, dtype=estep_dtype)
-        else:
-            data_white = jnp.asarray(data_white, dtype=dtype)
-            # Precompute the unweighted whitened-data sum once for single-model
-            # fused steps instead of reducing data_white on every iteration.
-            data_sum_unweighted = jnp.sum(data_white, axis=1)
-
-        # Resolve single-model fused E-step mode against the actual device of
-        # data_white so CPU-placed fits on GPU hosts never compile the GPU kernel.
         _fused_estep_static = (
-            "fused"
-            if (self.config.estep == "auto" and not array_is_on_gpu(data_white))
-            else self.config.estep
+            "fused" if (self.config.estep == "auto" and not _data_on_gpu) else self.config.estep
         )
 
         # Likelihood rejection passes a per-sample good-mask as the trailing
