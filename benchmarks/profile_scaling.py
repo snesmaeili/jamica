@@ -23,8 +23,8 @@ problems most.
 
 Usage::
 
-    python -m jamica.benchmark.profile_scaling --axis samples --n-components 30
-    python -m jamica.benchmark.profile_scaling --axis components --n-samples 200000
+    python benchmarks/profile_scaling.py --axis samples --n-components 30
+    python benchmarks/profile_scaling.py --axis components --n-samples 200000
 """
 
 from __future__ import annotations

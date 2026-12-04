@@ -29,9 +29,9 @@ A large gap between them is itself the finding.
 
 Usage::
 
-    python -m jamica.benchmark.profile_memory                  # user preset
-    python -m jamica.benchmark.profile_memory --preset benchmark
-    python -m jamica.benchmark.profile_memory --n-channels 64 --n-samples 400000
+    python benchmarks/profile_memory.py                  # user preset
+    python benchmarks/profile_memory.py --preset benchmark
+    python benchmarks/profile_memory.py --n-channels 64 --n-samples 400000
 """
 
 from __future__ import annotations
@@ -41,11 +41,17 @@ import contextlib
 import json
 import threading
 import time
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
-from ._measure import peak_rss_gib
+if TYPE_CHECKING:
+    from _measure import peak_rss_gib
+else:
+    try:
+        from _measure import peak_rss_gib
+    except ImportError:
+        from benchmarks._measure import peak_rss_gib
 
 
 class RssSampler:
