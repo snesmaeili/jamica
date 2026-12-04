@@ -232,6 +232,9 @@ def test_backend_env_var_guards():
     import subprocess
     import sys
 
+    # Strip JAX_PLATFORM_NAME alongside JAX_PLATFORMS because pytest --backend=gpu
+    # sets JAX_PLATFORM_NAME=gpu in the parent process, which otherwise conflicts
+    # with the CPU-only subprocess below (JAX_PLATFORMS=cpu).
     base_env = {
         k: v
         for k, v in os.environ.items()
@@ -243,6 +246,7 @@ def test_backend_env_var_guards():
             "JAMICA_NO_CACHE",
             "XLA_FLAGS",
             "JAX_PLATFORMS",
+            "JAX_PLATFORM_NAME",
             "JAX_ENABLE_X64",
         }
     }
