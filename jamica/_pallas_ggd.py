@@ -23,7 +23,7 @@ from typing import Any
 import numpy as np
 
 from ._ggd import _validate_rho_mode, fused_component_estep, ggd_log_coeff, ggd_source_loglik
-from .backend import _GPU_PLATFORMS, HAS_JAX, array_is_on_gpu, jax, jnp
+from .backend import HAS_JAX, array_is_on_gpu, jax, jnp
 
 pl: Any = None
 pltriton: Any = None

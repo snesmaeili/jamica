@@ -2819,7 +2819,9 @@ class Amica:
                     step_kwargs["compute_newton"] = (
                         do_newton_static
                         if HAS_JAX
-                        else bool(newton_active(do_newton_static, iteration, self.config.newt_start))
+                        else bool(
+                            newton_active(do_newton_static, iteration, self.config.newt_start)
+                        )
                     )
 
                 (
