@@ -232,6 +232,9 @@ def test_backend_env_var_guards():
     import subprocess
     import sys
 
+    # Strip JAX_PLATFORM_NAME alongside JAX_PLATFORMS because pytest --backend=gpu
+    # sets JAX_PLATFORM_NAME=gpu in the parent process, which otherwise conflicts
+    # with the CPU-only subprocess below (JAX_PLATFORMS=cpu).
     base_env = {
         k: v
         for k, v in os.environ.items()
@@ -243,6 +246,7 @@ def test_backend_env_var_guards():
             "JAMICA_NO_CACHE",
             "XLA_FLAGS",
             "JAX_PLATFORMS",
+            "JAX_PLATFORM_NAME",
             "JAX_ENABLE_X64",
         }
     }
@@ -306,7 +310,13 @@ def test_backend_env_var_guards():
             text=True,
         )
     )
-    assert out2["xla"] == ""
+    # HPC JAX distributions (e.g. Digital Research Alliance of Canada wheels)
+    # may inject --xla_gpu_cuda_data_dir=... into XLA_FLAGS on `import jax`
+    # even when XLA_FLAGS was cleared; verify jamica.backend added no flags.
+    non_cuda_dir_flags = [
+        tok for tok in out2["xla"].split() if not tok.startswith("--xla_gpu_cuda_data_dir=")
+    ]
+    assert non_cuda_dir_flags == [], f"unexpected XLA_FLAGS added: {out2['xla']!r}"
     if out2["has_jax"]:
         assert out2["x64"] is False
         assert out2["f64_err"] is not None and "JAX_ENABLE_X64" in out2["f64_err"]

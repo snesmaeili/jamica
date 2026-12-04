@@ -296,7 +296,9 @@ def test_pallas_estep_return_ll_sum_mixed_float64_accumulation(use_sw):
     )
 
     ref = compute_chunk_stats(data_f32, W_f32, alpha, mu, beta, rho, 0.0, sw, acc_dtype=jnp.float64)
-    y = jnp.dot(W_f32, data_f32)
+    # Match compute_chunk_stats's Precision.HIGHEST on float32 matmuls so GPUs
+    # that default to 10-bit TF32 (Ampere/Hopper) use full IEEE float32 here too.
+    y = jnp.dot(W_f32, data_f32, precision=jax.lax.Precision.HIGHEST)
     stats7, g, source_ll_sum = pallas_fused_component_estep(
         y,
         alpha,
@@ -317,7 +319,10 @@ def test_pallas_estep_return_ll_sum_mixed_float64_accumulation(use_sw):
     ll_sum = source_ll_sum + n_eff * compute_log_det_W(W_f32)
     np.testing.assert_allclose(np.asarray(ll_sum), np.asarray(ref.ll_sum), rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(
-        np.asarray(jnp.dot(g, y.T)), np.asarray(ref.gy_partial), rtol=1e-5, atol=1e-5
+        np.asarray(jnp.dot(g, y.T, precision=jax.lax.Precision.HIGHEST)),
+        np.asarray(ref.gy_partial),
+        rtol=1e-5,
+        atol=1e-5,
     )
     np.testing.assert_allclose(
         np.asarray(stats7[0]), np.asarray(ref.resp_sum), rtol=1e-5, atol=1e-5

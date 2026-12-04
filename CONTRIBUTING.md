@@ -108,19 +108,35 @@ pytest
 pytest tests/ --backend=cpu
 ```
 
-## JAX (GPU)
+## Running the test suite on GPU
 
-Requires CUDA and the GPU dependencies.
+Requires CUDA and the GPU dependencies (`pip install -e ".[gpu,dev]"`).
+
+Run the full test suite on GPU:
 
 ```bash
-pytest tests/ --backend=gpu
+pytest --backend=gpu
+```
+
+Run only the GPU-marked tests:
+
+```bash
+pytest --backend=gpu -m gpu
 ```
 
 To include slow tests:
 
 ```bash
-pytest tests/ --backend=gpu --run-slow
+pytest --backend=gpu --run-slow
 ```
+
+On Digital Research Alliance of Canada clusters (where the CUDA toolkit lives on CVMFS), point XLA at the loaded CUDA module before invoking pytest:
+
+```bash
+XLA_FLAGS="--xla_gpu_cuda_data_dir=${EBROOTCUDA}" pytest --backend=gpu
+```
+
+`--xla_gpu_deterministic_ops` is not required to run the GPU test suite.
 
 GPU tests are recommended whenever modifying the optimization algorithm or JAX backend.
 
