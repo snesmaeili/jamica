@@ -33,6 +33,13 @@ Shapes (leading model axis M; n = n_components, J = num_mix_comps):
     c_all                 (M, n)
     alpha/mu/beta/rho_all (M, J, n)
     gm                    (M,)
+
+GPU notes: on GPU, bit-identical results between runs require
+``XLA_FLAGS="--xla_gpu_deterministic_ops=true"`` (29--35 s without vs
+77--87 s with on the four multi-model scan tests). Automatic chunk sizing
+(``chunk_size="auto"``) also keeps the XLA memory estimate for
+``num_models > 1`` because post-fit :func:`compute_model_posteriors` and
+sample-rejection :func:`compute_model_sample_loglik` run XLA.
 """
 
 from __future__ import annotations
