@@ -1017,6 +1017,105 @@ def test_accumulate_stats_mm_mixed_matches_float64(block_size, use_weight, data_
     assert float(np.asarray(got.n_chunk)) == float(np.asarray(ref64.n_chunk))
 
 
+def test_accumulate_stats_mm_mixed_ll_sum_accumulates_in_float64():
+    """Mixed-mode accumulate_stats_mm sums per-sample log-likelihoods in float64.
+
+    Regression guard for float32 within-chunk LL-summation quantization in the
+    multi-model accumulator: before ``acc_dtype=float64`` was applied to
+    ``LL_t`` summation, full-batch mixed ``ll_sum`` quantized to float32
+    precision (~5e-3 error vs the float64 sum of the same per-sample float32
+    ``LL_t`` and ~4e-3 to 8e-3 discrepancy vs ``block_size=1024`` on this
+    6 x 4,864 fixture).
+    """
+    from jamica._ggd import ggd_source_loglik
+    from jamica.backend import HAS_JAX
+
+    rng = np.random.default_rng(7)
+    n_comp, n_mix, n_samples, n_models = 6, 3, 4864, 2
+    X = rng.standard_normal((n_comp, n_comp)) @ rng.laplace(size=(n_comp, n_samples))
+    data_f32 = jnp.asarray(X, dtype=jnp.float32)
+
+    W0 = np.eye(n_comp) + 0.05 * rng.standard_normal((n_comp, n_comp))
+    W1 = np.eye(n_comp) + 0.05 * rng.standard_normal((n_comp, n_comp))
+    W_all = jnp.asarray(np.stack([W0, W1]), dtype=jnp.float64)
+    c_all = jnp.zeros((n_models, n_comp), dtype=jnp.float64)
+    alpha_all = jnp.full((n_models, n_mix, n_comp), 1.0 / n_mix, dtype=jnp.float64)
+    mu_all = jnp.zeros((n_models, n_mix, n_comp), dtype=jnp.float64)
+    beta_all = jnp.ones((n_models, n_mix, n_comp), dtype=jnp.float64)
+    rho_all = jnp.full((n_models, n_mix, n_comp), 1.5, dtype=jnp.float64)
+    gm = jnp.asarray([0.6, 0.4], dtype=jnp.float64)
+
+    ll_full = float(
+        mm.accumulate_stats_mm(
+            data_f32,
+            W_all,
+            c_all,
+            alpha_all,
+            mu_all,
+            beta_all,
+            rho_all,
+            gm,
+            0.0,
+            None,
+            None,
+            estep_dtype=jnp.float32,
+        ).ll_sum
+    )
+    ll_blocked = float(
+        mm.accumulate_stats_mm(
+            data_f32,
+            W_all,
+            c_all,
+            alpha_all,
+            mu_all,
+            beta_all,
+            rho_all,
+            gm,
+            0.0,
+            None,
+            1024,
+            estep_dtype=jnp.float32,
+        ).ll_sum
+    )
+
+    dot_kwargs = {"precision": jax.lax.Precision.HIGHEST} if HAS_JAX else {}
+    W_e = W_all.astype(jnp.float32)
+    c_e = c_all.astype(jnp.float32)
+    a_e = alpha_all.astype(jnp.float32)
+    m_e = mu_all.astype(jnp.float32)
+    b_e = beta_all.astype(jnp.float32)
+    r_e = rho_all.astype(jnp.float32)
+    gm_e = gm.astype(jnp.float32)
+
+    y_all = jax.vmap(lambda W_, c_: jnp.dot(W_, data_f32 - c_[:, None], **dot_kwargs))(W_e, c_e)
+    ldW_all = jax.vmap(mm.compute_log_det_W)(W_all).astype(jnp.float32)
+
+    use_pallas = False
+    try:
+        from jamica._pallas_ggd import can_use_pallas_estep_mm, pallas_mm_source_loglik
+
+        use_pallas = can_use_pallas_estep_mm(y_all, n_mix, estep="auto")
+    except ImportError:
+        pallas_mm_source_loglik = None
+
+    if use_pallas and pallas_mm_source_loglik is not None:
+        src_ll_all = pallas_mm_source_loglik(y_all, a_e, m_e, b_e, r_e)
+    else:
+        src_ll_all = jax.vmap(ggd_source_loglik)(y_all, a_e, m_e, b_e, r_e)
+
+    _, LL_t, _ = mm._model_softmax(src_ll_all + ldW_all[:, None], gm_e)
+    ref_ll_sum = float(np.sum(np.asarray(LL_t, dtype=np.float64)))
+
+    assert abs(ll_full - ref_ll_sum) < 1e-6, (
+        f"mixed multimodel full-batch ll_sum={ll_full!r} differs from float64 sum of "
+        f"per-sample float32 LL_t {ref_ll_sum!r} by {abs(ll_full - ref_ll_sum):.3e}"
+    )
+    assert abs(ll_full - ll_blocked) < 1e-6, (
+        f"mixed multimodel full-batch ll_sum={ll_full!r} differs from block_size=1024 "
+        f"ll_sum={ll_blocked!r} by {abs(ll_full - ll_blocked):.3e}"
+    )
+
+
 @pytest.mark.parametrize(
     ("num_models", "chunk_size", "do_reject"),
     [
@@ -1094,34 +1193,60 @@ def test_fit_mixed_precision_parity_with_float64(num_models, chunk_size, do_reje
         assert jaccard >= 0.95, f"rejection mask Jaccard too low: {jaccard:.3f}"
 
 
+def _amari_distance(W1: np.ndarray, W2: np.ndarray) -> float:
+    """Normalized scale- and permutation-invariant Amari distance in [0, 1]."""
+    P = np.abs(W1 @ np.linalg.inv(W2))
+    n = P.shape[0]
+    row = float(np.sum(P.sum(axis=1) / P.max(axis=1) - 1.0))
+    col = float(np.sum(P.sum(axis=0) / P.max(axis=0) - 1.0))
+    return (row + col) / (2.0 * n * (n - 1))
+
+
 @pytest.mark.parametrize("chunk_size", [None, 1024])
 def test_fit_mixed_default_stopping_matches_float64(chunk_size):
-    """Mixed mode converges near float64 under default stopping (use_min_dll, use_grad_norm).
+    """Mixed mode converges near float64 under default stopping (end-to-end parity only).
 
-    Only ``chunk_size=None`` acts as the regression guard for float32 LL
-    summation quantization: before the float64 LL-summation fix, unchunked
-    mixed stopped 195 iterations early (923 vs 1118, exceeding the 100-iter
-    bound), whereas ``chunk_size=1024`` had a 35-iter gap (1022 vs 1057) and
-    is retained here to check blocked default-stopping convergence parity.
-    After the fix, measured spreads across CPU and NumPy backends are at most
-    46 iterations (1072 vs 1118 at ``chunk_size=None``, 1081 vs 1057 at
-    ``chunk_size=1024``; float64 itself shifts by 61 iterations between the two)
-    and ``|dLL_final| <= 8.1e-6`` (float64 shifts by 8.5e-6). Bounds of 100
-    iterations and 2e-5 allow cross-platform BLAS/XLA rounding while catching
-    the unchunked float32 LL quantization regression.
+    Under default stopping, ``dtype="mixed"`` typically stops via ``minlrate``
+    rather than ``min_dll`` because ``float32`` E-step LL noise (~6e-9) exceeds
+    ``min_dll`` (1e-9), so iteration counts can differ by hundreds of steps
+    across CPUs and GPUs while the recovered unmixing matrices and final LLs
+    remain close. Measured maxima across 5 seeds x 2 chunk sizes on arm64 CPU,
+    x86-64-v4 CPU (``tamia``), and H100 GPU (``tamia``) are ``1.28e-3`` Amari
+    (on ``tamia`` CPU) and ``1.50e-4`` ``|dLL|`` (on ``tamia`` GPU); bounds of
+    ``3e-3`` (~2.3x margin) and ``5e-4`` (~3.3x margin) verify end-to-end
+    solution parity across platforms.
+
+    This test does NOT guard the ``float32`` LL-summation quantization
+    regression; see
+    ``tests/test_accumulators.py::test_accumulate_stats_mixed_ll_sum_accumulates_in_float64``
+    and
+    ``tests/test_multimodel.py::test_accumulate_stats_mm_mixed_ll_sum_accumulates_in_float64``
+    for the direct regression guards.
     """
     from jamica import Amica
 
     rng = np.random.default_rng(3)
     X = rng.standard_normal((6, 6)) @ rng.laplace(size=(6, 5000))
 
-    res64 = Amica(AmicaConfig(dtype="float64", chunk_size=chunk_size), random_state=0).fit(X)
-    res_mix = Amica(AmicaConfig(dtype="mixed", chunk_size=chunk_size), random_state=0).fit(X)
+    cfg64 = AmicaConfig(dtype="float64", chunk_size=chunk_size)
+    cfg_mix = AmicaConfig(dtype="mixed", chunk_size=chunk_size)
+    res64 = Amica(cfg64, random_state=0).fit(X)
+    res_mix = Amica(cfg_mix, random_state=0).fit(X)
 
     assert res64.converged and res_mix.converged
-    assert abs(res_mix.n_iter - res64.n_iter) <= 100, (
-        f"mixed stopped too far from float64: mixed={res_mix.n_iter}, f64={res64.n_iter}"
+    assert res_mix.n_iter < cfg_mix.max_iter, (
+        f"mixed fit reached max_iter ({res_mix.n_iter} == {cfg_mix.max_iter})"
     )
+
+    # Max observed across platforms: 1.28e-3 Amari (tamia CPU), 1.50e-4 |dLL| (tamia GPU).
+    amari = _amari_distance(
+        np.asarray(res_mix.unmixing_matrix_white_, dtype=np.float64),
+        np.asarray(res64.unmixing_matrix_white_, dtype=np.float64),
+    )
+    assert amari < 3e-3, f"unmixing matrices diverged: Amari(mixed, f64)={amari:.3e}"
+
     ll64 = float(res64.log_likelihood[-1])
     ll_mix = float(res_mix.log_likelihood[-1])
-    assert abs(ll_mix - ll64) < 2e-5, f"final LL diverged: f64={ll64:.8f}, mixed={ll_mix:.8f}"
+    assert abs(ll_mix - ll64) < 5e-4, (
+        f"final LL diverged: f64={ll64:.8f}, mixed={ll_mix:.8f}, |dLL|={abs(ll_mix - ll64):.3e}"
+    )

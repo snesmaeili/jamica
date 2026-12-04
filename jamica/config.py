@@ -29,12 +29,22 @@ class AmicaConfig:
         ``log |det(sphere)|`` (and ``log |det(W)|`` for ``num_models == 1``) is
         added once in ``float64``. Sample-rejection log-likelihood passes and
         post-fit multi-model posteriors run in ``float64`` on ``float32``-rounded
-        data with chunks sized by the ``float32`` memory estimate. Near
-        convergence, ``float32`` E-step noise can cause ``"mixed"`` fits to
-        stop via ``minlrate`` on some data (LL decreases halve the
+        data with chunks sized by the ``float32`` memory estimate. With default
+        stopping, ``"mixed"`` fits usually end at the learning-rate floor
+        (``minlrate``) rather than through ``min_dll`` because ``float32``
+        E-step LL quantization noise (~``6e-9`` per sample on synthetic
+        benchmarks) exceeds ``min_dll`` (``1e-9``): LL decreases halve the
         learning-rate ceiling every ``max_decs`` decreases until
-        ``lrate <= minlrate``; ``3 * 27 + 1 = 82`` decreases under defaults)
-        rather than through ``min_dll``. On GPU, default TF32 matrix
+        ``lrate <= minlrate`` (``3 * 27 + 1 = 82`` decreases under defaults).
+        On real 64-channel EEG (``ds004505`` sub-01, ``pcakeep=64``,
+        ``max_iter=5000``, tamia H100, job ``874221``), ``"mixed"`` stopped at
+        2,654 and 2,890 iterations while ``"float64"`` was still running at
+        5,000, with unmixing agreement Amari ``1.3e-4`` to ``3.3e-4`` and
+        ``|ΔLL|`` ``4.6e-5`` to ``8.3e-5``. If you want full ``"float64"``-level
+        convergence after a fast ``"mixed"`` fit, continue in ``"float64"`` from
+        the ``"mixed"`` result by passing ``init_weights`` and ``init_params``
+        including ``"A"`` (``223`` to ``1,022`` extra iterations on the
+        6 x 5,000 Laplace benchmark). On GPU, default TF32 matrix
         multiplication triggered that ``minlrate`` stop much earlier and
         lowered the final LL; ``"mixed"`` mode requests full IEEE ``float32``
         precision (``jax.lax.Precision.HIGHEST``) on GPU E-step matrix
