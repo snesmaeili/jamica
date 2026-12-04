@@ -84,6 +84,29 @@ def array_is_on_gpu(arr: Any) -> bool:
         return False
 
 
+def pallas_estep_eligible_for_shape(
+    n_samples: int,
+    n_mix: int,
+    *,
+    estep: str = "auto",
+    num_models: int = 1,
+    tile_b: int = _PALLAS_TILE_B,
+) -> bool:
+    """Return whether runtime, config, and shape support the Pallas GPU kernel.
+
+    Checks everything required by :func:`can_use_pallas_estep` except device
+    placement so auto-chunking and runtime dispatch share a single source of
+    truth for eligibility boundaries.
+    """
+    if estep != "auto" or num_models != 1:
+        return False
+    if not (HAS_JAX and HAS_PALLAS and HAS_PALLAS_TRITON):
+        return False
+    if n_mix < 1 or n_mix > _PALLAS_MAX_MIX:
+        return False
+    return n_samples >= tile_b
+
+
 def can_use_pallas_estep(
     y: Any,
     n_mix: int,
@@ -98,13 +121,11 @@ def can_use_pallas_estep(
     samples, and ``1 <= n_mix <= 8`` so the statically unrolled mixture loop
     stays register-resident.
     """
-    if estep != "auto":
+    if getattr(y, "ndim", 0) != 2:
         return False
-    if not (HAS_JAX and HAS_PALLAS and HAS_PALLAS_TRITON):
-        return False
-    if n_mix < 1 or n_mix > _PALLAS_MAX_MIX:
-        return False
-    if getattr(y, "ndim", 0) != 2 or y.shape[1] < tile_b:
+    if not pallas_estep_eligible_for_shape(
+        y.shape[1], n_mix, estep=estep, num_models=1, tile_b=tile_b
+    ):
         return False
     return array_is_on_gpu(y)
 
