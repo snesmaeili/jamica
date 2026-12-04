@@ -147,6 +147,7 @@ def ggd_source_loglik(
     rho: jnp.ndarray,
     *,
     rho_mode: str = "general",
+    log_coeff: jnp.ndarray | None = None,
 ) -> jnp.ndarray:
     """Compute per-sample source log-likelihood summed across components.
 
@@ -158,6 +159,8 @@ def ggd_source_loglik(
         Generalized-Gaussian mixture parameters.
     rho_mode : {"general", "laplace", "gaussian"}, default="general"
         Static specialization for fixed ``rho``.
+    log_coeff : jnp.ndarray or None, shape (n_comp, n_mix, 1)
+        Optional precomputed normalizing weights from :func:`ggd_log_coeff`.
 
     Returns
     -------
@@ -167,7 +170,8 @@ def ggd_source_loglik(
     dtype = y.dtype
     n_mix = alpha.shape[0]
     a_t, m_t, b_t, r_t = alpha.T, mu.T, beta.T, rho.T
-    log_coeff = _ggd_log_coeff(a_t, b_t, r_t, dtype)
+    if log_coeff is None:
+        log_coeff = _ggd_log_coeff(a_t, b_t, r_t, dtype)
     _, _, tmpy = _ggd_scaled_and_power(y, m_t, b_t, r_t, rho_mode=rho_mode, need_log_abs=False)
     log_w = log_coeff - tmpy
     if n_mix == 1:

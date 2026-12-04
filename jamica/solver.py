@@ -1179,6 +1179,7 @@ def _amica_step_multimodel_body(
     rho_mode: str = "general",
     compute_newton: bool = True,
     estep_dtype=None,
+    estep: str = "auto",
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
 ):
@@ -1201,6 +1202,7 @@ def _amica_step_multimodel_body(
         compute_rho=update_rho,
         compute_newton=compute_newton,
         estep_dtype=estep_dtype,
+        estep=estep,
     )
     # n_chunk now carries the effective good-sample count: == n_samples with no
     # rejection, == sum(sample_weight) when rejecting (so gm/ll normalize correctly).
@@ -1249,6 +1251,7 @@ def _amica_step_multimodel_body(
         "rho_mode",
         "compute_newton",
         "estep_dtype",
+        "estep",
         "sched_cfg",
     ],
 )
@@ -1283,6 +1286,7 @@ def _amica_step_multimodel(
     rho_mode: str = "general",
     compute_newton: bool = True,
     estep_dtype=None,
+    estep: str = "auto",
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
 ):
@@ -1317,6 +1321,7 @@ def _amica_step_multimodel(
         rho_mode=rho_mode,
         compute_newton=compute_newton,
         estep_dtype=estep_dtype,
+        estep=estep,
         sched_state=sched_state,
         sched_cfg=sched_cfg,
     )
@@ -1338,6 +1343,7 @@ def _amica_step_multimodel(
         "rho_mode",
         "compute_newton",
         "estep_dtype",
+        "estep",
         "sched_cfg",
         "block_steps",
     ],
@@ -1373,6 +1379,7 @@ def _amica_scan_multimodel(
     rho_mode: str = "general",
     compute_newton: bool = True,
     estep_dtype=None,
+    estep: str = "auto",
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
     n_steps: jnp.ndarray | None = None,
@@ -1411,6 +1418,7 @@ def _amica_scan_multimodel(
             rho_mode=rho_mode,
             compute_newton=compute_newton,
             estep_dtype=estep_dtype,
+            estep=estep,
             sched_state=sched_s,
             sched_cfg=sched_cfg,
         )
@@ -1478,7 +1486,17 @@ def _amica_step_multimodel_chunked(
         totals = add_stats_mm(
             totals,
             compute_chunk_stats_mm(
-                data_white[:, start:end], W, c, alpha, mu, beta, rho, gm, log_det_sphere, w_chunk
+                data_white[:, start:end],
+                W,
+                c,
+                alpha,
+                mu,
+                beta,
+                rho,
+                gm,
+                log_det_sphere,
+                w_chunk,
+                estep="fused",
             ),
         )
         start = end
@@ -1970,6 +1988,14 @@ def _choose_chunk_size(
     resulting chunk would be smaller than ``_PALLAS_TILE_B`` (where runtime
     dispatch itself falls back to XLA).
 
+    For ``num_models > 1``, auto-chunking intentionally keeps the XLA memory
+    estimate even though the EM loop uses the multi-model Pallas GPU kernels:
+    post-fit :func:`~jamica.multimodel.compute_model_posteriors` and
+    sample-rejection :func:`~jamica.multimodel.compute_model_sample_loglik`
+    still run XLA (~0.56x XLA = 14.6-21.7 GiB full-batch on 64 x 785,328
+    float64, ~4.6x above the Pallas EM peak), so chunking against XLA bounds
+    the whole fit's peak VRAM safely.
+
     This counts the per-chunk temporaries only. ``data_white`` itself is live for
     the whole fit and is not part of what a chunk size can bound.
 
@@ -2327,7 +2353,7 @@ class Amica:
             # fused steps instead of reducing data_white on every iteration.
             data_sum_unweighted = jnp.sum(data_white, axis=1)
 
-        # Size auto-chunking and resolve single-model kernel dispatch from the
+        # Size auto-chunking and resolve fused E-step kernel dispatch from the
         # actual device of data_white so CPU-placed fits on GPU hosts use CPU
         # cache blocking, system-RAM sizing, and never compile the GPU kernel.
         _data_on_gpu = array_is_on_gpu(data_white)
@@ -2397,7 +2423,6 @@ class Amica:
         # full batch and an explicit full batch are very different memory
         # profiles, and nothing else distinguishes them after the fact.
         self.effective_chunk_size_ = _eff_chunk_size
-
         _fused_estep_static = (
             "fused" if (self.config.estep == "auto" and not _data_on_gpu) else self.config.estep
         )
@@ -2419,6 +2444,7 @@ class Amica:
                         "block_size": _eff_chunk_size,
                         "rho_mode": rho_mode_static,
                         "estep_dtype": mixed_estep_arg,
+                        "estep": _fused_estep_static,
                     }
             elif self.config.estep == "classic":
                 # Escape hatch: the eager Python-loop chunked path, kept as the
@@ -2447,6 +2473,7 @@ class Amica:
                 _amica_step_multimodel,
                 rho_mode=rho_mode_static,
                 estep_dtype=mixed_estep_arg,
+                estep=_fused_estep_static,
                 sched_cfg=sched_cfg,
             )
         elif self.config.estep == "classic":
@@ -2482,6 +2509,7 @@ class Amica:
                     block_size=_eff_chunk_size,
                     rho_mode=rho_mode_static,
                     estep_dtype=mixed_estep_arg,
+                    estep=_fused_estep_static,
                     sched_cfg=sched_cfg,
                 )
             else:

@@ -8,10 +8,13 @@ import numpy as np
 import pytest
 
 from jamica import _pallas_ggd as pallas_mod
-from jamica._ggd import fused_component_estep
+from jamica._ggd import fused_component_estep, ggd_source_loglik
 from jamica._pallas_ggd import (
     HAS_PALLAS,
+    can_use_pallas_estep_mm,
     pallas_fused_component_estep,
+    pallas_mm_source_loglik,
+    pallas_mm_weighted_estep,
 )
 from jamica.backend import HAS_JAX, jax, jnp
 
@@ -554,102 +557,638 @@ def test_gpu_estep_dispatch_policy(monkeypatch, cpu_device):
     if jax.default_backend() != "gpu":
         pytest.skip("requires active JAX GPU backend")
 
-    from jamica import Amica, AmicaConfig, accumulators
+    from jamica import Amica, AmicaConfig, accumulators, multimodel
 
     rng = np.random.default_rng(11)
     X = rng.standard_normal((4, 4)) @ rng.laplace(size=(4, 600))
     orig = accumulators.pallas_fused_component_estep
-    calls = {"count": 0}
+    orig_mm_sll = multimodel.pallas_mm_source_loglik
+    orig_mm_est = multimodel.pallas_mm_weighted_estep
+    calls = {"single": 0, "mm_sll": 0, "mm_est": 0}
 
     def _spy(*args, **kwargs):
-        calls["count"] += 1
+        calls["single"] += 1
         return orig(*args, **kwargs)
 
+    def _spy_mm_sll(*args, **kwargs):
+        calls["mm_sll"] += 1
+        return orig_mm_sll(*args, **kwargs)
+
+    def _spy_mm_est(*args, **kwargs):
+        calls["mm_est"] += 1
+        return orig_mm_est(*args, **kwargs)
+
     monkeypatch.setattr(accumulators, "pallas_fused_component_estep", _spy)
+    monkeypatch.setattr(multimodel, "pallas_mm_source_loglik", _spy_mm_sll)
+    monkeypatch.setattr(multimodel, "pallas_mm_weighted_estep", _spy_mm_est)
 
-    # 1. estep="fused" never calls the kernel.
-    jax.clear_caches()
-    calls["count"] = 0
-    Amica(
-        AmicaConfig(max_iter=3, do_newton=False, chunk_size=None, estep="fused"),
-        random_state=0,
-    ).fit(X)
-    assert calls["count"] == 0
+    def _reset():
+        jax.clear_caches()
+        calls["single"] = 0
+        calls["mm_sll"] = 0
+        calls["mm_est"] = 0
 
-    # 2. estep="auto" calls the kernel for a single-model GPU fit.
-    jax.clear_caches()
-    calls["count"] = 0
+    # 1. estep="fused" never calls any GPU kernel (single- or multi-model).
+    for num_models in (1, 2):
+        _reset()
+        Amica(
+            AmicaConfig(
+                num_models=num_models, max_iter=3, do_newton=False, chunk_size=None, estep="fused"
+            ),
+            random_state=0,
+        ).fit(X)
+        assert calls == {"single": 0, "mm_sll": 0, "mm_est": 0}
+
+    # 2. estep="auto" calls the single-model kernel for single-model GPU fits.
+    _reset()
     Amica(
         AmicaConfig(max_iter=3, do_newton=False, chunk_size=None, estep="auto"),
         random_state=0,
     ).fit(X)
-    assert calls["count"] >= 1
+    assert calls["single"] >= 1
+    assert calls["mm_sll"] == 0 and calls["mm_est"] == 0
 
-    # 3. Multi-model fit never calls the kernel.
-    jax.clear_caches()
-    calls["count"] = 0
+    # 3. estep="auto" calls the multi-model kernels for multi-model GPU fits.
+    _reset()
     Amica(
         AmicaConfig(num_models=2, max_iter=3, do_newton=False, chunk_size=None, estep="auto"),
         random_state=0,
     ).fit(X)
-    assert calls["count"] == 0
+    assert calls["single"] == 0
+    assert calls["mm_sll"] >= 1 and calls["mm_est"] >= 1
 
-    # 4. estep="classic" never calls the kernel (full-batch and chunked _amica_step_chunked).
-    for cs in (None, 300):
-        jax.clear_caches()
-        calls["count"] = 0
+    # 4. estep="classic" never calls any kernel (full-batch and chunked, single- and multi-model).
+    for num_models in (1, 2):
+        for cs in (None, 300):
+            _reset()
+            Amica(
+                AmicaConfig(
+                    num_models=num_models,
+                    max_iter=3,
+                    do_newton=False,
+                    chunk_size=cs,
+                    estep="classic",
+                ),
+                random_state=0,
+            ).fit(X)
+            assert calls == {"single": 0, "mm_sll": 0, "mm_est": 0}
+
+    # 5. A CPU-placed fit on a GPU host never calls or compiles any Triton kernel.
+    for num_models in (1, 2):
+        _reset()
+        with jax.default_device(cpu_device):
+            Amica(
+                AmicaConfig(
+                    num_models=num_models,
+                    max_iter=3,
+                    do_newton=False,
+                    chunk_size=None,
+                    estep="auto",
+                ),
+                random_state=0,
+            ).fit(X)
+        assert calls == {"single": 0, "mm_sll": 0, "mm_est": 0}
+
+        _reset()
+        X_cpu = jax.device_put(X, cpu_device)
         Amica(
-            AmicaConfig(max_iter=3, do_newton=False, chunk_size=cs, estep="classic"),
+            AmicaConfig(
+                num_models=num_models,
+                max_iter=3,
+                do_newton=False,
+                chunk_size=None,
+                estep="auto",
+            ),
             random_state=0,
-        ).fit(X)
-        assert calls["count"] == 0
-
-    # 5. A CPU-placed fit on a GPU host never calls or compiles the Triton kernel.
-    jax.clear_caches()
-    calls["count"] = 0
-    with jax.default_device(cpu_device):
-        Amica(
-            AmicaConfig(max_iter=3, do_newton=False, chunk_size=None, estep="auto"),
-            random_state=0,
-        ).fit(X)
-    assert calls["count"] == 0
-
-    jax.clear_caches()
-    calls["count"] = 0
-    X_cpu = jax.device_put(X, cpu_device)
-    Amica(
-        AmicaConfig(max_iter=3, do_newton=False, chunk_size=None, estep="auto"),
-        random_state=0,
-    ).fit(X_cpu)
-    assert calls["count"] == 0
+        ).fit(X_cpu)
+        assert calls == {"single": 0, "mm_sll": 0, "mm_est": 0}
 
     # 6. Eligibility boundaries: num_mix_comps=8 uses the kernel, 9 does not.
-    jax.clear_caches()
-    calls["count"] = 0
-    Amica(
-        AmicaConfig(num_mix_comps=8, max_iter=3, do_newton=False, chunk_size=None, estep="auto"),
-        random_state=0,
-    ).fit(X)
-    assert calls["count"] >= 1
+    for num_models in (1, 2):
+        _reset()
+        Amica(
+            AmicaConfig(
+                num_models=num_models,
+                num_mix_comps=8,
+                max_iter=3,
+                do_newton=False,
+                chunk_size=None,
+                estep="auto",
+            ),
+            random_state=0,
+        ).fit(X)
+        if num_models == 1:
+            assert calls["single"] >= 1
+        else:
+            assert calls["mm_sll"] >= 1 and calls["mm_est"] >= 1
 
-    jax.clear_caches()
-    calls["count"] = 0
-    Amica(
-        AmicaConfig(num_mix_comps=9, max_iter=3, do_newton=False, chunk_size=None, estep="auto"),
-        random_state=0,
-    ).fit(X)
-    assert calls["count"] == 0
+        _reset()
+        Amica(
+            AmicaConfig(
+                num_models=num_models,
+                num_mix_comps=9,
+                max_iter=3,
+                do_newton=False,
+                chunk_size=None,
+                estep="auto",
+            ),
+            random_state=0,
+        ).fit(X)
+        assert calls == {"single": 0, "mm_sll": 0, "mm_est": 0}
 
     # 7. Fewer than 256 samples falls back to the XLA fused E-step.
-    jax.clear_caches()
-    calls["count"] = 0
-    Amica(
-        AmicaConfig(max_iter=3, do_newton=False, chunk_size=None, estep="auto"),
-        random_state=0,
-    ).fit(X[:, :255])
-    assert calls["count"] == 0
+    for num_models in (1, 2):
+        _reset()
+        Amica(
+            AmicaConfig(
+                num_models=num_models, max_iter=3, do_newton=False, chunk_size=None, estep="auto"
+            ),
+            random_state=0,
+        ).fit(X[:, :255])
+        assert calls == {"single": 0, "mm_sll": 0, "mm_est": 0}
 
     jax.clear_caches()
+
+
+# ---------------------------------------------------------------------------
+# Multi-model Pallas/Triton GPU E-step tests
+# ---------------------------------------------------------------------------
+
+
+def _make_mm_ggd_inputs(
+    n_models: int,
+    n_comp: int,
+    n_mix: int,
+    n_samples: int,
+    dtype,
+    *,
+    rho_mode: str = "general",
+    use_sw: bool = False,
+    seed: int = 321,
+):
+    rng = np.random.default_rng(seed)
+    data_np = rng.standard_normal((n_comp, n_samples))
+    W_np = np.stack(
+        [np.eye(n_comp) + 0.05 * rng.standard_normal((n_comp, n_comp)) for _ in range(n_models)]
+    )
+    c_np = rng.standard_normal((n_models, n_comp)) * 0.05
+    alpha_np = np.stack([rng.dirichlet(np.ones(n_mix), size=n_comp).T for _ in range(n_models)])
+    mu_np = rng.uniform(-0.5, 0.5, (n_models, n_mix, n_comp))
+    beta_np = rng.uniform(0.5, 2.0, (n_models, n_mix, n_comp))
+    if rho_mode == "laplace":
+        rho_np = np.ones((n_models, n_mix, n_comp))
+    elif rho_mode == "gaussian":
+        rho_np = np.full((n_models, n_mix, n_comp), 2.0)
+    else:
+        rho_np = rng.uniform(1.0, 2.0, (n_models, n_mix, n_comp))
+        rho_np[0, 0, 0] = 1.0  # exercise rho == 1 guard in general branch
+    gm_np = rng.dirichlet(np.ones(n_models) * 2.0)
+    sw = (
+        jnp.asarray(
+            rng.uniform(0.0, 1.0, (n_samples,)) * (rng.random(n_samples) > 0.15), dtype=dtype
+        )
+        if use_sw
+        else None
+    )
+    return (
+        jnp.asarray(data_np, dtype=dtype),
+        jnp.asarray(W_np, dtype=dtype),
+        jnp.asarray(c_np, dtype=dtype),
+        jnp.asarray(alpha_np, dtype=dtype),
+        jnp.asarray(mu_np, dtype=dtype),
+        jnp.asarray(beta_np, dtype=dtype),
+        jnp.asarray(rho_np, dtype=dtype),
+        jnp.asarray(gm_np, dtype=dtype),
+        sw,
+    )
+
+
+def test_pallas_mm_validates_arguments(monkeypatch):
+    """Multi-model Pallas source log-lik validates rho_mode, tile_b, ndim, and availability."""
+    y = jnp.zeros((2, 3, 32), dtype=jnp.float64)
+    a = jnp.full((2, 2, 3), 0.5, dtype=jnp.float64)
+    m = jnp.zeros((2, 2, 3), dtype=jnp.float64)
+    b = jnp.ones((2, 2, 3), dtype=jnp.float64)
+    r = jnp.full((2, 2, 3), 1.5, dtype=jnp.float64)
+
+    with pytest.raises(ValueError, match="Unknown rho_mode"):
+        pallas_mm_source_loglik(y, a, m, b, r, rho_mode="invalid", interpret=True)
+
+    with pytest.raises(ValueError, match="positive power of two"):
+        pallas_mm_source_loglik(y, a, m, b, r, tile_b=100, interpret=True)
+
+    with pytest.raises(ValueError, match="3D"):
+        pallas_mm_source_loglik(y[0], a, m, b, r, interpret=True)
+
+    monkeypatch.setattr(pallas_mod, "HAS_PALLAS", False)
+    with pytest.raises(RuntimeError, match="pallas is not available"):
+        pallas_mm_source_loglik(y, a, m, b, r, interpret=True)
+
+
+def test_pallas_mm_disabled_without_triton(monkeypatch):
+    """Without Triton (e.g. Windows), multi-model GPU dispatch stays cleanly disabled."""
+    y = jnp.zeros((2, 4, 300), dtype=jnp.float64)
+    monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", False)
+    monkeypatch.setattr(pallas_mod, "pltriton", None)
+    monkeypatch.setattr(pallas_mod, "array_is_on_gpu", lambda _arr: True)
+    assert can_use_pallas_estep_mm(y, 3, estep="auto") is False
+
+
+@requires_pallas
+def test_cpu_multimodel_fit_estep_auto_never_calls_pallas_kernel(
+    monkeypatch, make_mixed_sources, cpu_device
+):
+    """Multi-model Amica.fit with estep='auto' on CPU never dispatches to GPU Pallas kernels."""
+    from jamica import Amica, AmicaConfig, multimodel
+
+    X = make_mixed_sources(n_comp=4, n_samples=600, seed=19)
+    orig_sll = multimodel.pallas_mm_source_loglik
+    orig_est = multimodel.pallas_mm_weighted_estep
+    calls = {"sll": 0, "est": 0}
+
+    def _spy_sll(*args, **kwargs):
+        calls["sll"] += 1
+        return orig_sll(*args, **kwargs)
+
+    def _spy_est(*args, **kwargs):
+        calls["est"] += 1
+        return orig_est(*args, **kwargs)
+
+    monkeypatch.setattr(multimodel, "pallas_mm_source_loglik", _spy_sll)
+    monkeypatch.setattr(multimodel, "pallas_mm_weighted_estep", _spy_est)
+    jax.clear_caches()
+    try:
+        with jax.default_device(cpu_device):
+            Amica(
+                AmicaConfig(
+                    num_models=2, max_iter=3, do_newton=False, chunk_size=None, estep="auto"
+                ),
+                random_state=0,
+            ).fit(X)
+    finally:
+        jax.clear_caches()
+    assert calls == {"sll": 0, "est": 0}
+
+
+@requires_pallas
+@pytest.mark.parametrize("dtype", ["float64", "mixed"])
+@pytest.mark.parametrize("chunk_size", [None, 400])
+def test_multimodel_estep_auto_and_fused_bit_identical_on_cpu(
+    dtype, chunk_size, make_mixed_sources, cpu_device
+):
+    """On CPU, multi-model estep='auto' and estep='fused' produce bit-identical fits."""
+    from jamica import Amica, AmicaConfig
+
+    X = make_mixed_sources(n_comp=4, n_samples=900, seed=23)
+    common = {
+        "num_models": 2,
+        "max_iter": 15,
+        "newt_start": 8,
+        "dtype": dtype,
+        "chunk_size": chunk_size,
+        "use_min_dll": False,
+        "use_grad_norm": False,
+    }
+    with jax.default_device(cpu_device):
+        res_auto = Amica(AmicaConfig(**common, estep="auto"), random_state=0).fit(X)
+        res_fused = Amica(AmicaConfig(**common, estep="fused"), random_state=0).fit(X)
+
+    assert res_auto.n_iter == res_fused.n_iter == 15
+    assert np.array_equal(res_auto.log_likelihood, res_fused.log_likelihood)
+    assert np.array_equal(res_auto.unmixing_matrix_white_, res_fused.unmixing_matrix_white_)
+    assert np.array_equal(res_auto.gm_, res_fused.gm_)
+    assert np.array_equal(res_auto.model_posteriors_, res_fused.model_posteriors_)
+
+
+@requires_pallas
+@pytest.mark.parametrize(
+    ("n_models", "n_samples", "rho_mode", "n_mix"),
+    [
+        (2, 100, "general", 3),
+        (2, 256, "general", 3),
+        (2, 257, "general", 3),
+        (3, 432, "general", 3),
+        (3, 600, "general", 1),
+        (2, 600, "general", 8),
+        (2, 257, "laplace", 3),
+        (3, 432, "laplace", 1),
+        (2, 257, "gaussian", 3),
+        (3, 432, "gaussian", 1),
+    ],
+)
+def test_pallas_mm_kernels_remainder_shapes_match_xla(n_models, n_samples, rho_mode, n_mix):
+    """Multi-model Pass 1 & Pass 2 kernels match XLA across remainder shapes, rho modes, and K."""
+    rng = np.random.default_rng(401)
+    n_comp = 4
+    y_np = rng.standard_normal((n_models, n_comp, n_samples))
+    y_np[0, 0, 0] = 0.0  # exercise exact zero-activation guard
+    y_all = jnp.asarray(y_np, dtype=jnp.float64)
+    _, _, _, alpha_all, mu_all, beta_all, rho_all, _, _ = _make_mm_ggd_inputs(
+        n_models, n_comp, n_mix, n_samples, jnp.float64, rho_mode=rho_mode, seed=402
+    )
+    vw = jnp.asarray(rng.dirichlet(np.ones(n_models), size=n_samples).T, dtype=jnp.float64)
+
+    ref_sll = jax.vmap(partial(ggd_source_loglik, rho_mode=rho_mode))(
+        y_all, alpha_all, mu_all, beta_all, rho_all
+    )
+    got_sll = pallas_mm_source_loglik(
+        y_all, alpha_all, mu_all, beta_all, rho_all, rho_mode=rho_mode, tile_b=256, interpret=True
+    )
+    np.testing.assert_allclose(np.asarray(got_sll), np.asarray(ref_sll), rtol=1e-12, atol=1e-12)
+
+    ref_stats, ref_g, _ = jax.vmap(partial(fused_component_estep, rho_mode=rho_mode))(
+        y_all, alpha_all, mu_all, beta_all, rho_all, vw
+    )
+    got_stats, got_g = pallas_mm_weighted_estep(
+        y_all,
+        alpha_all,
+        mu_all,
+        beta_all,
+        rho_all,
+        vw,
+        rho_mode=rho_mode,
+        tile_b=256,
+        interpret=True,
+    )
+    np.testing.assert_allclose(np.asarray(got_g), np.asarray(ref_g), rtol=1e-12, atol=1e-12)
+    for k, (got_s, ref_s) in enumerate(zip(got_stats, ref_stats, strict=True)):
+        np.testing.assert_allclose(
+            np.asarray(got_s), np.asarray(ref_s), rtol=1e-12, atol=1e-12, err_msg=f"stat {k}"
+        )
+
+
+@requires_pallas
+@pytest.mark.parametrize(
+    (
+        "n_models",
+        "dtype_mode",
+        "rho_mode",
+        "n_mix",
+        "use_sw",
+        "compute_rho",
+        "compute_newton",
+        "block_size",
+    ),
+    [
+        # Full-batch float64: M=2/3, K=1/3/8, rho_mode, sample_weight, compute flags
+        (2, "float64", "general", 3, False, True, True, None),
+        (2, "float64", "general", 3, True, True, True, None),
+        (3, "float64", "general", 3, False, True, True, None),
+        (2, "float64", "general", 1, False, True, True, None),
+        (2, "float64", "general", 8, False, True, True, None),
+        (2, "float64", "laplace", 3, False, False, False, None),
+        (2, "float64", "gaussian", 3, True, False, True, None),
+        (3, "float64", "general", 3, True, False, False, None),
+        # Blocked float64 (block_size=512 on n_samples=1200 hits full blocks and <256 tail)
+        (2, "float64", "general", 3, False, True, True, 512),
+        (3, "float64", "general", 3, True, True, True, 512),
+        # Mixed precision (float32 E-step, float64 accumulation): unblocked & blocked, sw & no-sw
+        (2, "mixed", "general", 3, False, True, True, None),
+        (2, "mixed", "general", 3, True, True, True, None),
+        (3, "mixed", "general", 3, False, True, True, 512),
+        (2, "mixed", "general", 8, True, True, True, 512),
+        # Pure float32
+        (2, "float32", "general", 3, False, True, True, None),
+        (2, "float32", "general", 3, True, True, True, None),
+    ],
+)
+def test_accumulate_stats_mm_pallas_dispatch_matches_xla(
+    monkeypatch,
+    n_models,
+    dtype_mode,
+    rho_mode,
+    n_mix,
+    use_sw,
+    compute_rho,
+    compute_newton,
+    block_size,
+):
+    """accumulate_stats_mm dispatches to Pallas under estep='auto' on GPU and matches XLA."""
+    from jamica import multimodel
+    from jamica.multimodel import MMChunkStats, accumulate_stats_mm
+
+    n_comp, n_samples = 4, 1200  # non-multiple of tile_b=256 and block_size=512
+    param_dtype = jnp.float32 if dtype_mode == "float32" else jnp.float64
+    data_dtype = jnp.float32 if dtype_mode in ("mixed", "float32") else jnp.float64
+    estep_dtype = jnp.float32 if dtype_mode == "mixed" else None
+
+    data, W, c, alpha, mu, beta, rho, gm, sw = _make_mm_ggd_inputs(
+        n_models, n_comp, n_mix, n_samples, param_dtype, rho_mode=rho_mode, use_sw=use_sw, seed=505
+    )
+    data_in = data.astype(data_dtype)
+    sw_in = None if sw is None else sw.astype(data_dtype)
+
+    calls = {"sll": 0, "est": 0}
+
+    def _sll_interpret(*args, **kwargs):
+        calls["sll"] += 1
+        return partial(pallas_mm_source_loglik, interpret=True)(*args, **kwargs)
+
+    def _est_interpret(*args, **kwargs):
+        calls["est"] += 1
+        return partial(pallas_mm_weighted_estep, interpret=True)(*args, **kwargs)
+
+    jax.clear_caches()
+    try:
+        monkeypatch.setattr(multimodel, "array_is_on_gpu", lambda _arr: True)
+        monkeypatch.setattr(pallas_mod, "array_is_on_gpu", lambda _arr: True)
+        monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", True)
+        monkeypatch.setattr(multimodel, "pallas_mm_source_loglik", _sll_interpret)
+        monkeypatch.setattr(multimodel, "pallas_mm_weighted_estep", _est_interpret)
+
+        ref = accumulate_stats_mm(
+            data_in,
+            W,
+            c,
+            alpha,
+            mu,
+            beta,
+            rho,
+            gm,
+            0.25,
+            sw_in,
+            block_size,
+            rho_mode=rho_mode,
+            compute_rho=compute_rho,
+            compute_newton=compute_newton,
+            estep_dtype=estep_dtype,
+            estep="fused",
+        )
+        assert calls == {"sll": 0, "est": 0}
+
+        got = accumulate_stats_mm(
+            data_in,
+            W,
+            c,
+            alpha,
+            mu,
+            beta,
+            rho,
+            gm,
+            0.25,
+            sw_in,
+            block_size,
+            rho_mode=rho_mode,
+            compute_rho=compute_rho,
+            compute_newton=compute_newton,
+            estep_dtype=estep_dtype,
+            estep="auto",
+        )
+    finally:
+        jax.clear_caches()
+
+    assert calls["sll"] >= 1 and calls["est"] >= 1
+    tol = 1e-12 if dtype_mode == "float64" else 5e-5
+    for field in MMChunkStats._fields:
+        np.testing.assert_allclose(
+            np.asarray(getattr(got, field)),
+            np.asarray(getattr(ref, field)),
+            rtol=tol,
+            atol=tol,
+            err_msg=f"Pallas MM dispatch mismatch in MMChunkStats.{field}",
+        )
+    if not compute_rho:
+        assert np.array_equal(np.asarray(got.rho_numer), np.zeros((n_models, n_mix, n_comp)))
+    if not compute_newton:
+        assert np.array_equal(np.asarray(got.kappa_numer), np.zeros((n_models, n_mix, n_comp)))
+        assert np.array_equal(np.asarray(got.lambda_numer), np.zeros((n_models, n_mix, n_comp)))
+        assert np.array_equal(np.asarray(got.sigma2_partial), np.zeros((n_models, n_comp)))
+
+
+@requires_pallas
+@pytest.mark.parametrize("num_models", [2, 3])
+@pytest.mark.parametrize("dtype", ["float64", "mixed"])
+def test_multimodel_fit_pallas_interpret_matches_xla(
+    monkeypatch, num_models, dtype, make_mixed_sources
+):
+    """End-to-end Amica.fit(num_models>1) with Pallas interpret mode matches estep='fused'."""
+    from jamica import Amica, AmicaConfig, multimodel, solver
+
+    X = make_mixed_sources(n_comp=4, n_samples=600, seed=607)
+    calls = {"sll": 0, "est": 0}
+
+    def _sll_interpret(*args, **kwargs):
+        calls["sll"] += 1
+        return partial(pallas_mm_source_loglik, interpret=True)(*args, **kwargs)
+
+    def _est_interpret(*args, **kwargs):
+        calls["est"] += 1
+        return partial(pallas_mm_weighted_estep, interpret=True)(*args, **kwargs)
+
+    common = {
+        "num_models": num_models,
+        "max_iter": 10,
+        "newt_start": 5,
+        "dtype": dtype,
+        "chunk_size": None,
+        "use_min_dll": False,
+        "use_grad_norm": False,
+    }
+    jax.clear_caches()
+    try:
+        monkeypatch.setattr(solver, "array_is_on_gpu", lambda _arr: True)
+        monkeypatch.setattr(multimodel, "array_is_on_gpu", lambda _arr: True)
+        monkeypatch.setattr(pallas_mod, "array_is_on_gpu", lambda _arr: True)
+        monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", True)
+        monkeypatch.setattr(multimodel, "pallas_mm_source_loglik", _sll_interpret)
+        monkeypatch.setattr(multimodel, "pallas_mm_weighted_estep", _est_interpret)
+
+        res_xla = Amica(AmicaConfig(**common, estep="fused"), random_state=0).fit(X)
+        assert calls == {"sll": 0, "est": 0}
+
+        res_pl = Amica(AmicaConfig(**common, estep="auto"), random_state=0).fit(X)
+    finally:
+        jax.clear_caches()
+
+    assert calls["sll"] >= 1 and calls["est"] >= 1
+    ll_tol = 1e-10 if dtype == "float64" else 1e-4
+    w_tol = 1e-8 if dtype == "float64" else 5e-4
+    np.testing.assert_allclose(
+        res_pl.log_likelihood, res_xla.log_likelihood, rtol=ll_tol, atol=ll_tol
+    )
+    np.testing.assert_allclose(
+        res_pl.unmixing_matrix_white_, res_xla.unmixing_matrix_white_, rtol=w_tol, atol=w_tol
+    )
+    np.testing.assert_allclose(res_pl.gm_, res_xla.gm_, rtol=w_tol, atol=w_tol)
+    np.testing.assert_allclose(
+        res_pl.model_posteriors_, res_xla.model_posteriors_, rtol=w_tol, atol=w_tol
+    )
+
+
+@requires_pallas
+@pytest.mark.parametrize("estep", ["auto", "fused"])
+def test_multimodel_pallas_mixed_precision_gate(monkeypatch, estep):
+    """Multi-model E-step requests Precision.HIGHEST on float32 matmuls only in mixed mode."""
+    from jamica import multimodel
+    from jamica.multimodel import compute_chunk_stats_mm
+
+    data, W, c, alpha, mu, beta, rho, gm, _ = _make_mm_ggd_inputs(
+        n_models=2, n_comp=4, n_mix=3, n_samples=300, dtype=jnp.float32, seed=611
+    )
+    calls = {"sll": 0, "est": 0}
+
+    def _sll_interpret(*args, **kwargs):
+        calls["sll"] += 1
+        return partial(pallas_mm_source_loglik, interpret=True)(*args, **kwargs)
+
+    def _est_interpret(*args, **kwargs):
+        calls["est"] += 1
+        return partial(pallas_mm_weighted_estep, interpret=True)(*args, **kwargs)
+
+    def _collect_f32_dot_precisions(jaxpr):
+        found = []
+        for eqn in jaxpr.eqns:
+            if eqn.primitive.name == "dot_general" and all(
+                v.aval.dtype == np.float32 for v in eqn.invars
+            ):
+                found.append(eqn.params.get("precision"))
+            for val in eqn.params.values():
+                sub = getattr(val, "jaxpr", None)
+                if sub is not None and hasattr(sub, "eqns"):
+                    found.extend(_collect_f32_dot_precisions(sub))
+                elif hasattr(val, "eqns"):
+                    found.extend(_collect_f32_dot_precisions(val))
+        return found
+
+    def _trace(acc_dtype):
+        closed = jax.make_jaxpr(
+            lambda d, W_, c_, a_, m_, b_, r_, g_: compute_chunk_stats_mm(
+                d, W_, c_, a_, m_, b_, r_, g_, 0.0, acc_dtype=acc_dtype, estep=estep
+            )
+        )(data, W, c, alpha, mu, beta, rho, gm)
+        return _collect_f32_dot_precisions(closed.jaxpr)
+
+    jax.clear_caches()
+    try:
+        monkeypatch.setattr(multimodel, "array_is_on_gpu", lambda _arr: True)
+        monkeypatch.setattr(pallas_mod, "array_is_on_gpu", lambda _arr: True)
+        monkeypatch.setattr(pallas_mod, "HAS_PALLAS_TRITON", True)
+        monkeypatch.setattr(multimodel, "pallas_mm_source_loglik", _sll_interpret)
+        monkeypatch.setattr(multimodel, "pallas_mm_weighted_estep", _est_interpret)
+
+        mixed_precs = _trace(jnp.float64)
+        f32_precs = _trace(None)
+    finally:
+        jax.clear_caches()
+
+    if estep == "auto":
+        assert calls["sll"] >= 2 and calls["est"] >= 2
+    else:
+        assert calls == {"sll": 0, "est": 0}
+
+    highest = (jax.lax.Precision.HIGHEST, jax.lax.Precision.HIGHEST)
+    # Mixed mode (float32 E-step, float64 accumulation): y_all, sigma2_partial, and gy all
+    # use Precision.HIGHEST so GPU matmuls preserve full 24-bit IEEE float32 precision.
+    assert len(mixed_precs) >= 3, f"expected >= 3 float32 dot_general ops, got {mixed_precs}"
+    assert all(p == highest for p in mixed_precs), (
+        f"every float32 E-step matmul in mixed mode must use Precision.HIGHEST, got {mixed_precs}"
+    )
+
+    # Pure float32 mode (acc_dtype=None): precision gate stays off (no Precision.HIGHEST).
+    assert len(f32_precs) >= 3
+    assert all(p != highest for p in f32_precs), (
+        f"pure float32 E-step must not force Precision.HIGHEST, got {f32_precs}"
+    )
 
 
 def test_fit_auto_chunk_size_gpu_pallas_contract(monkeypatch, make_mixed_sources):
@@ -1265,6 +1804,155 @@ def test_array_gpu_device_handles_gpu_non_jax_and_device_errors(monkeypatch):
     assert solver_mod._array_gpu_device(_FakeArray(raise_on_devices=True)) is None
     assert solver_mod._array_gpu_device(_FakeArray({gpu_dev})) is gpu_dev
     assert solver_mod._array_gpu_device(_FakeArray({cpu_dev})) is None
+
+
+@pytest.mark.gpu
+@requires_pallas
+@pytest.mark.parametrize("n_samples", [100, 256, 257, 432])
+@pytest.mark.parametrize("rho_mode", ["general", "laplace", "gaussian"])
+@pytest.mark.parametrize("n_mix", [1, 3, 8])
+def test_gpu_pallas_mm_remainder_shapes_match_xla(n_samples, rho_mode, n_mix):
+    """Compiled GPU multi-model kernels match XLA across remainder shapes, rho_mode, and n_mix."""
+    if jax.default_backend() != "gpu":
+        pytest.skip("requires active JAX GPU backend")
+
+    n_models, n_comp = 2, 4
+    rng = np.random.default_rng(701)
+    y_np = rng.standard_normal((n_models, n_comp, n_samples))
+    y_np[0, 0, 0] = 0.0
+    y_all = jnp.asarray(y_np, dtype=jnp.float64)
+    _, _, _, alpha_all, mu_all, beta_all, rho_all, _, _ = _make_mm_ggd_inputs(
+        n_models, n_comp, n_mix, n_samples, jnp.float64, rho_mode=rho_mode, seed=702
+    )
+    vw = jnp.asarray(rng.dirichlet(np.ones(n_models), size=n_samples).T, dtype=jnp.float64)
+
+    ref_sll = jax.vmap(partial(ggd_source_loglik, rho_mode=rho_mode))(
+        y_all, alpha_all, mu_all, beta_all, rho_all
+    )
+    got_sll = jax.jit(
+        lambda y_, a_, m_, b_, r_: pallas_mm_source_loglik(
+            y_, a_, m_, b_, r_, rho_mode=rho_mode, tile_b=256, interpret=False
+        )
+    )(y_all, alpha_all, mu_all, beta_all, rho_all)
+    np.testing.assert_allclose(np.asarray(got_sll), np.asarray(ref_sll), rtol=1e-12, atol=1e-12)
+
+    ref_stats, ref_g, _ = jax.vmap(partial(fused_component_estep, rho_mode=rho_mode))(
+        y_all, alpha_all, mu_all, beta_all, rho_all, vw
+    )
+    got_stats, got_g = jax.jit(
+        lambda y_, a_, m_, b_, r_, vw_: pallas_mm_weighted_estep(
+            y_, a_, m_, b_, r_, vw_, rho_mode=rho_mode, tile_b=256, interpret=False
+        )
+    )(y_all, alpha_all, mu_all, beta_all, rho_all, vw)
+    np.testing.assert_allclose(np.asarray(got_g), np.asarray(ref_g), rtol=1e-12, atol=1e-12)
+    for k, (got_s, ref_s) in enumerate(zip(got_stats, ref_stats, strict=True)):
+        np.testing.assert_allclose(
+            np.asarray(got_s), np.asarray(ref_s), rtol=1e-12, atol=1e-12, err_msg=f"stat {k}"
+        )
+
+
+@pytest.mark.gpu
+@requires_pallas
+@pytest.mark.parametrize("n_models", [2, 3])
+@pytest.mark.parametrize("dtype_mode", ["float64", "mixed"])
+@pytest.mark.parametrize("block_size", [None, 512])
+@pytest.mark.parametrize("n_mix", [1, 3, 8])
+@pytest.mark.parametrize("use_sw", [False, True])
+def test_gpu_pallas_mm_compiled_accumulate_stats_matches_xla(
+    n_models, dtype_mode, block_size, n_mix, use_sw
+):
+    """Compiled GPU accumulate_stats_mm matches XLA across M, block_size, n_mix, and precision."""
+    if jax.default_backend() != "gpu":
+        pytest.skip("requires active JAX GPU backend")
+
+    from jamica.multimodel import MMChunkStats, accumulate_stats_mm
+
+    n_comp, n_samples = 6, 1200  # non-multiple of tile_b=256 and block_size=512
+    estep_dtype = jnp.float32 if dtype_mode == "mixed" else None
+    data_dtype = jnp.float32 if dtype_mode == "mixed" else jnp.float64
+
+    data, W, c, alpha, mu, beta, rho, gm, sw = _make_mm_ggd_inputs(
+        n_models, n_comp, n_mix, n_samples, jnp.float64, use_sw=use_sw, seed=801
+    )
+    data_in = data.astype(data_dtype)
+    sw_in = None if sw is None else sw.astype(data_dtype)
+
+    ref = accumulate_stats_mm(
+        data_in,
+        W,
+        c,
+        alpha,
+        mu,
+        beta,
+        rho,
+        gm,
+        0.25,
+        sw_in,
+        block_size,
+        estep_dtype=estep_dtype,
+        estep="fused",
+    )
+    got = accumulate_stats_mm(
+        data_in,
+        W,
+        c,
+        alpha,
+        mu,
+        beta,
+        rho,
+        gm,
+        0.25,
+        sw_in,
+        block_size,
+        estep_dtype=estep_dtype,
+        estep="auto",
+    )
+
+    tol = 1e-12 if dtype_mode == "float64" else 5e-5
+    for field in MMChunkStats._fields:
+        np.testing.assert_allclose(
+            np.asarray(getattr(got, field)),
+            np.asarray(getattr(ref, field)),
+            rtol=tol,
+            atol=tol,
+            err_msg=f"GPU MMChunkStats.{field} mismatch",
+        )
+
+
+@pytest.mark.gpu
+@requires_pallas
+@pytest.mark.parametrize("num_models", [2, 3])
+@pytest.mark.parametrize("dtype", ["float64", "mixed"])
+def test_gpu_pallas_mm_compiled_fit_matches_xla(num_models, dtype):
+    """End-to-end multi-model Amica.fit with estep='auto' on GPU matches estep='fused'."""
+    if jax.default_backend() != "gpu":
+        pytest.skip("requires active JAX GPU backend")
+
+    from jamica import Amica, AmicaConfig
+
+    rng = np.random.default_rng(9)
+    X = rng.standard_normal((6, 6)) @ rng.laplace(size=(6, 5000))
+    common = {
+        "num_models": num_models,
+        "max_iter": 25,
+        "newt_start": 12,
+        "dtype": dtype,
+        "chunk_size": None,
+        "use_min_dll": False,
+        "use_grad_norm": False,
+    }
+    res_xla = Amica(AmicaConfig(**common, estep="fused"), random_state=0).fit(X)
+    res_pl = Amica(AmicaConfig(**common, estep="auto"), random_state=0).fit(X)
+
+    ll_tol = 1e-6 if dtype == "float64" else 5e-4
+    w_tol = 1e-4 if dtype == "float64" else 2e-3
+    np.testing.assert_allclose(
+        res_pl.log_likelihood, res_xla.log_likelihood, rtol=ll_tol, atol=ll_tol
+    )
+    np.testing.assert_allclose(
+        res_pl.unmixing_matrix_white_, res_xla.unmixing_matrix_white_, rtol=w_tol, atol=w_tol
+    )
+    np.testing.assert_allclose(res_pl.gm_, res_xla.gm_, rtol=w_tol, atol=w_tol)
 
 
 @pytest.mark.gpu
