@@ -703,6 +703,105 @@ def test_chunk_size_auto_config_rejects_bad_string():
         AmicaConfig(chunk_size="bad")
 
 
+@pytest.mark.parametrize(
+    ("n_comp", "expected"),
+    [
+        (1, 4096),
+        (4, 4096),
+        (8, 4096),
+        (9, 2048),
+        (12, 2048),
+        (16, 2048),
+        (17, 1024),
+        (32, 1024),
+        (64, 1024),
+        (128, 1024),
+    ],
+)
+def test_numpy_target_block_component_scaling(n_comp, expected):
+    """_numpy_target_block clamps largest power of 2 <= 32768 // C into [1024, 4096]."""
+    assert solver_module._numpy_target_block(n_comp) == expected
+
+
+def test_auto_chunk_size_numpy_vs_jax_cpu_and_explicit_override(monkeypatch):
+    """NumPy CPU auto-blocking uses component-scaled B; JAX CPU stays 4096; explicit int wins."""
+    from jamica import Amica, AmicaConfig
+
+    # NumPy backend (not HAS_JAX): component-scaled cap in [1024, 4096]
+    with monkeypatch.context() as m:
+        m.setattr(solver_module, "HAS_JAX", False)
+        for n_comp, expected in [
+            (8, 4096),
+            (12, 2048),
+            (16, 2048),
+            (32, 1024),
+            (64, 1024),
+            (128, 1024),
+        ]:
+            cs = solver_module._choose_chunk_size(
+                n_samples=100_000,
+                n_components=n_comp,
+                n_mix_comps=3,
+                device="cpu",
+                prefer_blocking=True,
+            )
+            assert cs == expected
+
+    # JAX CPU backend (HAS_JAX=True): _CPU_TARGET_BLOCK = 4096 unchanged across all C
+    with monkeypatch.context() as m:
+        m.setattr(solver_module, "HAS_JAX", True)
+        for n_comp in (8, 12, 16, 32, 64, 128):
+            cs = solver_module._choose_chunk_size(
+                n_samples=100_000,
+                n_components=n_comp,
+                n_mix_comps=3,
+                device="cpu",
+                prefer_blocking=True,
+            )
+            assert cs == solver_module._CPU_TARGET_BLOCK == 4096
+
+    # Explicit integer chunk_size override works in Amica.fit regardless of backend
+    rng = np.random.default_rng(7)
+    X = rng.laplace(size=(12, 5000))
+    model = Amica(
+        AmicaConfig(max_iter=1, do_newton=False, chunk_size=1500),
+        random_state=0,
+    )
+    model.fit(X)
+    assert model.effective_chunk_size_ == 1500
+
+
+def test_numpy_subprocess_auto_chunk_size_and_override():
+    """Fresh JAMICA_NO_JAX=1 subprocess resolves component-scaled auto block and honors int override."""
+    import json
+    import subprocess
+    import sys
+
+    code = (
+        "import json, numpy as np, jamica\n"
+        "from jamica import Amica, AmicaConfig\n"
+        "assert not jamica.backend.HAS_JAX\n"
+        "rng = np.random.default_rng(0)\n"
+        "m12 = Amica(AmicaConfig(max_iter=1, do_newton=False, chunk_size='auto'), random_state=0)\n"
+        "m12.fit(rng.laplace(size=(12, 5000)))\n"
+        "m32 = Amica(AmicaConfig(max_iter=1, do_newton=False, chunk_size='auto'), random_state=0)\n"
+        "m32.fit(rng.laplace(size=(32, 5000)))\n"
+        "m_exp = Amica(AmicaConfig(max_iter=1, do_newton=False, chunk_size=3000), random_state=0)\n"
+        "m_exp.fit(rng.laplace(size=(32, 5000)))\n"
+        "print(json.dumps({'c12': m12.effective_chunk_size_, 'c32': m32.effective_chunk_size_, 'exp': m_exp.effective_chunk_size_}))\n"
+    )
+    env = {**os.environ, "JAMICA_NO_JAX": "1"}
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    res = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert res == {"c12": 2048, "c32": 1024, "exp": 3000}
+
+
 def test_chunk_size_auto_fit_completes(tiny_data):
     """chunk_size='auto' fit runs without error."""
     from jamica import Amica, AmicaConfig

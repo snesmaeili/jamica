@@ -1835,6 +1835,29 @@ def _active_device_is_gpu() -> bool:
 # the best block on speed and 1.14x of it on memory at every shape measured,
 # and better than full batch on both at all of them.
 _CPU_TARGET_BLOCK = 4096
+# Component-scaled target block for the eager NumPy fallback (not HAS_JAX).
+# Unlike XLA, NumPy materializes each unfused (C, K, B) E-step temporary array
+# sequentially (a ~(10K + 3) * C * B element workspace). Keeping C * B <= 32768
+# with B clamped to a power of two in [1024, 4096] bounds the (10K + 3) * C * B
+# workspace in cache while keeping enough work per NumPy call at low component
+# counts (C <= 8 -> 4096, 9 <= C <= 16 -> 2048, C >= 17 -> 1024).
+_NUMPY_MIN_BLOCK = 1024
+_NUMPY_MAX_BLOCK = _CPU_TARGET_BLOCK
+_NUMPY_TARGET_ELEMENTS = 32768
+
+
+def _numpy_target_block(n_components: int) -> int:
+    """Return the component-scaled NumPy E-step auto block in [1024, 4096].
+
+    Computes ``clamp(largest power of 2 <= 32768 // C, 1024, 4096)`` so
+    ``C * B`` bounds the unfused ``(10K + 3) * C * B`` NumPy E-step workspace
+    while keeping enough work per NumPy call when ``C`` is small.
+    """
+    q = _NUMPY_TARGET_ELEMENTS // max(1, int(n_components))
+    if q <= _NUMPY_MIN_BLOCK:
+        return _NUMPY_MIN_BLOCK
+    pow2 = 1 << (q.bit_length() - 1)
+    return min(pow2, _NUMPY_MAX_BLOCK)
 
 
 # Per-component hot-buffer multiplier for the register-resident GPU
@@ -1921,20 +1944,24 @@ def _choose_chunk_size_with_source(
     if prefer_blocking and not on_gpu:
         # Deliberately below what memory alone would allow: the measurements in
         # _CPU_TARGET_BLOCK say a block this size is both smaller and faster than
-        # whatever the budget would have permitted. The usual "chunk looks too
-        # small" warning would fire on every such fit, so the meaningful warning
-        # here is the other one: memory so tight that even the target is out of
-        # reach, which the user can actually act on.
-        if chunk < _CPU_TARGET_BLOCK:
+        # whatever the budget would have permitted. On the eager NumPy fallback
+        # (not HAS_JAX), scale B with n_components via _numpy_target_block so
+        # C * B bounds the (10K + 3) * C * B workspace while keeping enough work
+        # per NumPy call. The usual "chunk looks too small" warning would fire on
+        # every such fit, so the meaningful warning here is the other one: memory
+        # so tight that even the target is out of reach, which the user can
+        # actually act on.
+        target_block = _CPU_TARGET_BLOCK if HAS_JAX else _numpy_target_block(n_components)
+        if chunk < target_block:
             logger.warning(
                 "Memory budget (%s) allows only %d samples per block, below the "
                 "%d this fit would otherwise use. Close other processes or "
                 "reduce n_components if the fit is slow.",
                 budget_source,
                 chunk,
-                _CPU_TARGET_BLOCK,
+                target_block,
             )
-        return min(chunk, _CPU_TARGET_BLOCK), False
+        return min(chunk, target_block), False
 
     min_chunk = min(max(8192, n_components * 32), n_samples)
     if chunk < min_chunk:
@@ -2000,9 +2027,11 @@ def _choose_chunk_size(
     the whole fit and is not part of what a chunk size can bound.
 
     ``prefer_blocking`` additionally caps the result at ``_CPU_TARGET_BLOCK`` on
-    CPU, so blocking happens because it is faster and smaller, not only when
-    memory runs short. It is off by default and never applies on GPU, where the
-    block size is a VRAM question and small blocks would cost kernel launches.
+    JAX CPU (or ``_numpy_target_block(n_components)`` on the eager NumPy
+    fallback), so blocking happens because it is faster and smaller, not only
+    when memory runs short. It is off by default and never applies on GPU, where
+    the block size is a VRAM question and small blocks would cost kernel
+    launches.
 
     Memory budget source:
       - On GPU (``device='gpu'`` or auto-detected), the budget is derived from
