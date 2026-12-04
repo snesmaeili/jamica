@@ -52,6 +52,33 @@ Use `dtype="mixed"` (or the default `dtype="float64"`) for accurate GPU fits. On
 
 ______________________________________________________________________
 
+## Why does `dtype="mixed"` stop earlier than `dtype="float64"` under default stopping?
+
+With default stopping (`use_min_dll=True`, `min_dll=1e-9`), `dtype="mixed"` fits usually end at the learning-rate floor (`minlrate`) rather than through `min_dll`. Because the E-step runs in `float32`, per-sample log-likelihood quantization noise (~`6e-9` on synthetic benchmarks) exceeds `min_dll` (`1e-9`) near convergence, triggering repeated log-likelihood decreases that decay the learning rate until `lrate <= minlrate` (`3 * 27 + 1 = 82` decreases under defaults).
+
+On 64-channel real EEG (`ds004505` sub-01, `pcakeep=64`, `max_iter=5000`, tamia H100, job `874221`), `dtype="mixed"` stopped at 2,654 and 2,890 iterations while `dtype="float64"` was still running at 5,000, yet the recovered solutions stayed very close: unmixing-matrix agreement Amari `1.3e-4` to `3.3e-4` and `|ΔLL|` `4.6e-5` to `8.3e-5`.
+
+If you need full `float64`-level convergence after a fast `mixed` fit, polish the result in `float64` by passing `init_weights` and `init_params` including `"A"` (this took 223 to 1,022 extra iterations on the 6 × 5,000 Laplace benchmark):
+
+```python
+from jamica import Amica, AmicaConfig
+
+res_mix = Amica(AmicaConfig(dtype="mixed"), random_state=0).fit(X)
+res_f64 = Amica(AmicaConfig(dtype="float64"), random_state=0).fit(
+    X,
+    init_weights=res_mix.unmixing_matrix_white_,
+    init_params={
+        "A": res_mix.mixing_matrix_white_,
+        "alpha": res_mix.alpha_,
+        "mu": res_mix.mu_,
+        "beta": res_mix.sbeta_,
+        "rho": res_mix.rho_,
+    },
+)
+```
+
+______________________________________________________________________
+
 ## Can I use jamica with MNE-Python?
 
 Yes.

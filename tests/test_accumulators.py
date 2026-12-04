@@ -406,6 +406,90 @@ def test_accumulate_stats_mixed_matches_float64(block_size, use_weight, data_is_
     assert float(np.asarray(got.n_chunk)) == float(np.asarray(ref64.n_chunk))
 
 
+def test_accumulate_stats_mixed_ll_sum_accumulates_in_float64():
+    """Mixed-mode accumulate_stats sums per-sample log-likelihoods in float64.
+
+    Regression guard for float32 within-chunk LL-summation quantization: before
+    ``acc_dtype=float64`` was applied to ``source_ll`` summation, full-batch
+    mixed ``ll_sum`` quantized to float32 precision (~6e-3 error vs the float64
+    sum of the same per-sample float32 log-likelihoods and ~1e-2 discrepancy vs
+    ``block_size=1024`` on this 6 x 4,864 fixture).
+    """
+    from jamica._ggd import fused_component_estep
+    from jamica.accumulators import accumulate_stats
+    from jamica.backend import HAS_JAX, jax, jnp
+    from jamica.likelihood import compute_log_det_W
+
+    rng = np.random.default_rng(7)
+    # 4,864 = 19 * 256 (exact multiple of the 256-sample GPU Pallas tile so
+    # there is no mixed Pallas/XLA tail split) and 4 * 1024 + 768 (non-trivial
+    # remainder tail for block_size=1024).
+    n_comp, n_mix, n_samples = 6, 3, 4864
+    X = rng.standard_normal((n_comp, n_comp)) @ rng.laplace(size=(n_comp, n_samples))
+    data_f32 = jnp.asarray(X, dtype=jnp.float32)
+
+    c = jnp.zeros(n_comp, dtype=jnp.float64)
+    W = jnp.asarray(
+        np.eye(n_comp) + 0.05 * rng.standard_normal((n_comp, n_comp)), dtype=jnp.float64
+    )
+    alpha = jnp.full((n_mix, n_comp), 1.0 / n_mix, dtype=jnp.float64)
+    mu = jnp.zeros((n_mix, n_comp), dtype=jnp.float64)
+    beta = jnp.ones((n_mix, n_comp), dtype=jnp.float64)
+    rho = jnp.full((n_mix, n_comp), 1.5, dtype=jnp.float64)
+
+    ll_full = float(
+        accumulate_stats(
+            data_f32, c, W, alpha, mu, beta, rho, 0.0, None, None, estep_dtype=jnp.float32
+        ).ll_sum
+    )
+    ll_blocked = float(
+        accumulate_stats(
+            data_f32, c, W, alpha, mu, beta, rho, 0.0, None, 1024, estep_dtype=jnp.float32
+        ).ll_sum
+    )
+
+    dot_kwargs = {"precision": jax.lax.Precision.HIGHEST} if HAS_JAX else {}
+    W_e = W.astype(jnp.float32)
+    c_e = c.astype(jnp.float32)
+    a_e = alpha.astype(jnp.float32)
+    m_e = mu.astype(jnp.float32)
+    b_e = beta.astype(jnp.float32)
+    r_e = rho.astype(jnp.float32)
+    y_e = jnp.dot(W_e, data_f32 - c_e[:, None], **dot_kwargs)
+    ldW = float(compute_log_det_W(W))
+
+    use_pallas = False
+    try:
+        from jamica._pallas_ggd import can_use_pallas_estep, pallas_fused_component_estep
+
+        use_pallas = can_use_pallas_estep(y_e, n_mix, estep="auto")
+    except ImportError:
+        pallas_fused_component_estep = None
+
+    if use_pallas and pallas_fused_component_estep is not None:
+        _, _, sll_comp = pallas_fused_component_estep(
+            y_e, a_e, m_e, b_e, r_e, None, return_ll_sum=False
+        )
+        ref_ll_sum = float(np.sum(np.asarray(sll_comp, dtype=np.float64))) + n_samples * ldW
+    else:
+        _, _, sll_comp = fused_component_estep(y_e, a_e, m_e, b_e, r_e, None)
+        sll_per_sample = jnp.sum(sll_comp, axis=0)
+        ref_ll_sum = float(np.sum(np.asarray(sll_per_sample, dtype=np.float64))) + n_samples * ldW
+
+    # Tolerance rationale: smallest pre-fix error observed is 1.16e-3 (80316a6,
+    # NumPy multi-model), while a 1-ULP float32 shift in per-sample LL between
+    # the separately computed reference and accumulate_stats gave 8.1e-6 on
+    # tamia CPU; 1e-4 leaves >10x margin from both.
+    assert abs(ll_full - ref_ll_sum) < 1e-4, (
+        f"mixed full-batch ll_sum={ll_full!r} differs from float64 sum of per-sample "
+        f"float32 source_ll {ref_ll_sum!r} by {abs(ll_full - ref_ll_sum):.3e}"
+    )
+    assert abs(ll_full - ll_blocked) < 1e-4, (
+        f"mixed full-batch ll_sum={ll_full!r} differs from block_size=1024 "
+        f"ll_sum={ll_blocked!r} by {abs(ll_full - ll_blocked):.3e}"
+    )
+
+
 @pytest.mark.parametrize("block_size", [None, 200, 10_000])
 def test_weighted_data_sum_matches_float64_dot(block_size):
     """_weighted_data_sum accumulates float32 inputs in float64 across block sizes."""

@@ -453,12 +453,18 @@ def test_accumulate_stats_blocked_is_exact(block_size):
     """Blocking must be a regrouping of the same additions, not an approximation.
 
     On CPU and NumPy, a fori_loop over blocks accumulates the same partial sums
-    in the same order as an explicit Python loop over the same blocks, so the
-    two agree bit-for-bit. On GPU without ``--xla_gpu_deterministic_ops``, XLA
-    parallel reductions inside ``fori_loop`` vs eager block calls can associate
-    in different floating-point orders, so GPU checks float64 agreement to
-    ``rtol=1e-12, atol=1e-12`` (still >10 orders of magnitude tighter than a
-    single dropped sample or tail block).
+    in the same order as an explicit Python loop over the same blocks, so 11 of
+    the 12 ``ChunkStats`` fields agree bit-for-bit. On JAX CPU, ``rho_numer``
+    allows up to 2 ULP because XLA may contract ``acc + r_t * S`` into a single
+    FMA inside the ``fori_loop`` (one rounding) while the Python reference
+    rounds twice; this was observed with Compute Canada ``jaxlib 0.10.2`` on
+    ``tamia``/``fir``, whereas PyPI ``jaxlib 0.12.1`` on GitHub's AVX-512
+    runner (Xeon 8573C) is bit-exact. On GPU without
+    ``--xla_gpu_deterministic_ops``, XLA parallel reductions inside
+    ``fori_loop`` vs eager block calls can associate in different floating-point
+    orders, so GPU checks float64 agreement to ``rtol=1e-12, atol=1e-12``
+    (still >10 orders of magnitude tighter than a single dropped sample or tail
+    block).
     """
     from jamica.accumulators import ChunkStats, accumulate_stats, add_stats, compute_chunk_stats
     from jamica.backend import HAS_JAX, jax
@@ -500,6 +506,12 @@ def test_accumulate_stats_blocked_is_exact(block_size):
                     "(GPU non-deterministic parallel reduction tolerance)"
                 ),
             )
+        elif field == "rho_numer" and HAS_JAX:
+            # XLA may contract `acc + r_t * S` into one FMA inside the
+            # fori_loop (one rounding) while the Python reference rounds twice.
+            # Observed with Compute Canada jaxlib 0.10.2 on tamia/fir; PyPI
+            # jaxlib 0.12.1 on GitHub's AVX-512 runner (Xeon 8573C) is bit-exact.
+            np.testing.assert_array_max_ulp(got, want, maxulp=2)
         else:
             assert np.array_equal(got, want), (
                 f"blocked accumulation differs from the block-wise reference in {field}"
