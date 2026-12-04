@@ -64,10 +64,12 @@ def _assert_multimodel_scan_parity(res_scan, res_single, *, dtype: str):
     # can associate in different floating-point orders between the scanned and
     # single-step compiled graphs. In multi-model fits, a 1-ULP difference in
     # rho_numer amplifies across 21+ Newton steps (e.g. ~2e-4 on W and ~4e-6 on
-    # LL, up to ~2.6e-2 / ~1% rel on tail-component density params mu/sbeta/rho
-    # for heavy-tailed Student-t sources on H100).
+    # LL). Low-weight flat-tailed outlier-catcher components (alpha < 0.1, e.g.
+    # alpha=0.066, sbeta=0.21, rho=1.0 on Student-t sources) are nearly flat in
+    # likelihood so their mu can shift by ~0.5 with <3e-6 LL change; compare
+    # mu/sbeta/rho tightly on well-supported components (alpha >= 0.1) and check
+    # finiteness across all components.
     param_tol = 1e-2 if dtype == "mixed" else 5e-3
-    density_tol = 1e-1 if dtype == "mixed" else 5e-2
     ll_tol = 2e-4 if dtype == "mixed" else 5e-5
     for attr in (
         "unmixing_matrix_white_",
@@ -86,15 +88,22 @@ def _assert_multimodel_scan_parity(res_scan, res_single, *, dtype: str):
                 f"tolerance ({dtype})"
             ),
         )
+    active = np.asarray(res_single.alpha_) >= 0.1
+    assert np.any(active), "expected well-supported mixture components"
     for attr in ("mu_", "sbeta_", "rho_"):
+        got = np.asarray(getattr(res_scan, attr))
+        want = np.asarray(getattr(res_single, attr))
+        assert np.all(np.isfinite(got)) and np.all(np.isfinite(want)), (
+            f"{attr} has non-finite entry"
+        )
         np.testing.assert_allclose(
-            np.asarray(getattr(res_scan, attr)),
-            np.asarray(getattr(res_single, attr)),
-            rtol=density_tol,
-            atol=density_tol,
+            got[active],
+            want[active],
+            rtol=param_tol,
+            atol=param_tol,
             err_msg=(
-                f"{attr} diverged beyond GPU non-deterministic parallel reduction "
-                f"tolerance ({dtype})"
+                f"{attr} (alpha >= 0.1) diverged beyond GPU non-deterministic parallel "
+                f"reduction tolerance ({dtype})"
             ),
         )
     if res_single.model_posteriors_ is not None:
