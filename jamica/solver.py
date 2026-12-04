@@ -2278,7 +2278,7 @@ class Amica:
         # budget against VRAM (GPU) or system RAM (CPU).
         _cfg_cs = self.config.chunk_size
         _eff_chunk_size: int | None
-        _eff_reject_chunk_size: int | None
+        _eff_xla_pass_chunk_size: int | None
         if _cfg_cs == "auto":
             _chunk_dtype = np.dtype(
                 np.float32 if self.config.dtype in ("float32", "mixed") else np.float64
@@ -2300,32 +2300,33 @@ class Amica:
             else:
                 logger.info("Auto chunk_size: %d samples", _eff_chunk_size)
 
-            # Sample-rejection log-likelihood passes always run the XLA path
-            # (never the Pallas kernel) in state dtype (float64 for float64 and
-            # mixed, float32 for float32). Recompute the rejection chunk size
-            # only when the E-step chunk size came from the GPU Pallas kernel
-            # estimate; every non-kernel path keeps _eff_chunk_size unchanged.
-            _eff_reject_chunk_size = _eff_chunk_size
-            if self.config.do_reject and _used_pallas_chunk_estimate:
-                _reject_dtype = np.dtype(
-                    np.float32 if self.config.dtype == "float32" else np.float64
-                )
-                _rej_cs = _choose_chunk_size(
+            # Auxiliary XLA passes — sample-rejection log-likelihood passes
+            # (single-model and multi-model) and post-fit multi-model posteriors
+            # — always run on the XLA path in state dtype (float32 for float32,
+            # float64 for float64 and mixed). Recompute their chunk size
+            # whenever their path (XLA vs kernel) or dtype differs from what
+            # sized the E-step, and only when at least one pass will actually run.
+            _eff_xla_pass_chunk_size = _eff_chunk_size
+            _xla_pass_dtype = np.dtype(np.float32 if self.config.dtype == "float32" else np.float64)
+            if (self.config.do_reject or self.config.num_models > 1) and (
+                _used_pallas_chunk_estimate or _xla_pass_dtype != _chunk_dtype
+            ):
+                _xla_cs = _choose_chunk_size(
                     n_samples,
                     n_components,
                     self.config.num_mix_comps,
-                    dtype=_reject_dtype,
+                    dtype=_xla_pass_dtype,
                     prefer_blocking=False,
-                    num_models=1,
+                    num_models=self.config.num_models,
                     estep="fused",
                 )
-                _eff_reject_chunk_size = None if _rej_cs >= n_samples else _rej_cs
+                _eff_xla_pass_chunk_size = None if _xla_cs >= n_samples else _xla_cs
         elif isinstance(_cfg_cs, int):
             _eff_chunk_size = _cfg_cs
-            _eff_reject_chunk_size = _cfg_cs
+            _eff_xla_pass_chunk_size = _cfg_cs
         else:
             _eff_chunk_size = None  # None = full batch
-            _eff_reject_chunk_size = None
+            _eff_xla_pass_chunk_size = None
         # Recorded so a caller can tell what actually ran: "auto" resolving to
         # full batch and an explicit full batch are very different memory
         # profiles, and nothing else distinguishes them after the fact.
@@ -2633,15 +2634,14 @@ class Amica:
                             beta,
                             rho,
                             log_det_sphere,
-                            chunk_size=_eff_reject_chunk_size,
+                            chunk_size=_eff_xla_pass_chunk_size,
                         )
                     )
                 else:
                     from .multimodel import compute_model_sample_loglik
 
-                    # Same (M, n_components, n_samples) intermediate as the post-fit
-                    # posterior pass, but this runs once per rejection round, so it is
-                    # chunked on the same budget.
+                    # Same (M, n_components, n_samples) XLA intermediate in state
+                    # dtype as the post-fit posterior pass, sized on the same budget.
                     pending_sample_lls = np.asarray(
                         compute_model_sample_loglik(
                             data_white,
@@ -2653,7 +2653,7 @@ class Amica:
                             rho,
                             gm,
                             log_det_sphere,
-                            chunk_size=_eff_chunk_size,
+                            chunk_size=_eff_xla_pass_chunk_size,
                         )
                     )
 
@@ -2915,9 +2915,8 @@ class Amica:
         if self.config.num_models > 1:
             from .multimodel import compute_model_posteriors
 
-            # Reuse the E-step's chunk size: the intermediate per-model sources here
-            # are (M, n_components, n_samples), so a full-batch pass can dominate peak
-            # memory on a long recording even when the fit itself was chunked.
+            # The intermediate per-model sources here are (M, n_components, n_samples)
+            # evaluated on the XLA path in state dtype, so use the XLA-pass chunk size.
             model_posteriors = np.asarray(
                 compute_model_posteriors(
                     data_white,
@@ -2929,7 +2928,7 @@ class Amica:
                     rho,
                     gm,
                     log_det_sphere,
-                    chunk_size=_eff_chunk_size,
+                    chunk_size=_eff_xla_pass_chunk_size,
                 )
             )
 

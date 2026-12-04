@@ -925,8 +925,10 @@ def test_fit_auto_chunk_size_gpu_pallas_rejection_uses_xla_chunk(monkeypatch, ma
         assert seen_chunk_sizes == [explicit_cs]
 
 
-def test_fit_auto_chunk_size_mixed_fused_rejection_matches_estep(monkeypatch, make_mixed_sources):
-    """Non-kernel mixed fits keep the E-step chunk size for rejection passes (main behaviour)."""
+def test_fit_auto_chunk_size_mixed_fused_rejection_uses_float64_xla_chunk(
+    monkeypatch, make_mixed_sources
+):
+    """Mixed estep='fused' sizes single-model float64 rejection with the float64 XLA estimate."""
     import jamica.solver as solver_mod
     from jamica import Amica, AmicaConfig
 
@@ -935,7 +937,9 @@ def test_fit_auto_chunk_size_mixed_fused_rejection_matches_estep(monkeypatch, ma
 
     budget_bytes = 1024 * 1024
     xla_bps_f32 = (1 + 2 * n_comp + 11 * n_comp * 3) * 4
-    xla_chunk_f32 = budget_bytes // xla_bps_f32  # 932 (< 1000, distinct from float64's 466)
+    xla_bps_f64 = (1 + 2 * n_comp + 11 * n_comp * 3) * 8
+    xla_chunk_f32 = budget_bytes // xla_bps_f32  # 932 (< 1000)
+    xla_chunk_f64 = budget_bytes // xla_bps_f64  # 466
 
     monkeypatch.setattr(solver_mod, "_active_device_is_gpu", lambda: True)
     monkeypatch.setattr(solver_mod, "_gpu_memory_budget_bytes", lambda _frac: float(budget_bytes))
@@ -967,7 +971,134 @@ def test_fit_auto_chunk_size_mixed_fused_rejection_matches_estep(monkeypatch, ma
     )
     model.fit(X)
     assert model.effective_chunk_size_ == xla_chunk_f32
-    assert seen_chunk_sizes == [model.effective_chunk_size_]
+    assert seen_chunk_sizes == [xla_chunk_f64]
+
+
+def test_fit_auto_chunk_size_mixed_fused_multimodel_passes_use_float64_xla_chunk(
+    monkeypatch, make_mixed_sources
+):
+    """Mixed multi-model fits size both rejection and post-fit posteriors with float64 XLA."""
+    import jamica.multimodel as mm_mod
+    import jamica.solver as solver_mod
+    from jamica import Amica, AmicaConfig
+
+    n_comp, n_samples, n_models = 8, 1000, 2
+    X = make_mixed_sources(n_comp=n_comp, n_samples=n_samples, seed=47)
+
+    budget_bytes = 1024 * 1024
+    eff_nmix = 3 * n_models
+    xla_bps_f32 = (1 + 2 * n_comp + 11 * n_comp * eff_nmix) * 4
+    xla_bps_f64 = (1 + 2 * n_comp + 11 * n_comp * eff_nmix) * 8
+    xla_chunk_f32 = budget_bytes // xla_bps_f32  # 480 (< 1000)
+    xla_chunk_f64 = budget_bytes // xla_bps_f64  # 240
+
+    monkeypatch.setattr(solver_mod, "_active_device_is_gpu", lambda: True)
+    monkeypatch.setattr(solver_mod, "_gpu_memory_budget_bytes", lambda _frac: float(budget_bytes))
+
+    orig_mm_loglik = mm_mod.compute_model_sample_loglik
+    orig_mm_post = mm_mod.compute_model_posteriors
+    seen_reject: list[int | None] = []
+    seen_post: list[int | None] = []
+
+    def _spy_mm_loglik(*args, **kwargs):
+        seen_reject.append(kwargs.get("chunk_size"))
+        return orig_mm_loglik(*args, **kwargs)
+
+    def _spy_mm_post(*args, **kwargs):
+        seen_post.append(kwargs.get("chunk_size"))
+        return orig_mm_post(*args, **kwargs)
+
+    monkeypatch.setattr(mm_mod, "compute_model_sample_loglik", _spy_mm_loglik)
+    monkeypatch.setattr(mm_mod, "compute_model_posteriors", _spy_mm_post)
+
+    model = Amica(
+        AmicaConfig(
+            dtype="mixed",
+            num_models=n_models,
+            max_iter=2,
+            do_newton=False,
+            do_reject=True,
+            rejstart=1,
+            numrej=1,
+            chunk_size="auto",
+            estep="fused",
+        ),
+        random_state=0,
+    )
+    model.fit(X)
+    assert model.effective_chunk_size_ == xla_chunk_f32
+    assert seen_reject == [xla_chunk_f64]
+    assert seen_post == [xla_chunk_f64]
+
+    # Explicit chunk_size (int or None) is forwarded unchanged to both passes.
+    for explicit_cs in (300, None):
+        seen_reject.clear()
+        seen_post.clear()
+        model_exp = Amica(
+            AmicaConfig(
+                dtype="mixed",
+                num_models=n_models,
+                max_iter=2,
+                do_newton=False,
+                do_reject=True,
+                rejstart=1,
+                numrej=1,
+                chunk_size=explicit_cs,
+                estep="fused",
+            ),
+            random_state=0,
+        )
+        model_exp.fit(X)
+        assert model_exp.effective_chunk_size_ == explicit_cs
+        assert seen_reject == [explicit_cs]
+        assert seen_post == [explicit_cs]
+
+
+def test_fit_auto_chunk_size_mixed_auto_multimodel_posteriors_use_float64_xla_chunk(
+    monkeypatch, make_mixed_sources
+):
+    """Mixed multi-model fits with do_reject=False still size posteriors with float64 XLA."""
+    import jamica.multimodel as mm_mod
+    import jamica.solver as solver_mod
+    from jamica import Amica, AmicaConfig
+
+    n_comp, n_samples, n_models = 8, 1000, 2
+    X = make_mixed_sources(n_comp=n_comp, n_samples=n_samples, seed=53)
+
+    budget_bytes = 1024 * 1024
+    eff_nmix = 3 * n_models
+    xla_bps_f32 = (1 + 2 * n_comp + 11 * n_comp * eff_nmix) * 4
+    xla_bps_f64 = (1 + 2 * n_comp + 11 * n_comp * eff_nmix) * 8
+    xla_chunk_f32 = budget_bytes // xla_bps_f32  # 480
+    xla_chunk_f64 = budget_bytes // xla_bps_f64  # 240
+
+    monkeypatch.setattr(solver_mod, "_active_device_is_gpu", lambda: True)
+    monkeypatch.setattr(solver_mod, "_gpu_memory_budget_bytes", lambda _frac: float(budget_bytes))
+
+    orig_mm_post = mm_mod.compute_model_posteriors
+    seen_post: list[int | None] = []
+
+    def _spy_mm_post(*args, **kwargs):
+        seen_post.append(kwargs.get("chunk_size"))
+        return orig_mm_post(*args, **kwargs)
+
+    monkeypatch.setattr(mm_mod, "compute_model_posteriors", _spy_mm_post)
+
+    model = Amica(
+        AmicaConfig(
+            dtype="mixed",
+            num_models=n_models,
+            max_iter=2,
+            do_newton=False,
+            do_reject=False,
+            chunk_size="auto",
+            estep="auto",
+        ),
+        random_state=0,
+    )
+    model.fit(X)
+    assert model.effective_chunk_size_ == xla_chunk_f32
+    assert seen_post == [xla_chunk_f64]
 
 
 @pytest.mark.gpu
