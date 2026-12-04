@@ -232,7 +232,6 @@ def child_run(spec_json: str) -> None:
     src_root = str(spec["src_root"])
 
     import jamica
-    from jamica import Amica, AmicaConfig
     from jamica.backend import jax
 
     digest, n_py = compute_tree_digest(src_root)
@@ -247,7 +246,7 @@ def child_run(spec_json: str) -> None:
     if kind == "eeg":
         x_data = np.load(str(spec["data_path"]))
         cs = _parse_chunk_size(str(spec["chunk_size"]))
-        cfg = AmicaConfig(
+        cfg = jamica.AmicaConfig(
             num_models=int(spec.get("num_models", 1)),
             num_mix_comps=3,
             pcakeep=64,
@@ -262,19 +261,19 @@ def child_run(spec_json: str) -> None:
             estep=_parse_estep(str(spec.get("estep", "auto"))),
         )
         t0 = time.perf_counter()
-        solver = Amica(cfg, random_state=42)
+        solver = jamica.Amica(cfg, random_state=42)
         res = solver.fit(x_data)
         wall_s = time.perf_counter() - t0
     elif kind == "toy_shift":
         x_data = make_toy_shifted(str(spec["shift_mode"]))
-        cfg = AmicaConfig(
+        cfg = jamica.AmicaConfig(
             max_iter=int(spec["max_iter"]),
             chunk_size=None,
             dtype="mixed",
             estep=_parse_estep(str(spec["estep"])),
         )
         t0 = time.perf_counter()
-        solver = Amica(cfg, random_state=0)
+        solver = jamica.Amica(cfg, random_state=0)
         res = solver.fit(x_data)
         wall_s = time.perf_counter() - t0
     elif kind == "f32_det":
@@ -284,7 +283,7 @@ def child_run(spec_json: str) -> None:
         else:
             x_data = np.load(str(spec["data_path"]))
             pcakeep = 64
-        cfg = AmicaConfig(
+        cfg = jamica.AmicaConfig(
             num_models=int(spec["num_models"]),
             num_mix_comps=3,
             pcakeep=pcakeep,
@@ -299,7 +298,7 @@ def child_run(spec_json: str) -> None:
             estep="auto",
         )
         t0 = time.perf_counter()
-        solver = Amica(cfg, random_state=42)
+        solver = jamica.Amica(cfg, random_state=42)
         res = solver.fit(x_data)
         wall_s = time.perf_counter() - t0
     else:
@@ -689,6 +688,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.max_iter is not None and args.max_iter <= 0:
         ap.error("--max-iter must be a positive integer")
 
+    parts: list[str] = []
+    builds: dict[str, dict[str, Any]] = {}
     try:
         parts = parse_parts(args.parts, VALID_PARTS)
         builds = parse_build_specs(args.build, required=REQUIRED_BUILDS, allowed=REQUIRED_BUILDS)

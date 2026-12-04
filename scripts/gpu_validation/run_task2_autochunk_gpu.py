@@ -228,7 +228,6 @@ def child_run(spec_json: str) -> None:
 
     import jamica
     import jamica.solver as solver_mod
-    from jamica import Amica, AmicaConfig
     from jamica.backend import jax, jnp
 
     digest, n_py = compute_tree_digest(src_root)
@@ -309,7 +308,7 @@ def child_run(spec_json: str) -> None:
     if do_reject:
         solver_mod._compute_single_sample_loglik = _spy_loglik
 
-    cfg = AmicaConfig(
+    cfg = jamica.AmicaConfig(
         num_models=1,
         num_mix_comps=n_mix,
         pcakeep=pcakeep,
@@ -329,7 +328,7 @@ def child_run(spec_json: str) -> None:
     )
 
     t0 = time.perf_counter()
-    solver = Amica(cfg, random_state=42)
+    solver = jamica.Amica(cfg, random_state=42)
     res = solver.fit(x_data)
     wall_s = time.perf_counter() - t0
 
@@ -811,6 +810,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.max_iter is not None and args.max_iter <= 0:
         ap.error("--max-iter must be a positive integer")
 
+    parts: list[str] = []
+    builds: dict[str, dict[str, Any]] = {}
     try:
         parts = parse_parts(args.parts, VALID_PARTS)
         builds = parse_build_specs(args.build, required=REQUIRED_BUILDS, allowed=ALLOWED_BUILDS)
