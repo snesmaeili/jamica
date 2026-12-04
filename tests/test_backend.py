@@ -310,7 +310,13 @@ def test_backend_env_var_guards():
             text=True,
         )
     )
-    assert out2["xla"] == ""
+    # HPC JAX distributions (e.g. Digital Research Alliance of Canada wheels)
+    # may inject --xla_gpu_cuda_data_dir=... into XLA_FLAGS on `import jax`
+    # even when XLA_FLAGS was cleared; verify jamica.backend added no flags.
+    non_cuda_dir_flags = [
+        tok for tok in out2["xla"].split() if not tok.startswith("--xla_gpu_cuda_data_dir=")
+    ]
+    assert non_cuda_dir_flags == [], f"unexpected XLA_FLAGS added: {out2['xla']!r}"
     if out2["has_jax"]:
         assert out2["x64"] is False
         assert out2["f64_err"] is not None and "JAX_ENABLE_X64" in out2["f64_err"]
