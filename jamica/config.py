@@ -134,7 +134,11 @@ class AmicaConfig:
     chunk_size : int, "auto", or None
         Time-axis block size in samples for the E-step accumulator. ``"auto"``
         (default) blocks CPU fits at a cache-friendly size and blocks GPU fits
-        only under VRAM pressure; ``None`` forces full-batch evaluation.
+        only under VRAM pressure; ``None`` forces full-batch evaluation. On GPU
+        with ``estep="auto"``, when the auto size comes from the
+        register-resident kernel estimate, rejection passes get their own chunk
+        size from the XLA estimate in state dtype (``float64`` for ``"float64"``
+        and ``"mixed"``, ``float32`` for ``"float32"``).
     estep : {"auto", "fused", "classic"}
         E-step implementation selector. Default is ``"auto"``.
 
