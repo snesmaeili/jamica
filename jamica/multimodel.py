@@ -158,8 +158,18 @@ def compute_chunk_stats_mm(
     """
     n_chunk = data_white_chunk.shape[1]
     dtype = W_all.dtype
+    # Force IEEE float32 (not 10-bit TF32) on GPU matmuls in mixed mode
+    # (float32 E-step, float64 accumulation) so per-model E-step projections
+    # and g @ y.T preserve full 24-bit mantissa precision.
+    dot_kwargs = (
+        {"precision": jax.lax.Precision.HIGHEST}
+        if (HAS_JAX and acc_dtype is not None and jnp.dtype(acc_dtype) != dtype)
+        else {}
+    )
 
-    y_all = jax.vmap(lambda W, c: jnp.dot(W, data_white_chunk - c[:, None]))(W_all, c_all)
+    y_all = jax.vmap(lambda W, c: jnp.dot(W, data_white_chunk - c[:, None], **dot_kwargs))(
+        W_all, c_all
+    )
     ldW_all = jax.vmap(compute_log_det_W)(W_all) if log_det_W_all is None else log_det_W_all
 
     if log_coeff_all is None:
@@ -206,7 +216,7 @@ def compute_chunk_stats_mm(
         else jnp.dot(vw.astype(acc_dtype), data_white_chunk.astype(acc_dtype).T)
     )  # (M, n)
     sigma2_partial = (
-        jnp.einsum("mct,mt->mc", y_all * y_all, vw)
+        jnp.einsum("mct,mt->mc", y_all * y_all, vw, **dot_kwargs)
         if compute_newton
         else jnp.zeros((W_all.shape[0], W_all.shape[1]), dtype=dtype)
     )
@@ -224,7 +234,7 @@ def compute_chunk_stats_mm(
             compute_rho=compute_rho,
             compute_newton=compute_newton,
         )
-        gy = jnp.dot(g, y_h.T)
+        gy = jnp.dot(g, y_h.T, **dot_kwargs)
         return (gy, *stats7)
 
     (
