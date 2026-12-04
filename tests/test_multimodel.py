@@ -1023,16 +1023,20 @@ def test_accumulate_stats_mm_mixed_ll_sum_accumulates_in_float64():
     Regression guard for float32 within-chunk LL-summation quantization in the
     multi-model accumulator: before ``acc_dtype=float64`` was applied to
     ``LL_t`` summation, full-batch mixed ``ll_sum`` quantized to float32
-    precision (~5e-3 error vs the float64 sum of the same per-sample float32
-    ``LL_t`` and ~4e-3 to 8e-3 discrepancy vs ``block_size=1024`` on this
-    6 x 4,864 fixture).
+    precision (~6.6e-3 error vs the float64 sum of the same per-sample float32
+    ``LL_t`` and ~1.7e-2 discrepancy vs ``block_size=1024`` on this
+    2 x 4 x 3,584 fixture).
     """
     from jamica._ggd import ggd_source_loglik
     from jamica.backend import HAS_JAX
 
     rng = np.random.default_rng(7)
-    n_comp, n_mix, n_samples, n_models = 6, 3, 4864, 2
-    X = rng.standard_normal((n_comp, n_comp)) @ rng.laplace(size=(n_comp, n_samples))
+    # 3,584 = 14 * 256 (exact multiple of the 256-sample GPU Pallas tile) and
+    # 3 * 1024 + 512 (non-trivial remainder tail for block_size=1024), while
+    # keeping M*C*J*T = 86,016 below XLA CPU's ~100k parallel-fusion threshold
+    # so float32 E-step per-sample LL_t stays identical between full and blocked.
+    n_comp, n_mix, n_samples, n_models = 4, 3, 3584, 2
+    X = 2.0 * (rng.standard_normal((n_comp, n_comp)) @ rng.laplace(size=(n_comp, n_samples)))
     data_f32 = jnp.asarray(X, dtype=jnp.float32)
 
     W0 = np.eye(n_comp) + 0.05 * rng.standard_normal((n_comp, n_comp))
