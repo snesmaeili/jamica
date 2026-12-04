@@ -85,6 +85,38 @@ def array_is_on_gpu(arr: Any) -> bool:
         return False
 
 
+def pallas_estep_eligible_for_shape(
+    n_samples: int,
+    n_mix: int,
+    *,
+    estep: str = "auto",
+    num_models: int = 1,
+    tile_b: int = _PALLAS_TILE_B,
+) -> bool:
+    """Return whether runtime, config, and shape support single-model Pallas auto-chunking.
+
+    Checks everything required by :func:`can_use_pallas_estep` except device
+    placement so auto-chunking and runtime dispatch share a single source of
+    truth for eligibility boundaries.
+
+    Intentionally returns ``False`` for ``num_models > 1``: although the
+    multi-model EM loop dispatches to the register-resident Pallas GPU kernels
+    via :func:`can_use_pallas_estep_mm`, post-fit
+    :func:`~jamica.multimodel.compute_model_posteriors` and sample-rejection
+    :func:`~jamica.multimodel.compute_model_sample_loglik` still run XLA
+    (~0.56x XLA = 14.6-21.7 GiB full-batch on 64 x 785,328 float64, ~4.6x
+    above the Pallas EM peak), so multi-model auto-chunking keeps the XLA
+    memory estimate.
+    """
+    if estep != "auto" or num_models != 1:
+        return False
+    if not (HAS_JAX and HAS_PALLAS and HAS_PALLAS_TRITON):
+        return False
+    if n_mix < 1 or n_mix > _PALLAS_MAX_MIX:
+        return False
+    return n_samples >= tile_b
+
+
 def _can_use_pallas_common(
     y: Any,
     n_mix: int,
@@ -94,15 +126,13 @@ def _can_use_pallas_common(
     expected_ndim: int,
 ) -> bool:
     """Shared eligibility check for 2D single-model and 3D multi-model kernels."""
-    if estep != "auto":
-        return False
-    if not (HAS_JAX and HAS_PALLAS and HAS_PALLAS_TRITON):
-        return False
-    if n_mix < 1 or n_mix > _PALLAS_MAX_MIX:
-        return False
-    if getattr(y, "ndim", 0) != expected_ndim or y.shape[-1] < tile_b:
+    if getattr(y, "ndim", 0) != expected_ndim:
         return False
     if any(dim < 1 for dim in y.shape[:-1]):
+        return False
+    if not pallas_estep_eligible_for_shape(
+        y.shape[-1], n_mix, estep=estep, num_models=1, tile_b=tile_b
+    ):
         return False
     return array_is_on_gpu(y)
 
