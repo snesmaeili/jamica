@@ -45,7 +45,7 @@ sample-rejection :func:`compute_model_sample_loglik` run XLA.
 from __future__ import annotations
 
 from functools import partial
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from ._ggd import (
     accumulate_from_ggd_terms,
@@ -179,9 +179,11 @@ def _compute_chunk_stats_mm_jit(
     if estep == "auto" and array_is_on_gpu(y_all):
         # Import _pallas_ggd lazily on the GPU auto-estep path only so CPU and
         # NumPy fits never import jax.experimental.pallas.
-        _can_use_pallas_mm = globals().get("can_use_pallas_estep_mm")
+        _can_use_pallas_mm: Any = globals().get("can_use_pallas_estep_mm")
         if _can_use_pallas_mm is None:
-            from ._pallas_ggd import can_use_pallas_estep_mm as _can_use_pallas_mm
+            from ._pallas_ggd import can_use_pallas_estep_mm
+
+            _can_use_pallas_mm = can_use_pallas_estep_mm
         use_pallas = _can_use_pallas_mm(y_all, alpha_all.shape[1], estep=estep)
     if use_pallas:
         lc_all = (
@@ -189,9 +191,11 @@ def _compute_chunk_stats_mm_jit(
             if log_coeff_all is None
             else log_coeff_all
         )
-        _pallas_mm_sll = globals().get("pallas_mm_source_loglik")
+        _pallas_mm_sll: Any = globals().get("pallas_mm_source_loglik")
         if _pallas_mm_sll is None:
-            from ._pallas_ggd import pallas_mm_source_loglik as _pallas_mm_sll
+            from ._pallas_ggd import pallas_mm_source_loglik
+
+            _pallas_mm_sll = pallas_mm_source_loglik
         src_ll_all = _pallas_mm_sll(
             y_all,
             alpha_all,
@@ -261,9 +265,11 @@ def _compute_chunk_stats_mm_jit(
     )
 
     if use_pallas:
-        _pallas_mm_est = globals().get("pallas_mm_weighted_estep")
+        _pallas_mm_est: Any = globals().get("pallas_mm_weighted_estep")
         if _pallas_mm_est is None:
-            from ._pallas_ggd import pallas_mm_weighted_estep as _pallas_mm_est
+            from ._pallas_ggd import pallas_mm_weighted_estep
+
+            _pallas_mm_est = pallas_mm_weighted_estep
         (
             (
                 resp_sum,
