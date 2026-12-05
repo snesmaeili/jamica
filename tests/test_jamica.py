@@ -741,13 +741,17 @@ def test_numpy_auto_chunk_size_scaling_override_and_parity():
         "x32 = rng.laplace(size=(32, 5000))\n"
         "m32 = Amica(AmicaConfig(max_iter=1, do_newton=False, chunk_size='auto'), random_state=0)\n"
         "m32.fit(x32)\n"
+        "x64 = rng.laplace(size=(64, 5000))\n"
+        "m64 = Amica(AmicaConfig(max_iter=1, do_newton=False, chunk_size='auto'), random_state=0)\n"
+        "m64.fit(x64)\n"
         "m_exp = Amica(AmicaConfig(max_iter=1, do_newton=False, chunk_size=3000), random_state=0)\n"
-        "m_exp.fit(x32)\n"
+        "m_exp.fit(x64)\n"
         "print(json.dumps({\n"
         "    'c8': m8.effective_chunk_size_,\n"
         "    'c12': m12_auto.effective_chunk_size_,\n"
         "    'c12_full': m12_full.effective_chunk_size_,\n"
         "    'c32': m32.effective_chunk_size_,\n"
+        "    'c64': m64.effective_chunk_size_,\n"
         "    'exp': m_exp.effective_chunk_size_,\n"
         "}))\n"
     )
@@ -760,7 +764,14 @@ def test_numpy_auto_chunk_size_scaling_override_and_parity():
         check=True,
     )
     res = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert res == {"c8": 4096, "c12": 2048, "c12_full": None, "c32": 1024, "exp": 3000}
+    assert res == {
+        "c8": 4096,
+        "c12": 2048,
+        "c12_full": None,
+        "c32": 1024,
+        "c64": 512,
+        "exp": 3000,
+    }
 
 
 def test_chunk_size_auto_fit_completes(tiny_data):

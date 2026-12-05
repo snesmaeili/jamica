@@ -1832,18 +1832,19 @@ _CPU_TARGET_BLOCK = 4096
 # Component-scaled target block for the eager NumPy fallback (not HAS_JAX).
 # Unlike XLA, NumPy materializes each unfused (C, K, B) E-step temporary array
 # sequentially (a ~(10K + 3) * C * B element workspace). Keeping C * B <= 32768
-# with B clamped to a power of two in [1024, 4096] bounds the (10K + 3) * C * B
-# workspace in cache while keeping enough work per NumPy call at low component
-# counts (C <= 8 -> 4096, 9 <= C <= 16 -> 2048, C >= 17 -> 1024).
-_NUMPY_MIN_BLOCK = 1024
+# with B clamped to a power of two in [512, 4096] bounds the (10K + 3) * C * B
+# workspace in cache (avoiding L3 spills at high component counts like C=64/128)
+# while keeping enough work per NumPy call at low component counts
+# (C <= 8 -> 4096, 9 <= C <= 16 -> 2048, 17 <= C <= 32 -> 1024, C >= 33 -> 512).
+_NUMPY_MIN_BLOCK = 512
 _NUMPY_MAX_BLOCK = _CPU_TARGET_BLOCK
 _NUMPY_TARGET_ELEMENTS = 32768
 
 
 def _numpy_target_block(n_components: int) -> int:
-    """Return the component-scaled NumPy E-step auto block in [1024, 4096].
+    """Return the component-scaled NumPy E-step auto block in [512, 4096].
 
-    Computes ``clamp(largest power of 2 <= 32768 // C, 1024, 4096)`` so
+    Computes ``clamp(largest power of 2 <= 32768 // C, 512, 4096)`` so
     ``C * B`` bounds the unfused ``(10K + 3) * C * B`` NumPy E-step workspace
     while keeping enough work per NumPy call when ``C`` is small.
     """
