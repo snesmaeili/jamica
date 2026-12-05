@@ -129,3 +129,33 @@ jobs:
           # and with fail_ci_if_error that reds every test job.
           files: ./coverage.xml
           fail_ci_if_error: true
+
+  regression-gate:
+    name: Numerical regression gate (numpy)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install core dependencies
+        shell: bash
+        run: uv pip install -e . --system
+
+      - name: Run numerical regression gate
+        shell: bash
+        run: python scripts/regression_vs_ref.py --backend=numpy
