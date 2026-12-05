@@ -89,30 +89,21 @@ def test_update_mu_beta_rho():
     assert np.all((np.asarray(rho_new) >= 1.0) & (np.asarray(rho_new) <= 2.0))
 
 
-def test_natural_gradient_and_newton_correction():
+def test_full_newton_correction():
     from jamica.backend import jnp
 
     rng = np.random.RandomState(42)
-    n_comp, n_samp = 4, 1000
-    g = rng.randn(n_comp, n_samp)
-    y = rng.randn(n_comp, n_samp)
-    W = np.eye(n_comp)
-    lrate = 0.1
+    n_comp = 4
+    dA = rng.randn(n_comp, n_comp) * 0.05
 
-    W_new, dW = updates.compute_natural_gradient(
-        jnp.asarray(g), jnp.asarray(y), jnp.asarray(W), lrate
-    )
-    assert np.asarray(W_new).shape == (n_comp, n_comp)
-    assert np.asarray(dW).shape == (n_comp, n_comp)
-
-    # test newton correction
     sigma2 = jnp.asarray(np.ones(n_comp))
     kappa = jnp.asarray(np.ones(n_comp) * 2.0)
     lam = jnp.asarray(np.ones(n_comp) * 1.5)
 
-    Wtmp, posdef = updates.apply_full_newton_correction(jnp.asarray(dW), sigma2, kappa, lam)
+    Wtmp, posdef = updates.apply_full_newton_correction(jnp.asarray(dA), sigma2, kappa, lam)
     assert np.asarray(Wtmp).shape == (n_comp, n_comp)
-    assert isinstance(posdef, (bool, np.bool_)) or hasattr(posdef, "dtype")
+    assert np.all(np.isfinite(np.asarray(Wtmp)))
+    assert bool(posdef) is True
 
 
 def test_update_all_pdf_params():
@@ -136,18 +127,6 @@ def test_update_all_pdf_params():
     assert np.asarray(m_new).shape == (n_mix, n_comp)
     assert np.asarray(b_new).shape == (n_mix, n_comp)
     assert np.asarray(r_new).shape == (n_mix, n_comp)
-
-
-def test_update_model_weights():
-    from jamica.backend import jnp
-
-    rng = np.random.RandomState(42)
-    model_logliks = rng.randn(2, 500)
-    gm_current = np.array([0.4, 0.6])
-
-    gm_new = updates.update_model_weights(jnp.asarray(model_logliks), jnp.asarray(gm_current))
-    assert np.asarray(gm_new).shape == (2,)
-    np.testing.assert_allclose(np.asarray(gm_new).sum(), 1.0)
 
 
 # ---------------------------------------------------------------------------

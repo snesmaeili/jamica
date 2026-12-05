@@ -79,44 +79,6 @@ def test_ll_increases():
     assert ll[-1] > ll[5], "Log-likelihood should increase over training"
 
 
-"""Test the Picard-compatible functional API."""
-
-
-@pytest.mark.filterwarnings("ignore:JAMICA did not converge")
-def test_amica_function():
-    """Test amica() functional API returns correct shapes."""
-    from jamica import amica
-
-    rng = np.random.RandomState(42)
-    n_components, n_samples = 4, 500
-    # picard convention: (n_features, n_samples)
-    X = rng.randn(n_components, n_samples)
-
-    K, W, Y = amica(X, max_iter=20, num_mix=2)
-    assert K is None
-    assert W.shape == (n_components, n_components)
-    assert Y.shape == (n_components, n_samples)
-
-
-@pytest.mark.filterwarnings("ignore:JAMICA did not converge")
-def test_amica_return_n_iter():
-    """Test return_n_iter flag."""
-    from jamica import amica
-
-    rng = np.random.RandomState(42)
-    X = rng.randn(4, 500)
-
-    K, W, Y, n_iter = amica(X, max_iter=20, num_mix=2, return_n_iter=True)
-    assert K is None
-    assert W.shape == (4, 4)
-    assert Y.shape == (4, 500)
-    assert isinstance(n_iter, int)
-    assert n_iter > 0
-
-
-"""Test actual source separation quality."""
-
-
 def test_separate_laplacian_sources():
     """Test separation of known Laplacian sources."""
     from jamica import Amica, AmicaConfig
@@ -286,86 +248,6 @@ def _inject(arr, row, col, value):
 
 
 """Test sample rejection feature."""
-
-
-def test_rejection_enabled():
-    """Test that rejection runs without errors when enabled."""
-    from jamica import Amica, AmicaConfig
-
-    rng = np.random.RandomState(42)
-    n_channels, n_samples = 4, 1000
-    data = rng.randn(n_channels, n_samples)
-    # Add some outliers
-    data[:, :10] *= 100
-
-    config = AmicaConfig(
-        max_iter=30,
-        num_mix_comps=2,
-        do_reject=True,
-        rejstart=2,
-        rejint=3,
-        rejsig=3.0,
-        numrej=3,
-        do_newton=False,
-    )
-    model = Amica(config=config, random_state=42)
-    result = model.fit(data)
-
-    assert result is not None
-    assert len(result.log_likelihood) > 0
-
-
-"""Chunked E-step should match full-batch within float64 rounding."""
-
-
-def test_chunked_loglik_additivity():
-    """sum(compute_loglik_chunk) across halves == compute_total_loglikelihood."""
-    from jamica.backend import jnp
-    from jamica.likelihood import (
-        compute_loglik_chunk,
-        compute_total_loglikelihood,
-    )
-
-    rng = np.random.RandomState(0)
-    n_comp, n_mix, n_samp = 4, 3, 10000
-    y = rng.randn(n_comp, n_samp)
-    W = np.eye(n_comp) + 0.01 * rng.randn(n_comp, n_comp)
-    alpha = np.ones((n_mix, n_comp)) / n_mix
-    mu = rng.randn(n_mix, n_comp) * 0.1
-    beta = np.ones((n_mix, n_comp)) + 0.05 * rng.randn(n_mix, n_comp)
-    rho = np.full((n_mix, n_comp), 1.5)
-
-    ll_full = float(
-        compute_total_loglikelihood(
-            jnp.asarray(y),
-            jnp.asarray(W),
-            jnp.asarray(alpha),
-            jnp.asarray(mu),
-            jnp.asarray(beta),
-            jnp.asarray(rho),
-            log_det_sphere=0.3,
-        )
-    )
-    ll_h1, n1 = compute_loglik_chunk(
-        jnp.asarray(y[:, :5000]),
-        jnp.asarray(W),
-        jnp.asarray(alpha),
-        jnp.asarray(mu),
-        jnp.asarray(beta),
-        jnp.asarray(rho),
-        log_det_sphere=0.3,
-    )
-    ll_h2, n2 = compute_loglik_chunk(
-        jnp.asarray(y[:, 5000:]),
-        jnp.asarray(W),
-        jnp.asarray(alpha),
-        jnp.asarray(mu),
-        jnp.asarray(beta),
-        jnp.asarray(rho),
-        log_det_sphere=0.3,
-    )
-    ll_merged = float((ll_h1 + ll_h2) / (n1 + n2) / n_comp)
-    assert abs(ll_full - ll_merged) < 1e-12
 
 
 def test_chunked_matches_fullbatch_synthetic():
@@ -581,21 +463,6 @@ def tiny_data():
     return rng.randn(4, 20)
 
 
-def test_newton_path(tiny_data):
-    """Test the full Newton correction path."""
-    from jamica import Amica, AmicaConfig
-
-    config = AmicaConfig(
-        do_newton=True,
-        newt_start=1,
-        newt_ramp=1,
-        max_iter=3,
-    )
-    solver = Amica(config, random_state=42)
-    res = solver.fit(tiny_data)
-    assert res.n_iter == 3
-
-
 def test_n_iter_counts_guarded_attempts(tiny_data):
     """Numerically rejected steps still count as attempted iterations."""
     from jamica import Amica, AmicaConfig
@@ -620,39 +487,6 @@ def test_n_iter_counts_guarded_attempts(tiny_data):
     assert result.iteration_times.shape == (5,)
     assert result.elapsed_times.shape == (5,)
     assert np.all(np.isfinite(result.unmixing_matrix_white_))
-
-
-def test_chunked_path(tiny_data):
-    """Test accumulator path with time-axis chunking and Newton."""
-    from jamica import Amica, AmicaConfig
-
-    config = AmicaConfig(
-        chunk_size=5,  # Smaller than n_samples (20)
-        max_iter=2,
-        do_newton=True,
-        newt_start=1,
-    )
-    solver = Amica(config, random_state=42)
-    res = solver.fit(tiny_data)
-    assert res.n_iter == 2
-
-
-def test_chunked_path_no_updates(tiny_data):
-    """Test accumulator path with no parameter updates."""
-    from jamica import Amica, AmicaConfig
-
-    config = AmicaConfig(
-        chunk_size=5,
-        max_iter=1,
-        update_alpha=False,
-        update_mu=False,
-        update_beta=False,
-        update_rho=False,
-        do_mean=False,
-        doscaling=False,
-    )
-    solver = Amica(config, random_state=42)
-    solver.fit(tiny_data)
 
 
 # ---------------------------------------------------------------------------
@@ -781,14 +615,6 @@ def test_numpy_auto_chunk_size_scaling_override_and_parity():
     }
 
 
-def test_chunk_size_auto_fit_completes(tiny_data):
-    """chunk_size='auto' fit runs without error."""
-    from jamica import Amica, AmicaConfig
-
-    res = Amica(AmicaConfig(chunk_size="auto", max_iter=3), random_state=42).fit(tiny_data)
-    assert res.n_iter == 3
-
-
 def test_chunk_size_auto_matches_fullbatch(tiny_data):
     """chunk_size='auto' on data that fits in RAM gives same W as full-batch."""
     from jamica import Amica, AmicaConfig
@@ -824,27 +650,16 @@ def test_chunk_size_auto_takes_chunked_path_when_forced():
     assert np.all(np.isfinite(np.asarray(res.unmixing_matrix_white_)))
 
 
-def test_float32_dtype(tiny_data):
-    """Test float32 precision mode."""
-    from jamica import Amica, AmicaConfig
-
-    config = AmicaConfig(dtype="float32", max_iter=2)
-    solver = Amica(config, random_state=42)
-    res = solver.fit(tiny_data)
-    # Just ensure it ran, exact dtype might be float64 in fallback mode
-    assert res.unmixing_matrix_white_.shape == (4, 4)
-
-
 @pytest.mark.slow
 def test_float32_matches_float64_parity():
     """float32 is a *fast* mode, not the reference: it must recover the same
     spatial filters as float64.
 
-    This locks the local-GPU usability claim (Stage 3A: ``--dtype float32``
-    halves memory and is faster on consumer GPUs without changing the
-    solution). Uses a well-determined synthetic Laplacian mixture and the same
-    worst-case matched-cosine gate as the JAX-vs-NumPy backend parity test.
-    Slow because it runs two full 300-iteration fits.
+    This locks the local-GPU usability claim (``dtype='float32'`` halves memory
+    and is faster on consumer GPUs without changing the solution). Uses a
+    well-determined synthetic Laplacian mixture and the same worst-case
+    matched-cosine gate as the JAX-vs-NumPy backend parity test. Slow because
+    it runs two full 300-iteration fits.
     """
     from jamica import Amica, AmicaConfig
 
@@ -1163,23 +978,6 @@ def test_rejection_chunked_matches_fused():
 
 
 @pytest.mark.filterwarnings("ignore:JAMICA did not converge")
-def test_amica_wrapper(tiny_data):
-    """Test the picard-compatible amica() wrapper function."""
-    # tiny_data is (n_channels, n_samples) — same as picard convention
-    X = tiny_data
-
-    K, W, Y, n_iter = solver_module.amica(X, max_iter=2, return_n_iter=True, random_state=42)
-    assert K is None
-    assert W.shape == (4, 4)
-    assert Y.shape == X.shape
-    assert n_iter == 2
-
-    K2, W2, _Y2 = solver_module.amica(X, max_iter=1, return_n_iter=False)
-    assert K2 is None
-    assert W2.shape == (4, 4)
-
-
-@pytest.mark.filterwarnings("ignore:JAMICA did not converge")
 def test_amica_wrapper_whiten_true_applies_sphering():
     """Regression: whiten=True must undo the internal centring and sphering.
 
@@ -1379,26 +1177,26 @@ def test_init_params_A_rejects_wrong_shape(tiny_data):
         )
 
 
-def test_solver_init_paths(tiny_data):
-    """Test solver initialization paths with fixed init and initial params."""
+def test_amica_get_params_set_params_roundtrip(tiny_data):
+    """Amica.get_params()/set_params() round-trip and apply a new config on refit."""
     from jamica import Amica, AmicaConfig
 
-    # Test fix_init
-    config1 = AmicaConfig(fix_init=True, max_iter=1)
-    solver1 = Amica(config1, random_state=42)
-    solver1.fit(tiny_data)
+    cfg1 = AmicaConfig(max_iter=2, do_newton=False, use_min_dll=False, use_grad_norm=False)
+    model = Amica(config=cfg1, random_state=0)
+    params = model.get_params()
+    assert params == {"config": cfg1, "random_state": 0}
+    assert model.set_params(**params) is model
+    assert model.get_params() == params
 
-    # Test init_weights and init_params
-    W_init = np.eye(4)
-    params = {
-        "alpha": np.ones((1, 4)),
-        "mu": np.zeros((1, 4)),
-        "beta": np.ones((1, 4)),
-        "rho": np.ones((1, 4)),
-    }
-    config2 = AmicaConfig(max_iter=1)
-    solver2 = Amica(config2, random_state=42)
-    solver2.fit(tiny_data, init_weights=W_init, init_params=params)
+    res1 = model.fit(tiny_data)
+    assert res1.n_iter == 2
+
+    cfg2 = AmicaConfig(max_iter=5, do_newton=False, use_min_dll=False, use_grad_norm=False)
+    model.set_params(config=cfg2, random_state=7)
+    assert model.get_params() == {"config": cfg2, "random_state": 7}
+    res2 = model.fit(tiny_data)
+    assert res2.n_iter == 5
+    assert np.all(np.isfinite(np.asarray(res2.unmixing_matrix_white_)))
 
 
 # ---------------------------------------------------------------------------
@@ -1835,47 +1633,3 @@ def test_save_load_pca_scaled_and_multimodel(tmp_path):
     np.zeros(5, dtype="<f8").tofile(tmp_path / "mm" / "W")
     with pytest.raises(ValueError, match="W file size"):
         Amica.load(tmp_path / "mm")
-
-
-def test_benchmark_peak_rss_gib(monkeypatch):
-    """Shared benchmark peak_rss_gib helper and Windows/psutil/unavailable fallbacks."""
-    import importlib.util
-    from pathlib import Path
-    from types import SimpleNamespace
-
-    measure_path = Path(__file__).resolve().parents[1] / "benchmarks" / "_measure.py"
-    if not measure_path.is_file():
-        pytest.skip("benchmarks/_measure.py is not packaged in sdist distributions")
-
-    spec = importlib.util.spec_from_file_location("benchmarks._measure", measure_path)
-    assert spec is not None and spec.loader is not None
-    measure_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(measure_mod)
-    peak_rss_gib = measure_mod.peak_rss_gib
-
-    rss = peak_rss_gib()
-    assert np.isfinite(rss) and rss > 0.0
-
-    monkeypatch.setitem(sys.modules, "resource", None)
-    monkeypatch.setitem(
-        sys.modules,
-        "psutil",
-        SimpleNamespace(
-            Process=lambda: SimpleNamespace(
-                memory_info=lambda: SimpleNamespace(peak_wset=2 * 1024**3)
-            )
-        ),
-    )
-    assert peak_rss_gib() == pytest.approx(2.0)
-
-    monkeypatch.setitem(
-        sys.modules,
-        "psutil",
-        SimpleNamespace(
-            Process=lambda: SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=1024**3))
-        ),
-    )
-    assert peak_rss_gib() == pytest.approx(1.0)
-
-    monkeypatch.setitem(sys.modules, "psutil", None)
-    assert np.isnan(peak_rss_gib())

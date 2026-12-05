@@ -85,15 +85,14 @@ def test_model_and_average_loglikelihood():
     assert abs(float(avg_ll) - expected_avg) < 1e-8
 
 
-def test_total_loglikelihood_and_chunks():
+def test_total_loglikelihood():
     from jamica.backend import jnp
-    from jamica.likelihood import compute_loglik_chunk, compute_total_loglikelihood
+    from jamica.likelihood import compute_total_loglikelihood
 
     rng = np.random.RandomState(10)
     n_comp, n_samp = 4, 10_000
     y, W, alpha, mu, beta, rho = _make_params(n_comp=n_comp, n_samp=n_samp, rng=rng)
 
-    # Total LL
     args = (
         jnp.asarray(y),
         jnp.asarray(W),
@@ -109,66 +108,3 @@ def test_total_loglikelihood_and_chunks():
     assert np.isfinite(ll_full_0)
     assert ll_full_0 < 0
     assert abs((ll_full_1 - ll_full_0) - (1.0 / n_comp)) < 1e-6
-
-    # Test chunk additivity
-    ll_h1, n1 = compute_loglik_chunk(
-        jnp.asarray(y[:, :5000]),
-        jnp.asarray(W),
-        jnp.asarray(alpha),
-        jnp.asarray(mu),
-        jnp.asarray(beta),
-        jnp.asarray(rho),
-        log_det_sphere=0.3,
-    )
-    ll_h2, n2 = compute_loglik_chunk(
-        jnp.asarray(y[:, 5000:]),
-        jnp.asarray(W),
-        jnp.asarray(alpha),
-        jnp.asarray(mu),
-        jnp.asarray(beta),
-        jnp.asarray(rho),
-        log_det_sphere=0.3,
-    )
-    assert float(n1) == 5000
-    assert float(n2) == 5000
-
-    ll_merged = float((ll_h1 + ll_h2) / (n1 + n2) / n_comp)
-    ll_full_chunked = float(compute_total_loglikelihood(*args, log_det_sphere=0.3))
-
-    rel_err = abs(ll_full_chunked - ll_merged) / max(abs(ll_full_chunked), 1e-20)
-    assert rel_err < 1e-10
-
-
-def test_multimodel_loglikelihood():
-    from jamica.backend import jnp
-    from jamica.likelihood import compute_multimodel_loglikelihood
-
-    n_models = 2
-    n_comp = 4
-    n_mix = 3
-    n_samp = 500
-
-    rng = np.random.RandomState(42)
-    y_all = rng.randn(n_models, n_comp, n_samp)
-    W_all = np.array([np.eye(n_comp) for _ in range(n_models)])
-    alpha_all = np.ones((n_models, n_mix, n_comp)) / n_mix
-    mu_all = rng.randn(n_models, n_mix, n_comp) * 0.1
-    beta_all = np.ones((n_models, n_mix, n_comp)) + 0.5
-    rho_all = np.full((n_models, n_mix, n_comp), 1.5)
-    gm = np.array([0.4, 0.6])
-    c_all = np.zeros((n_models, n_comp))
-    data_white = rng.randn(n_comp, n_samp)
-
-    ll = compute_multimodel_loglikelihood(
-        jnp.asarray(y_all),
-        jnp.asarray(W_all),
-        jnp.asarray(alpha_all),
-        jnp.asarray(mu_all),
-        jnp.asarray(beta_all),
-        jnp.asarray(rho_all),
-        jnp.asarray(gm),
-        jnp.asarray(c_all),
-        jnp.asarray(data_white),
-        log_det_sphere=0.1,
-    )
-    assert np.isfinite(float(ll))

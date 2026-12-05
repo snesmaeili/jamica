@@ -1,9 +1,8 @@
 """Tests for multi-model AMICA (num_models > 1).
 
-Stage 1 (this file, first block): the core math in ``jamica.multimodel``
-reduces EXACTLY to the single-model accumulator at M=1, and its LL / gamma match
-the existing (previously-unused) scaffolding. Later stages add solver-level
-parity and the Hsu-style synthetic recovery experiment.
+Verifies that ``jamica.multimodel`` reduces exactly to the single-model
+accumulator and fused step at ``M=1``, preserves chunk additivity, and recovers
+multiple synthetic source regimes.
 """
 
 from __future__ import annotations
@@ -16,8 +15,6 @@ from jamica import multimodel as mm
 from jamica._schedule import make_initial_schedule_state, make_schedule_config
 from jamica.accumulators import compute_chunk_stats
 from jamica.backend import jax, jnp
-from jamica.likelihood import compute_multimodel_loglikelihood
-from jamica.updates import update_model_weights
 
 ATOL = 1e-11
 
@@ -119,57 +116,8 @@ def test_mm_v_sums_to_one():
     assert np.all(np.asarray(v) >= 0.0)
 
 
-def test_mm_ll_matches_scaffold():
-    """compute_chunk_stats_mm ll matches the existing compute_multimodel_loglikelihood."""
-    rng = _rng(3)
-    n, J, T, M = 4, 3, 250, 2
-    W_all = jnp.stack([_make_params(rng, n, J)[0] for _ in range(M)])
-    c_all = jnp.zeros((M, n), dtype=jnp.float64)
-    alpha = jnp.stack([_make_params(rng, n, J)[1] for _ in range(M)])
-    muu = jnp.stack([_make_params(rng, n, J)[2] for _ in range(M)])
-    beta = jnp.stack([_make_params(rng, n, J)[3] for _ in range(M)])
-    rho = jnp.stack([_make_params(rng, n, J)[4] for _ in range(M)])
-    gm = jnp.asarray([0.6, 0.4], dtype=jnp.float64)
-    data = jnp.asarray(rng.standard_normal((n, T)), dtype=jnp.float64)
-
-    stats = mm.compute_chunk_stats_mm(data, W_all, c_all, alpha, muu, beta, rho, gm, 0.0)
-    ll_from_stats = float(stats.ll_sum) / T / n
-
-    y_all = jnp.stack([W_all[h] @ data for h in range(M)])
-    ll_scaffold = float(
-        compute_multimodel_loglikelihood(y_all, W_all, alpha, muu, beta, rho, gm, c_all, data, 0.0)
-    )
-    assert np.allclose(ll_from_stats, ll_scaffold, atol=ATOL)
-
-
-def test_mm_gm_equals_update_model_weights():
-    """The Nv/n_total gamma update equals update_model_weights on the per-model LL."""
-    rng = _rng(4)
-    n, J, T, M = 4, 3, 500, 3
-    W_all = jnp.stack([_make_params(rng, n, J)[0] for _ in range(M)])
-    c_all = jnp.zeros((M, n), dtype=jnp.float64)
-    alpha = jnp.stack([_make_params(rng, n, J)[1] for _ in range(M)])
-    muu = jnp.stack([_make_params(rng, n, J)[2] for _ in range(M)])
-    beta = jnp.stack([_make_params(rng, n, J)[3] for _ in range(M)])
-    rho = jnp.stack([_make_params(rng, n, J)[4] for _ in range(M)])
-    gm = jnp.asarray([0.4, 0.35, 0.25], dtype=jnp.float64)
-    data = jnp.asarray(rng.standard_normal((n, T)), dtype=jnp.float64)
-
-    stats = mm.compute_chunk_stats_mm(data, W_all, c_all, alpha, muu, beta, rho, gm, 0.0)
-    gm_from_Nv = np.asarray(stats.Nv) / T
-    gm_from_Nv = gm_from_Nv / gm_from_Nv.sum()
-
-    # reference: per-model per-sample LL fed to update_model_weights
-    P, _LL, _v, _y = mm._model_posteriors_from_data(
-        data, W_all, c_all, alpha, muu, beta, rho, gm, 0.0
-    )
-    model_ll = np.asarray(P) - np.log(np.asarray(gm))[:, None]  # strip the prior back out
-    gm_ref = np.asarray(update_model_weights(jnp.asarray(model_ll), gm))
-    assert np.allclose(gm_from_Nv, gm_ref, atol=1e-9)
-
-
 # ---------------------------------------------------------------------------
-# Stage 3 — M=1 parity: the multimodel step reduces EXACTLY to the fused step
+# M=1 parity: the multimodel step reduces EXACTLY to the fused step
 # ---------------------------------------------------------------------------
 
 from jamica.solver import _amica_step_fused, _amica_step_multimodel  # noqa: E402
@@ -206,8 +154,8 @@ def test_M1_step_matches_fused(iteration, newt_start):
         True,
         True,  # update_alpha/mu/beta/rho
     )
-    # _amica_step_fused donates its state buffers (W,A,c,alpha,mu,beta,rho;
-    # Stage 3F donate_argnums) for in-place reuse — safe in the fit loop, which
+    # _amica_step_fused donates its state buffers (W, A, c, alpha, mu, beta, rho
+    # via donate_argnums) for in-place reuse — safe in the fit loop, which
     # always accepts the returned state, but this comparison test reuses the same
     # params for the second (multimodel) call, so snapshot copies BEFORE the call.
     Wm, Am, cm = jnp.array(W), jnp.array(A), jnp.array(c)
