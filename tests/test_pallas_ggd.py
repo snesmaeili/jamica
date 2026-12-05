@@ -1993,7 +1993,7 @@ def test_gpu_auto_chunk_size_prefers_full_batch_for_pallas():
 
 @pytest.mark.parametrize("no_jax", [False, True])
 def test_lazy_pallas_import_skipped_on_import_and_cpu_fit(no_jax):
-    """import jamica and CPU/NumPy fits never import jamica._pallas_ggd or jax.experimental.pallas."""
+    """Import and CPU/NumPy fits never import jamica._pallas_ggd or jax.experimental.pallas."""
     import json
     import os
     import subprocess
@@ -2010,7 +2010,9 @@ def test_lazy_pallas_import_skipped_on_import_and_cpu_fit(no_jax):
         "rng = np.random.default_rng(0)\n"
         "X = rng.laplace(size=(4, 600))\n"
         "Amica(AmicaConfig(max_iter=2, do_newton=False, estep='auto'), random_state=0).fit(X)\n"
-        "Amica(AmicaConfig(num_models=2, max_iter=2, do_newton=False, estep='auto'), random_state=0).fit(X)\n"
+        "Amica(\n"
+        "    AmicaConfig(num_models=2, max_iter=2, do_newton=False, estep='auto'), random_state=0\n"
+        ").fit(X)\n"
         "after_fit = {\n"
         "    'pallas_ggd': 'jamica._pallas_ggd' in sys.modules,\n"
         "    'jax_pallas': 'jax.experimental.pallas' in sys.modules,\n"
@@ -2035,29 +2037,34 @@ def test_lazy_pallas_import_skipped_on_import_and_cpu_fit(no_jax):
     assert res["after_fit"] == {"pallas_ggd": False, "jax_pallas": False}
 
 
-def test_lazy_pallas_import_triggered_on_gpu_path():
-    """Simulated GPU auto-chunking and E-step paths lazily import jamica._pallas_ggd."""
+@pytest.mark.gpu
+@requires_pallas
+def test_lazy_pallas_import_loaded_on_gpu_fit():
+    """On a real GPU, jamica._pallas_ggd stays unloaded at import and loads on GPU Amica.fit."""
+    if jax.default_backend() != "gpu" or not pallas_mod.HAS_PALLAS_TRITON:
+        pytest.skip("requires active JAX GPU backend with Pallas/Triton")
+
     import json
     import os
     import subprocess
     import sys
 
     code = (
-        "import json, sys\n"
-        "import jamica.solver as solver\n"
-        "import jamica.accumulators as acc\n"
-        "import jamica.multimodel as mm\n"
-        "before = 'jamica._pallas_ggd' in sys.modules\n"
-        "solver._choose_chunk_size_with_source(1000, 8, 3, device='gpu', estep='auto', num_models=1)\n"
-        "after_gpu_chunk = 'jamica._pallas_ggd' in sys.modules\n"
-        "assert callable(acc.pallas_fused_component_estep)\n"
-        "assert callable(mm.pallas_mm_source_loglik)\n"
-        "assert callable(mm.pallas_mm_weighted_estep)\n"
-        "print(json.dumps({'before': before, 'after_gpu_chunk': after_gpu_chunk}))\n"
+        "import json, sys, numpy as np\n"
+        "import jamica\n"
+        "from jamica import Amica, AmicaConfig\n"
+        "after_import = 'jamica._pallas_ggd' in sys.modules\n"
+        "rng = np.random.default_rng(0)\n"
+        "X = rng.laplace(size=(4, 600))\n"
+        "res = Amica(\n"
+        "    AmicaConfig(max_iter=2, do_newton=False, estep='auto'), random_state=0\n"
+        ").fit(X)\n"
+        "after_fit = 'jamica._pallas_ggd' in sys.modules\n"
+        "assert res.n_iter == 2 and np.all(np.isfinite(np.asarray(res.log_likelihood)))\n"
+        "print(json.dumps({'after_import': after_import, 'after_fit': after_fit}))\n"
     )
     env = os.environ.copy()
     env.pop("JAMICA_NO_JAX", None)
-    env["JAX_PLATFORMS"] = "cpu"
     proc = subprocess.run(
         [sys.executable, "-c", code],
         env=env,
@@ -2066,4 +2073,4 @@ def test_lazy_pallas_import_triggered_on_gpu_path():
         check=True,
     )
     res = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert res == {"before": False, "after_gpu_chunk": True}
+    assert res == {"after_import": False, "after_fit": True}

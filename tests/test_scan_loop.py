@@ -354,6 +354,8 @@ def test_scan_newton_transition_single_trace(monkeypatch, make_mixed_sources, nu
     assert trace_calls == [False], f"expected 1 trace with compute_newton=False, got {trace_calls}"
 
     # Verify exact numerical parity across newt_start against single-step execution.
+    if num_models > 1 and _gpu_nondeterministic_xla():
+        pytest.skip(_GPU_NONDETERMINISTIC_SKIP_REASON)
     monkeypatch.setattr(solver, "_SCAN_BLOCK_STEPS", 1)
     res_single = Amica(cfg, random_state=0).fit(X)
     if num_models > 1:
