@@ -226,6 +226,43 @@ def replicate_on_mesh(tree: Any, mesh: Any) -> Any:
     return jax.tree.map(lambda x: jax.device_put(x, rep) if x is not None else None, tree)
 
 
+def detect_cpu_threads() -> int:
+    """Estimate active JAX/BLAS CPU thread count from runtime env or OS affinity."""
+    for key in ("PJRT_NPROC", "NPROC", "OMP_NUM_THREADS", "SLURM_CPUS_PER_TASK"):
+        raw = os.environ.get(key, "").strip()
+        if raw:
+            try:
+                val = int(raw)
+                if val >= 1:
+                    return val
+            except ValueError:
+                pass
+    try:
+        if hasattr(os, "sched_getaffinity"):
+            n_aff = len(os.sched_getaffinity(0))
+            if n_aff >= 1:
+                return n_aff
+    except OSError:
+        pass
+    return max(1, int(os.cpu_count() or 1))
+
+
+def resolve_cpu_target_block(default_block: int = 4096) -> int:
+    """Return CPU cache-blocking target size, optionally thread-aware.
+
+    When ``JAMICA_CPU_THREAD_AWARE_BLOCK=1`` is set on JAX CPU, selects ``1024``
+    when active CPU threads ``<= 8`` (staying L3-resident within a single CCD /
+    small workstation CPU) and ``default_block`` (``4096``) when ``> 8``
+    (amortizing cross-CCD barrier cost). Unset keeps ``default_block`` unchanged.
+    """
+    if not HAS_JAX:
+        return default_block
+    raw = os.environ.get("JAMICA_CPU_THREAD_AWARE_BLOCK", "").strip().lower()
+    if raw not in ("1", "true", "yes"):
+        return default_block
+    return 1024 if detect_cpu_threads() <= 8 else default_block
+
+
 def resolve_sharded_block_size(
     base_block_size: int | None,
     shard_len: int,

@@ -213,3 +213,23 @@ def test_resolve_cpu_parallel_config_defaults(monkeypatch):
     assert cfg.mode == "default"
     assert cfg.parallel_p == 1
     assert cfg.block_size_override is None
+
+
+@pytest.mark.skipif(not HAS_JAX, reason="JAX CPU required")
+@pytest.mark.parametrize("n_threads,expected_b", [(1, 1024), (4, 1024), (8, 1024), (16, 4096), (32, 4096)])
+def test_thread_aware_cpu_target_block(monkeypatch, n_threads, expected_b):
+    from jamica._cpu_parallel import resolve_cpu_target_block
+    from jamica.solver import _choose_chunk_size
+
+    for k in ("PJRT_NPROC", "NPROC", "OMP_NUM_THREADS", "SLURM_CPUS_PER_TASK", "JAMICA_CPU_THREAD_AWARE_BLOCK"):
+        monkeypatch.delenv(k, raising=False)
+
+    # Off by default -> unchanged 4096
+    monkeypatch.setenv("PJRT_NPROC", str(n_threads))
+    assert resolve_cpu_target_block(4096) == 4096
+    assert _choose_chunk_size(100_000, 64, 3, device="cpu", prefer_blocking=True) == 4096
+
+    # Enabled -> 1024 when threads <= 8, else 4096
+    monkeypatch.setenv("JAMICA_CPU_THREAD_AWARE_BLOCK", "1")
+    assert resolve_cpu_target_block(4096) == expected_b
+    assert _choose_chunk_size(100_000, 64, 3, device="cpu", prefer_blocking=True) == expected_b
