@@ -171,7 +171,7 @@ def _compute_single_sample_loglik(
 
 @partial(
     jax.jit,
-    # Stage 3F: donate the previous-iteration state buffers (W,A,c,alpha,mu,beta,
+    # Donate the previous-iteration state buffers (W, A, c, alpha, mu, beta,
     # rho — positions 0-6; NOT gm, which is returned unchanged) so XLA reuses them
     # in-place. Safe because the fit loop always accepts the returned (guarded)
     # state, so these inputs are never read again after the call.
@@ -917,7 +917,7 @@ def _amica_step_fused_body(
 
 @partial(
     jax.jit,
-    # Stage 3F: donate previous-iteration state buffers (W,A,c,alpha,mu,beta,rho —
+    # Donate previous-iteration state buffers (W, A, c, alpha, mu, beta, rho —
     # positions 0-6; NOT gm) for in-place reuse. Safe: the fit loop always accepts
     # the returned (guarded) state, so these inputs are never reused post-call.
     donate_argnums=(0, 1, 2, 3, 4, 5, 6),
@@ -974,7 +974,7 @@ def _amica_step_fused(
     sched_state: ScheduleState,
     sched_cfg: ScheduleConfig,
 ):
-    """Single-graph fused step (Stage 3D).
+    """Single-graph fused EM step.
 
     Same contract as ``_amica_step`` but computes responsibilities ONCE via the
     fused accumulator (``accumulate_stats``) and derives the score,
@@ -2002,11 +2002,6 @@ def _choose_chunk_size(
     ``n_comp x n_mix`` per sample, stable across n_comp; 11 covers the grid
     without understating it anywhere (predicted/actual 1.02 to 1.31).
 
-    It was previously 5 with a 1.2 fudge factor, which understated the real cost
-    by 1.66x at n_mix=3 -- so a budget meant to cap the hot buffers was overshot
-    by two thirds, and auto-chunking declined to engage on machines where it was
-    needed. The 11 already errs high, so the fudge factor is gone.
-
     When the single-model register-resident GPU Pallas/Triton E-step kernel is
     eligible (GPU device, ``estep == "auto"``, ``num_models == 1``,
     ``1 <= n_mix_comps <= _PALLAS_MAX_MIX``, ``n_samples >= _PALLAS_TILE_B``,
@@ -2116,11 +2111,6 @@ class Amica:
         _validate_random_state(random_state)
         self.config = config if config is not None else AmicaConfig()
         self.random_state = random_state
-        # Retained for compatibility with the existing estimator attribute.
-        # Initialization itself is NumPy-based; non-integer RNG objects cannot
-        # be represented by a JAX key and use this inert fallback key instead.
-        key_seed = int(random_state) % (2**32) if isinstance(random_state, (int, np.integer)) else 0
-        self.rng = jax.random.PRNGKey(key_seed)
         self.result_: AmicaResult | None = None
 
     def get_params(self, deep: bool = True) -> dict:

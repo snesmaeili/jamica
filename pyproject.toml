@@ -107,7 +107,6 @@ dev = [
   "pre-commit>=3.0",
   "ruff>=0.9",
   "towncrier>=23.0",
-  "nox",
   "build",
   "twine",
 ]
@@ -190,9 +189,6 @@ filterwarnings = [
 
 [tool.coverage.run]
 source = ["jamica"]
-omit = [
-  "jamica/binary.py",
-]
 
 [tool.towncrier]
 package = "jamica"

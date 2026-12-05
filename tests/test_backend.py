@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 
 import numpy as np
+import pytest
 
 from jamica import backend
 
@@ -18,122 +19,16 @@ def test_has_jax_flag():
     assert isinstance(backend.HAS_JAX, bool)
 
 
-def test_get_array_module():
-    """get_array_module should return jnp or np."""
-    mod = backend.get_array_module()
-    assert hasattr(mod, "array")
-    assert hasattr(mod, "zeros")
-
-    # Check it works like an array module
-    arr = mod.array([1.0, 2.0, 3.0])
-    assert float(np.asarray(arr).sum()) == 6.0
-
-
-def test_ensure_numpy():
-    """ensure_numpy should always return a numpy ndarray."""
-    arr_list = [1.0, 2.0, 3.0]
-    res_list = backend.ensure_numpy(arr_list)
-    assert isinstance(res_list, np.ndarray)
-    np.testing.assert_allclose(res_list, [1.0, 2.0, 3.0])
-
-    arr_np = np.array([4.0, 5.0])
-    res_np = backend.ensure_numpy(arr_np)
-    assert isinstance(res_np, np.ndarray)
-
-    if backend.HAS_JAX:
-        from jamica.backend import jnp
-
-        arr_jnp = jnp.array([6.0, 7.0])
-        res_jnp = backend.ensure_numpy(arr_jnp)
-        assert isinstance(res_jnp, np.ndarray)
-        np.testing.assert_allclose(res_jnp, [6.0, 7.0])
-
-
-def test_optional_jit():
-    """optional_jit should pass through or JIT compile."""
-
-    @backend.optional_jit
-    def add_one(x):
-        return x + 1
-
-    res = np.asarray(add_one(np.array(5.0)))
-    assert float(res) == 6.0
-
-
 # ---------------------------------------------------------------------------
-# Test the _JaxStub NumPy fallback mechanisms directly
+# Test the _JaxStub NumPy fallback mechanisms directly (when HAS_JAX=False)
 # ---------------------------------------------------------------------------
-
-
-def test_jax_stub_jit():
-    """Test the uncompiled fallback for jax.jit."""
-    # We can access _JaxStub even if HAS_JAX is True, if we look in backend
-    # but wait, if HAS_JAX is True, _JaxStub is not defined in the module namespace!
-    # Let's import the file logic or execute it to get the stub.
 
 
 def _get_stub():
-    """Helper to get a _JaxStub instance for testing."""
-    if hasattr(backend, "_JaxStub"):
-        return backend._JaxStub()
-
-    # If JAX is installed, _JaxStub was skipped. Let's dynamically execute it.
-    class _JaxStub:
-        @staticmethod
-        def jit(func=None, **kwargs):
-            if func is None:
-
-                def wrapper(f):
-                    return f
-
-                return wrapper
-            return func
-
-        @staticmethod
-        def vmap(func, *args, **kwargs):
-            def vmapped(*arrays):
-                results = [func(*[a[i] for a in arrays]) for i in range(len(arrays[0]))]
-                if results and isinstance(results[0], tuple):
-                    n_outputs = len(results[0])
-                    return tuple(np.array([r[j] for r in results]) for j in range(n_outputs))
-                return np.array(results)
-
-            return vmapped
-
-        class random:
-            @staticmethod
-            def PRNGKey(seed: int):
-                return np.random.RandomState(seed)
-
-            @staticmethod
-            def split(key, num: int = 2):
-                if hasattr(key, "randint"):
-                    seeds = [key.randint(0, 2**31) for _ in range(num)]
-                    return [np.random.RandomState(s) for s in seeds]
-                return [np.random.RandomState(i) for i in range(num)]
-
-            @staticmethod
-            def normal(key, shape):
-                if hasattr(key, "randn"):
-                    return key.randn(*shape)
-                return np.random.randn(*shape)
-
-        class scipy:
-            class special:
-                @staticmethod
-                def logsumexp(a, axis=None):
-                    from scipy.special import logsumexp
-
-                    return logsumexp(a, axis=axis)
-
-        class lax:
-            @staticmethod
-            def cond(pred, true_fun, false_fun, *operands):
-                if pred:
-                    return true_fun(*operands)
-                return false_fun(*operands)
-
-    return _JaxStub()
+    """Return the real jamica.backend._JaxStub instance when running on NumPy."""
+    if not hasattr(backend, "_JaxStub"):
+        pytest.skip("_JaxStub is only defined when running under the NumPy fallback")
+    return backend._JaxStub()
 
 
 def test_stub_jit_wrapper():

@@ -51,7 +51,7 @@ def test_fit_ica_on_raw(mne):
     assert ica.get_sources(raw).get_data().shape[0] == 4
 
 
-def test_direct_vs_shim_sources_correlated(mne):
+def test_fit_ica_deterministic_with_same_seed(mne):
     """Two identical fit_ica calls produce highly correlated sources."""
     from jamica import fit_ica
 
@@ -72,18 +72,6 @@ def test_direct_vs_shim_sources_correlated(mne):
     corr = np.abs(np.corrcoef(src_a, src_b)[:3, 3:])
     max_corrs = np.max(corr, axis=1)
     assert np.all(max_corrs > 0.9), f"Source correlation too low: {max_corrs}"
-
-
-def test_multi_model_now_supported(mne):
-    """fit_ica() with num_models > 1 is now supported (returns a multi-model fit);
-    the detailed exposure is checked in test_fit_ica_multimodel_mne_exposure."""
-    from jamica import fit_ica
-
-    raw = _make_raw(mne, n_ch=6, n_samp=3000)
-    ica = fit_ica(
-        raw, n_components=4, max_iter=20, fit_params={"num_models": 2, "do_newton": False}
-    )
-    assert np.asarray(ica.amica_result_.unmixing_matrix_white_).shape[0] == 2
 
 
 def test_amica_result_attached(mne):

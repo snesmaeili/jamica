@@ -153,18 +153,6 @@ make html
 
 ______________________________________________________________________
 
-# Nox
-
-For maintainers and advanced contributors, Nox provides reproducible development sessions.
-
-```bash
-nox -s tests
-nox -s lint
-nox -s docs
-```
-
-______________________________________________________________________
-
 # Code Style
 
 jamica uses:

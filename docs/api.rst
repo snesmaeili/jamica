@@ -46,6 +46,34 @@ Functions
    get_model_ica
    read_amica_ica
 
+Component Metrics
+-----------------
+
+.. autosummary::
+   :toctree: generated/
+   :nosignatures:
+
+   mixture_entropy
+   multimodality_flag
+   rho_mean
+   rho_range
+   source_kurtosis
+
+Visualization
+-------------
+
+.. autosummary::
+   :toctree: generated/
+   :nosignatures:
+
+   plot_component_metrics
+   plot_convergence
+   plot_mixture_weights
+   plot_model_responsibilities
+   plot_parameter_summary
+   plot_shape_parameters
+   plot_source_densities
+
 Warnings
 --------
 

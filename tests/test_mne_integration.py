@@ -235,7 +235,7 @@ def test_fit_ica_picks_list(AmicaMock, mock_mne_modules):
 
 @patch("jamica.Amica")
 def test_fit_ica_raw_with_reject(AmicaMock, mock_mne_modules):
-    """Test lines 218-233: Raw with reject parameters uses Epochs."""
+    """Raw input with amplitude reject parameters converts through fixed-length Epochs."""
     raw = MockRaw(data=np.random.randn(4, 1000))
 
     mock_result = MagicMock(spec=AmicaResult)
@@ -256,16 +256,16 @@ def test_fit_ica_raw_with_reject(AmicaMock, mock_mne_modules):
 
     ica = mne_integration.fit_ica(
         raw,
-        n_components=None,  # line 241
+        n_components=None,
         reject={"eeg": 100},
-        fit_params={"do_mean": True},  # line 278
+        fit_params={"do_mean": True},
     )
     assert ica.n_components_ == 4
 
 
 @patch("jamica.Amica")
 def test_fit_ica_names_exception(AmicaMock, mock_mne_modules, monkeypatch):
-    """Test line 327-328: Exception when assigning _ica_names."""
+    """Read-only _ica_names attribute on MNE ICA does not abort fit_ica."""
     raw = MockRaw()
 
     mock_result = MagicMock(spec=AmicaResult)
