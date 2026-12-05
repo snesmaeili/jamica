@@ -207,7 +207,7 @@ def apply_sphering(
     for start in range(0, n_samples, _PREPROCESS_CHUNK_SIZE):
         stop = min(start + _PREPROCESS_CHUNK_SIZE, n_samples)
         block = data_np[:, start:stop] - mean_np[:, None]
-        out[:, start:stop] = sphere_np @ block
+        np.matmul(sphere_np, block, out=out[:, start:stop])
     return jnp.asarray(out, dtype=jnp.float64)
 
 
