@@ -300,3 +300,65 @@ def test_scan_newton_fallback_bit_exact_parity(monkeypatch):
     monkeypatch.setattr(solver, "_SCAN_BLOCK_STEPS", 1)
     res_single = Amica(cfg, random_state=0).fit(X)
     _assert_bit_exact_results(res_scan, res_single)
+
+
+@requires_jax
+@pytest.mark.parametrize("num_models", [1, 2])
+def test_scan_newton_transition_single_trace(monkeypatch, make_mixed_sources, num_models):
+    """Crossing newt_start with do_newton=True traces/compiles the scan graph only once."""
+    X = make_mixed_sources(n_comp=4, n_samples=800, seed=41)
+    body_name = "_amica_step_fused_body" if num_models == 1 else "_amica_step_multimodel_body"
+    orig_body = getattr(solver, body_name)
+    trace_calls = []
+
+    def _counting_body(*args, **kwargs):
+        trace_calls.append(kwargs.get("compute_newton"))
+        return orig_body(*args, **kwargs)
+
+    monkeypatch.setattr(solver, body_name, _counting_body)
+    cfg = AmicaConfig(
+        num_models=num_models,
+        max_iter=25,
+        dtype="float64",
+        chunk_size=400,
+        do_newton=True,
+        newt_start=12,
+        use_min_dll=False,
+        use_grad_norm=False,
+    )
+    jax.clear_caches()
+    try:
+        res_scan = Amica(cfg, random_state=0).fit(X)
+    finally:
+        jax.clear_caches()
+
+    # Exactly one trace across the entire fit (iterations 0..10 pre-Newton and 11..24 Newton).
+    assert trace_calls == [True], f"expected 1 trace with compute_newton=True, got {trace_calls}"
+
+    # Verify do_newton=False still skips Newton accumulators statically.
+    trace_calls.clear()
+    cfg_no_newt = AmicaConfig(
+        num_models=num_models,
+        max_iter=15,
+        dtype="float64",
+        chunk_size=400,
+        do_newton=False,
+        use_min_dll=False,
+        use_grad_norm=False,
+    )
+    jax.clear_caches()
+    try:
+        Amica(cfg_no_newt, random_state=0).fit(X)
+    finally:
+        jax.clear_caches()
+    assert trace_calls == [False], f"expected 1 trace with compute_newton=False, got {trace_calls}"
+
+    # Verify exact numerical parity across newt_start against single-step execution.
+    if num_models > 1 and _gpu_nondeterministic_xla():
+        pytest.skip(_GPU_NONDETERMINISTIC_SKIP_REASON)
+    monkeypatch.setattr(solver, "_SCAN_BLOCK_STEPS", 1)
+    res_single = Amica(cfg, random_state=0).fit(X)
+    if num_models > 1:
+        _assert_multimodel_scan_parity(res_scan, res_single, dtype="float64")
+    else:
+        _assert_bit_exact_results(res_scan, res_single)

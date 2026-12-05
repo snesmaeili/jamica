@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 
@@ -184,8 +185,39 @@ if not HAS_JAX:
 
     jax = _JaxStub()
 
+_GPU_PLATFORMS = ("gpu", "cuda", "rocm")
+
+
+def array_is_on_gpu(arr: Any) -> bool:
+    """Return whether ``arr`` resides on a GPU device.
+
+    Checks the concrete array's device placement first so CPU-placed fits on a
+    GPU host never dispatch to the GPU kernel. When ``arr`` is a JAX tracer
+    inside an outer JIT context, checks ``jax.config.jax_default_device`` if
+    set, falling back to ``jax.default_backend()`` only when no explicit device
+    context is present.
+    """
+    if not HAS_JAX:
+        return False
+    if isinstance(arr, jax.Array) and not isinstance(arr, jax.core.Tracer):
+        try:
+            devices = arr.devices()
+            return bool(devices) and all(
+                getattr(d, "platform", "") in _GPU_PLATFORMS for d in devices
+            )
+        except Exception:
+            return False
+    default_dev = getattr(jax.config, "jax_default_device", None)
+    if default_dev is not None:
+        return getattr(default_dev, "platform", "") in _GPU_PLATFORMS
+    try:
+        return jax.default_backend() in _GPU_PLATFORMS
+    except Exception:
+        return False
+
+
 # Export
-__all__ = ["HAS_JAX", "jax", "jnp"]
+__all__ = ["HAS_JAX", "array_is_on_gpu", "jax", "jnp"]
 
 
 def get_array_module():

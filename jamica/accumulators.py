@@ -17,11 +17,10 @@ the M-step.
 from __future__ import annotations
 
 from functools import partial
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from ._ggd import fused_component_estep, ggd_log_coeff
-from ._pallas_ggd import array_is_on_gpu, can_use_pallas_estep, pallas_fused_component_estep
-from .backend import HAS_JAX, jax, jnp
+from .backend import HAS_JAX, array_is_on_gpu, jax, jnp
 from .likelihood import compute_log_det_W
 
 
@@ -134,12 +133,28 @@ def _compute_chunk_stats_jit(
         sw_sum = sample_weight if acc_dtype is None else sample_weight.astype(acc_dtype)
         n_eff = jnp.sum(sw_sum).astype(jnp.float64)
 
-    if can_use_pallas_estep(y, alpha.shape[0], estep=estep):
+    use_pallas = False
+    if estep == "auto" and array_is_on_gpu(y):
+        # Import _pallas_ggd lazily on the GPU auto-estep path only so CPU and
+        # NumPy fits never import jax.experimental.pallas.
+        _can_use_pallas: Any = globals().get("can_use_pallas_estep")
+        if _can_use_pallas is None:
+            from ._pallas_ggd import can_use_pallas_estep
+
+            _can_use_pallas = can_use_pallas_estep
+        use_pallas = _can_use_pallas(y, alpha.shape[0], estep=estep)
+
+    if use_pallas:
+        _pallas_estep: Any = globals().get("pallas_fused_component_estep")
+        if _pallas_estep is None:
+            from ._pallas_ggd import pallas_fused_component_estep
+
+            _pallas_estep = pallas_fused_component_estep
         (
             (u_sum, mu_n, mu_d_le2, beta_d_le2, rho_n, kappa_n, lambda_n),
             g,
             source_ll_sum,
-        ) = pallas_fused_component_estep(
+        ) = _pallas_estep(
             y,
             alpha,
             mu,
@@ -641,3 +656,12 @@ def accumulate_stats(
             ll_sum=totals.ll_sum + totals.n_chunk * (log_det_W + log_det_sphere)
         )
     return totals
+
+
+def __getattr__(name: str):
+    """Lazily resolve GPU-only Pallas helpers on explicit attribute access."""
+    if name in ("can_use_pallas_estep", "pallas_fused_component_estep"):
+        from . import _pallas_ggd
+
+        return getattr(_pallas_ggd, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

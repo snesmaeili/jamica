@@ -16,11 +16,6 @@ from typing import Any
 import numpy as np
 
 from ._ggd import resolve_rho_mode
-from ._pallas_ggd import (
-    _PALLAS_TILE_B,
-    array_is_on_gpu,
-    pallas_estep_eligible_for_shape,
-)
 from ._schedule import (
     ScheduleConfig,
     ScheduleState,
@@ -33,7 +28,7 @@ from ._schedule import (
     rejection_due,
     select_schedule,
 )
-from .backend import HAS_JAX, jax, jnp
+from .backend import HAS_JAX, array_is_on_gpu, jax, jnp
 from .config import AmicaConfig
 from .exceptions import JamicaConvergenceWarning
 from .likelihood import (
@@ -715,8 +710,8 @@ def _steps_until_scan_boundary(
     iteration: int,
     max_iter: int,
     *,
-    do_newton: bool,
-    newt_start: int,
+    do_newton: bool = False,
+    newt_start: int = 0,
     do_reject: bool,
     rejstart: int,
     rejint: int,
@@ -728,15 +723,14 @@ def _steps_until_scan_boundary(
     """Return consecutive iterations from ``iteration`` before the next phase boundary.
 
     A batched ``jax.lax.scan`` block may run across ``k`` iterations only when
-    none of them crosses ``max_iter``, enters the Newton phase mid-block,
-    triggers likelihood-based sample rejection, or lands on a checkpoint write
-    boundary.
+    none of them crosses ``max_iter``, triggers likelihood-based sample
+    rejection, or lands on a checkpoint write boundary. The Newton transition
+    at ``newt_start`` is handled dynamically inside the compiled scan graph, so
+    it does not require splitting blocks or triggering a second XLA compile.
     """
+    del do_newton, newt_start
     rem = max_iter - iteration
     step = iteration + 1
-
-    if do_newton and step < newt_start:
-        rem = min(rem, newt_start - step)
 
     if do_reject and numrej > 0 and rej_count < numrej and rejint > 0:
         if step <= rejstart:
@@ -1835,6 +1829,30 @@ def _active_device_is_gpu() -> bool:
 # the best block on speed and 1.14x of it on memory at every shape measured,
 # and better than full batch on both at all of them.
 _CPU_TARGET_BLOCK = 4096
+# Component-scaled target block for the eager NumPy fallback (not HAS_JAX).
+# Unlike XLA, NumPy materializes each unfused (C, K, B) E-step temporary array
+# sequentially (a ~(10K + 3) * C * B element workspace). Keeping C * B <= 32768
+# with B clamped to a power of two in [512, 4096] bounds the (10K + 3) * C * B
+# workspace in cache (avoiding L3 spills at high component counts like C=64/128)
+# while keeping enough work per NumPy call at low component counts
+# (C <= 8 -> 4096, 9 <= C <= 16 -> 2048, 17 <= C <= 32 -> 1024, C >= 33 -> 512).
+_NUMPY_MIN_BLOCK = 512
+_NUMPY_MAX_BLOCK = _CPU_TARGET_BLOCK
+_NUMPY_TARGET_ELEMENTS = 32768
+
+
+def _numpy_target_block(n_components: int) -> int:
+    """Return the component-scaled NumPy E-step auto block in [512, 4096].
+
+    Computes ``clamp(largest power of 2 <= 32768 // C, 512, 4096)`` so
+    ``C * B`` bounds the unfused ``(10K + 3) * C * B`` NumPy E-step workspace
+    while keeping enough work per NumPy call when ``C`` is small.
+    """
+    q = _NUMPY_TARGET_ELEMENTS // max(1, int(n_components))
+    if q <= _NUMPY_MIN_BLOCK:
+        return _NUMPY_MIN_BLOCK
+    pow2 = 1 << (q.bit_length() - 1)
+    return min(pow2, _NUMPY_MAX_BLOCK)
 
 
 # Per-component hot-buffer multiplier for the register-resident GPU
@@ -1891,10 +1909,17 @@ def _choose_chunk_size_with_source(
     eff_nmix = n_mix_comps * max(1, num_models)
     xla_bytes_per_sample = int((1 + 2 * n_components + 11 * n_components * eff_nmix) * dtype_size)
 
-    use_pallas = on_gpu and pallas_estep_eligible_for_shape(
-        n_samples, n_mix_comps, estep=estep, num_models=num_models
-    )
     used_pallas = False
+    if on_gpu and estep == "auto" and num_models == 1:
+        # Import _pallas_ggd lazily on the GPU auto-estep path only so CPU and
+        # NumPy fits never import jax.experimental.pallas.
+        from ._pallas_ggd import _PALLAS_TILE_B, pallas_estep_eligible_for_shape
+
+        use_pallas = pallas_estep_eligible_for_shape(
+            n_samples, n_mix_comps, estep=estep, num_models=num_models
+        )
+    else:
+        use_pallas = False
     if use_pallas:
         pallas_bytes_per_sample = int((1 + _PALLAS_GPU_BUFFER_MULT * n_components) * dtype_size)
         pallas_max_chunk = int(budget // pallas_bytes_per_sample)
@@ -1921,20 +1946,24 @@ def _choose_chunk_size_with_source(
     if prefer_blocking and not on_gpu:
         # Deliberately below what memory alone would allow: the measurements in
         # _CPU_TARGET_BLOCK say a block this size is both smaller and faster than
-        # whatever the budget would have permitted. The usual "chunk looks too
-        # small" warning would fire on every such fit, so the meaningful warning
-        # here is the other one: memory so tight that even the target is out of
-        # reach, which the user can actually act on.
-        if chunk < _CPU_TARGET_BLOCK:
+        # whatever the budget would have permitted. On the eager NumPy fallback
+        # (not HAS_JAX), scale B with n_components via _numpy_target_block so
+        # C * B bounds the (10K + 3) * C * B workspace while keeping enough work
+        # per NumPy call. The usual "chunk looks too small" warning would fire on
+        # every such fit, so the meaningful warning here is the other one: memory
+        # so tight that even the target is out of reach, which the user can
+        # actually act on.
+        target_block = _CPU_TARGET_BLOCK if HAS_JAX else _numpy_target_block(n_components)
+        if chunk < target_block:
             logger.warning(
                 "Memory budget (%s) allows only %d samples per block, below the "
                 "%d this fit would otherwise use. Close other processes or "
                 "reduce n_components if the fit is slow.",
                 budget_source,
                 chunk,
-                _CPU_TARGET_BLOCK,
+                target_block,
             )
-        return min(chunk, _CPU_TARGET_BLOCK), False
+        return min(chunk, target_block), False
 
     min_chunk = min(max(8192, n_components * 32), n_samples)
     if chunk < min_chunk:
@@ -2000,9 +2029,11 @@ def _choose_chunk_size(
     the whole fit and is not part of what a chunk size can bound.
 
     ``prefer_blocking`` additionally caps the result at ``_CPU_TARGET_BLOCK`` on
-    CPU, so blocking happens because it is faster and smaller, not only when
-    memory runs short. It is off by default and never applies on GPU, where the
-    block size is a VRAM question and small blocks would cost kernel launches.
+    JAX CPU (or ``_numpy_target_block(n_components)`` on the eager NumPy
+    fallback), so blocking happens because it is faster and smaller, not only
+    when memory runs short. It is off by default and never applies on GPU, where
+    the block size is a VRAM question and small blocks would cost kernel
+    launches.
 
     Memory budget source:
       - On GPU (``device='gpu'`` or auto-detected), the budget is derived from
@@ -2524,7 +2555,7 @@ class Amica:
                 )
 
         iteration = 0
-        compiled_scan_keys: set[tuple[bool, bool]] = set()
+        compiled_scan_keys: set[bool] = set()
         while iteration < self.config.max_iter:
             steps_before_boundary = (
                 _steps_until_scan_boundary(
@@ -2545,14 +2576,14 @@ class Amica:
             )
             if _scan_fn is not None and steps_before_boundary >= 1:
                 block_start = time.perf_counter()
-                in_newton_phase = bool(
-                    newton_active(do_newton_static, iteration, self.config.newt_start)
-                )
                 # Isolate first-call XLA compilation to a single iteration whenever
-                # the compiled scan signature changes (fit start, Newton-phase entry,
-                # or first masked iteration after sample rejection activates
-                # sample_weight_jax) without compiling a separate single-step graph.
-                scan_compile_key = (in_newton_phase, sample_weight_jax is not None)
+                # the compiled scan signature changes (fit start, or first masked
+                # iteration after sample rejection activates sample_weight_jax)
+                # without compiling a separate single-step graph. Keeping
+                # compute_newton=do_newton_static avoids a second large XLA
+                # compile at newt_start while still skipping Newton accumulators
+                # statically when do_newton=False.
+                scan_compile_key = sample_weight_jax is not None
                 is_phase_compile_iter = scan_compile_key not in compiled_scan_keys
                 compiled_scan_keys.add(scan_compile_key)
                 n_steps_now = (
@@ -2595,7 +2626,7 @@ class Amica:
                     update_beta_static,
                     update_rho_static,
                     sample_weight=sample_weight_jax,
-                    compute_newton=in_newton_phase,
+                    compute_newton=do_newton_static,
                     sched_state=sched_state,
                     n_steps=jnp.asarray(n_steps_now, dtype=jnp.int32),
                     block_steps=_scan_steps,
@@ -2642,14 +2673,17 @@ class Amica:
                         elapsed_times.append(iter_elapsed)
                         break
 
-                    if in_newton_phase:
+                    iter_in_newton = bool(
+                        newton_active(do_newton_static, iter_k, self.config.newt_start)
+                    )
+                    if iter_in_newton:
                         if newton_used_val:
                             newton_count += 1
                         else:
                             natgrad_fallback_count += 1
 
                     if iter_k % 10 == 0:
-                        if in_newton_phase:
+                        if iter_in_newton:
                             mode = "N" if newton_used_val else "ng"
                             logger.info(
                                 "Iter %4d: LL = %.6f, lrate = %.2e [%s]",
@@ -2727,10 +2761,7 @@ class Amica:
                     )
 
             if _scan_fn is not None:
-                in_newton_phase_single = bool(
-                    newton_active(do_newton_static, iteration, self.config.newt_start)
-                )
-                compiled_scan_keys.add((in_newton_phase_single, sample_weight_jax is not None))
+                compiled_scan_keys.add(sample_weight_jax is not None)
                 (
                     W_new,
                     A_new,
@@ -2768,7 +2799,7 @@ class Amica:
                     update_beta_static,
                     update_rho_static,
                     sample_weight=sample_weight_jax,
-                    compute_newton=in_newton_phase_single,
+                    compute_newton=do_newton_static,
                     sched_state=sched_state,
                     n_steps=jnp.asarray(1, dtype=jnp.int32),
                     block_steps=_scan_steps,
@@ -2786,8 +2817,12 @@ class Amica:
                     "sched_state": sched_state,
                 }
                 if _supports_newton_skip:
-                    step_kwargs["compute_newton"] = bool(
-                        newton_active(do_newton_static, iteration, self.config.newt_start)
+                    step_kwargs["compute_newton"] = (
+                        do_newton_static
+                        if HAS_JAX
+                        else bool(
+                            newton_active(do_newton_static, iteration, self.config.newt_start)
+                        )
                     )
 
                 (

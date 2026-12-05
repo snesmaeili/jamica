@@ -703,6 +703,84 @@ def test_chunk_size_auto_config_rejects_bad_string():
         AmicaConfig(chunk_size="bad")
 
 
+def test_numpy_auto_chunk_size_scaling_override_and_parity():
+    """NumPy auto chunk size scales with components, honors overrides, and matches full-batch."""
+    import json
+    import subprocess
+    import sys
+
+    code = (
+        "import json, numpy as np, jamica\n"
+        "from jamica import Amica, AmicaConfig\n"
+        "assert not jamica.backend.HAS_JAX\n"
+        "rng = np.random.default_rng(0)\n"
+        "x8 = rng.laplace(size=(8, 5000))\n"
+        "m8 = Amica(AmicaConfig(max_iter=1, do_newton=False, chunk_size='auto'), random_state=0)\n"
+        "m8.fit(x8)\n"
+        "x12 = rng.standard_normal((12, 12)) @ rng.laplace(size=(12, 5000))\n"
+        "m12_auto = Amica(\n"
+        "    AmicaConfig(max_iter=10, dtype='float64', chunk_size='auto'), random_state=0\n"
+        ")\n"
+        "res_auto = m12_auto.fit(x12)\n"
+        "m12_full = Amica(\n"
+        "    AmicaConfig(max_iter=10, dtype='float64', chunk_size=None), random_state=0\n"
+        ")\n"
+        "res_full = m12_full.fit(x12)\n"
+        "np.testing.assert_allclose(\n"
+        "    np.asarray(res_auto.log_likelihood),\n"
+        "    np.asarray(res_full.log_likelihood),\n"
+        "    rtol=1e-10,\n"
+        "    atol=1e-10,\n"
+        ")\n"
+        "np.testing.assert_allclose(\n"
+        "    np.asarray(res_auto.unmixing_matrix_white_),\n"
+        "    np.asarray(res_full.unmixing_matrix_white_),\n"
+        "    rtol=1e-10,\n"
+        "    atol=1e-10,\n"
+        ")\n"
+        "x32 = rng.laplace(size=(32, 5000))\n"
+        "m32 = Amica(AmicaConfig(max_iter=1, do_newton=False, chunk_size='auto'), random_state=0)\n"
+        "m32.fit(x32)\n"
+        "x64 = rng.laplace(size=(64, 5000))\n"
+        "m64 = Amica(AmicaConfig(max_iter=1, do_newton=False, chunk_size='auto'), random_state=0)\n"
+        "m64.fit(x64)\n"
+        "x128 = rng.laplace(size=(128, 5000))\n"
+        "m128 = Amica(\n"
+        "    AmicaConfig(max_iter=1, do_newton=False, chunk_size='auto'), random_state=0\n"
+        ")\n"
+        "m128.fit(x128)\n"
+        "m_exp = Amica(AmicaConfig(max_iter=1, do_newton=False, chunk_size=3000), random_state=0)\n"
+        "m_exp.fit(x64)\n"
+        "print(json.dumps({\n"
+        "    'c8': m8.effective_chunk_size_,\n"
+        "    'c12': m12_auto.effective_chunk_size_,\n"
+        "    'c12_full': m12_full.effective_chunk_size_,\n"
+        "    'c32': m32.effective_chunk_size_,\n"
+        "    'c64': m64.effective_chunk_size_,\n"
+        "    'c128': m128.effective_chunk_size_,\n"
+        "    'exp': m_exp.effective_chunk_size_,\n"
+        "}))\n"
+    )
+    env = {**os.environ, "JAMICA_NO_JAX": "1"}
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    res = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert res == {
+        "c8": 4096,
+        "c12": 2048,
+        "c12_full": None,
+        "c32": 1024,
+        "c64": 512,
+        "c128": 512,
+        "exp": 3000,
+    }
+
+
 def test_chunk_size_auto_fit_completes(tiny_data):
     """chunk_size='auto' fit runs without error."""
     from jamica import Amica, AmicaConfig
