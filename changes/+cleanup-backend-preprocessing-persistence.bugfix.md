@@ -10,6 +10,5 @@ so Volt EEG and Tesla MEG data whiten without false flat-channel errors, fixed
 fixed `Amica.save` / `load` round-trip persistence in jamica's binary directory
 format for `pcakeep < n_channels`, `data_scale != 1`, and `num_models > 1`,
 fixed `source_kurtosis` (`axis=-1`) and multi-model / `data_scale` handling in
-`jamica.viz`, repaired malformed docstrings in `jamica.likelihood` and
-`jamica.config`, and consolidated `peak_rss_gib()` in `benchmarks/_measure.py`
-(repository checkout only) using `ru_maxrss` first on POSIX.
+`jamica.viz`, and repaired malformed docstrings in `jamica.likelihood` and
+`jamica.config`.
