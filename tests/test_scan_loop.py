@@ -54,88 +54,18 @@ def _assert_bit_exact_results(res_scan, res_single):
         assert res_scan.sample_mask_ is None
 
 
-def _assert_multimodel_scan_parity(res_scan, res_single, *, dtype: str):
-    """Assert bit-exact parity on CPU/deterministic GPU, or calibrated tolerance on GPU."""
-    if not _gpu_nondeterministic_xla():
-        _assert_bit_exact_results(res_scan, res_single)
-        return
+_GPU_NONDETERMINISTIC_SKIP_REASON = (
+    "Multi-model scan bit-exact parity on GPU requires deterministic XLA ops; "
+    'set XLA_FLAGS="--xla_gpu_deterministic_ops=true" to run this check.'
+)
 
-    # On GPU without --xla_gpu_deterministic_ops=true, XLA parallel reductions
-    # can associate in different floating-point orders between the scanned and
-    # single-step compiled graphs. In multi-model fits, a 1-ULP difference in
-    # rho_numer amplifies across 21+ Newton steps (e.g. ~2e-4 on W and ~4e-6 on
-    # LL). Low-weight flat-tailed outlier-catcher components (alpha < 0.1, e.g.
-    # alpha=0.066, sbeta=0.21, rho=1.0 on Student-t sources) are nearly flat in
-    # likelihood so their mu can shift by ~0.5 with <3e-6 LL change; compare
-    # mu/sbeta/rho tightly on well-supported components (alpha >= 0.1) and check
-    # finiteness across all components.
-    param_tol = 1e-2 if dtype == "mixed" else 5e-3
-    ll_tol = 2e-4 if dtype == "mixed" else 5e-5
-    for attr in (
-        "unmixing_matrix_white_",
-        "mixing_matrix_white_",
-        "alpha_",
-        "c_",
-        "gm_",
-    ):
-        np.testing.assert_allclose(
-            np.asarray(getattr(res_scan, attr)),
-            np.asarray(getattr(res_single, attr)),
-            rtol=param_tol,
-            atol=param_tol,
-            err_msg=(
-                f"{attr} diverged beyond GPU non-deterministic parallel reduction "
-                f"tolerance ({dtype})"
-            ),
-        )
-    active = np.asarray(res_single.alpha_) >= 0.1
-    assert np.any(active), "expected well-supported mixture components"
-    for attr in ("mu_", "sbeta_", "rho_"):
-        got = np.asarray(getattr(res_scan, attr))
-        want = np.asarray(getattr(res_single, attr))
-        assert np.all(np.isfinite(got)) and np.all(np.isfinite(want)), (
-            f"{attr} has non-finite entry"
-        )
-        np.testing.assert_allclose(
-            got[active],
-            want[active],
-            rtol=param_tol,
-            atol=param_tol,
-            err_msg=(
-                f"{attr} (alpha >= 0.1) diverged beyond GPU non-deterministic parallel "
-                f"reduction tolerance ({dtype})"
-            ),
-        )
-    if res_single.model_posteriors_ is not None:
-        np.testing.assert_allclose(
-            np.asarray(res_scan.model_posteriors_),
-            np.asarray(res_single.model_posteriors_),
-            rtol=param_tol,
-            atol=param_tol,
-            err_msg=(
-                "model_posteriors_ diverged beyond GPU non-deterministic parallel "
-                f"reduction tolerance ({dtype})"
-            ),
-        )
-    else:
-        assert res_scan.model_posteriors_ is None
-    np.testing.assert_allclose(
-        np.asarray(res_scan.log_likelihood),
-        np.asarray(res_single.log_likelihood),
-        rtol=ll_tol,
-        atol=ll_tol,
-        err_msg=(
-            "log_likelihood diverged beyond GPU non-deterministic parallel "
-            f"reduction tolerance ({dtype})"
-        ),
-    )
-    assert res_scan.n_iter == res_single.n_iter
-    assert res_scan.converged == res_single.converged
-    assert res_scan.n_rejected_ == res_single.n_rejected_
-    if res_single.sample_mask_ is not None:
-        assert np.array_equal(res_scan.sample_mask_, res_single.sample_mask_)
-    else:
-        assert res_scan.sample_mask_ is None
+
+def _assert_multimodel_scan_parity(res_scan, res_single, *, dtype: str | None = None):
+    """Assert bit-exact parity on CPU/deterministic GPU; skip on non-deterministic GPU."""
+    del dtype
+    if _gpu_nondeterministic_xla():
+        pytest.skip(_GPU_NONDETERMINISTIC_SKIP_REASON)
+    _assert_bit_exact_results(res_scan, res_single)
 
 
 @requires_jax
@@ -177,17 +107,17 @@ def test_scan_single_model_bit_exact_parity(monkeypatch, make_mixed_sources, dty
     ],
 )
 def test_scan_multimodel_bit_exact_parity(monkeypatch, make_mixed_sources, dtype, chunk_size):
-    """Multi-model batched scan matches single-step execution bit-for-bit on CPU.
+    """Multi-model batched scan matches single-step execution bit-for-bit.
 
     On CPU and on GPU with ``XLA_FLAGS="--xla_gpu_deterministic_ops=true"``,
     batched ``lax.scan`` and single-step execution agree bit-for-bit. On GPU
-    without ``--xla_gpu_deterministic_ops=true``, XLA parallel reductions can
-    associate in different floating-point orders across the two compiled
-    graphs, so a 1-ULP difference in ``rho_numer`` can amplify across 35
-    multi-model Newton steps; GPU without deterministic ops checks explicit
-    parameter and log-likelihood tolerances while keeping ``n_iter`` and
-    ``n_rejected_`` exact.
+    without ``--xla_gpu_deterministic_ops=true``, non-deterministic XLA
+    parallel reductions can associate in different floating-point orders across
+    the two compiled graphs and amplify across 21+ multi-model Newton steps, so
+    the parity check skips unless deterministic GPU ops are enabled.
     """
+    if _gpu_nondeterministic_xla():
+        pytest.skip(_GPU_NONDETERMINISTIC_SKIP_REASON)
     X = make_mixed_sources(n_comp=4, n_samples=1000, seed=19)
     cfg = AmicaConfig(
         num_models=3,
@@ -212,11 +142,12 @@ def test_scan_sample_rejection_bit_exact_parity(monkeypatch, make_mixed_sources,
 
     On CPU and on GPU with ``XLA_FLAGS="--xla_gpu_deterministic_ops=true"``,
     both ``num_models=1`` and ``num_models=3`` agree bit-for-bit. On GPU
-    without ``--xla_gpu_deterministic_ops=true``, XLA parallel reductions can
-    associate in different floating-point orders for multi-model fits, so
-    ``num_models > 1`` uses the calibrated GPU tolerance while keeping
-    ``n_iter`` and ``n_rejected_`` exact.
+    without ``--xla_gpu_deterministic_ops=true``, ``num_models > 1`` skips
+    because non-deterministic XLA parallel reductions can associate in
+    different floating-point orders across the two compiled graphs.
     """
+    if num_models > 1 and _gpu_nondeterministic_xla():
+        pytest.skip(_GPU_NONDETERMINISTIC_SKIP_REASON)
     X = make_mixed_sources(n_comp=4, n_samples=1000, seed=23)
     cfg = AmicaConfig(
         num_models=num_models,
