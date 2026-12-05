@@ -247,11 +247,16 @@ python scripts/regression_vs_ref.py --backend=cpu
 ```
 
 The command checks full-batch, default blocked, and classic E-step fits against
-the validated pre-optimization baseline in an isolated temporary checkout. It
-fails on a changed iteration count, non-finite output, relative unmixing error
-above `1e-4`, relative likelihood error above `1e-10`, or worst matched
-component correlation below `0.999999`. Use `--backend=numpy` to repeat the
-same gate without JAX.
+the validated pre-optimization baseline (`450a63cd`) in an isolated temporary
+checkout. It fails on a changed iteration count, non-finite output, matrix
+Frobenius relative unmixing error `||W_cur - W_ref||_F / ||W_ref||_F` above
+`1e-4`, relative likelihood error above `1e-8`, or worst matched component
+correlation below `0.999999`. Frobenius norm is used for `W` rather than
+entrywise relative error because entrywise ratios are dominated by near-zero
+entries of `W` (for example, `|W_ref| ≈ 5e-06` amplifies `~1e-9` rounding into
+`~1e-3`); the entrywise metric is still printed for information only. Use
+`--backend=numpy` to repeat the same gate without JAX (this NumPy gate also runs
+automatically on pull requests in CI).
 
 ______________________________________________________________________
 

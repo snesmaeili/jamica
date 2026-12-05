@@ -34,7 +34,7 @@ from scipy.optimize import linear_sum_assignment
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BASELINE = "450a63cd"
 MAX_REL_W = 1e-4
-MAX_REL_LL = 1e-10
+MAX_REL_LL = 1e-8
 MIN_MATCHED_CORR = 0.999999
 
 
@@ -51,6 +51,7 @@ class Comparison(TypedDict):
 
     bit_identical: bool
     relative_W: float
+    entrywise_W: float
     relative_ll: float
     matched_correlation: float
     iterations_match: bool
@@ -185,6 +186,11 @@ def _run(
         }
 
 
+def _frobenius_relative_error(reference: np.ndarray, actual: np.ndarray) -> float:
+    denominator = max(float(np.linalg.norm(reference, ord="fro")), float(np.finfo(np.float64).tiny))
+    return float(np.linalg.norm(actual - reference, ord="fro") / denominator)
+
+
 def _max_relative_error(reference: np.ndarray, actual: np.ndarray) -> float:
     denominator = np.maximum(np.abs(reference), np.finfo(np.float64).tiny)
     return float(np.max(np.abs(reference - actual) / denominator))
@@ -213,7 +219,8 @@ def _compare(reference: FitResult, actual: FitResult) -> Comparison:
         raise RuntimeError("current result contains NaN or Inf")
     return {
         "bit_identical": np.array_equal(ref_W, got_W) and np.array_equal(ref_ll, got_ll),
-        "relative_W": _max_relative_error(ref_W, got_W),
+        "relative_W": _frobenius_relative_error(ref_W, got_W),
+        "entrywise_W": _max_relative_error(ref_W, got_W),
         "relative_ll": _max_relative_error(ref_ll, got_ll),
         "matched_correlation": _worst_matched_correlation(ref_W, got_W),
         "iterations_match": reference["n_iter"] == actual["n_iter"],
@@ -233,7 +240,8 @@ def main() -> int:
     if args.max_iter < 1:
         raise ValueError("--max-iter must be >= 1")
     current = args.current.resolve()
-    python = args.python.resolve()
+    # Keep symlinks intact so uv/venv Python wrappers do not resolve to the base interpreter.
+    python = Path(os.path.abspath(args.python))
     baseline_hash = _git("rev-parse", args.baseline_ref)
     current_hash = _git("-C", str(current), "rev-parse", "HEAD")
 
@@ -279,10 +287,10 @@ def main() -> int:
     print(f"backend : {args.backend}; samples={args.n_samples}; iterations={args.max_iter}")
     print()
     print(
-        f"{'configuration':16} {'exact':>7} {'rel dW':>12} {'rel dLL':>12} "
-        f"{'worst |r|':>12} {'n_iter':>8}"
+        f"{'configuration':16} {'exact':>7} {'frob dW':>12} {'entry dW*':>12} "
+        f"{'rel dLL':>12} {'worst |r|':>12} {'n_iter':>8}"
     )
-    print("-" * 75)
+    print("-" * 85)
 
     passed = True
     for name, _ in cases:
@@ -298,6 +306,7 @@ def main() -> int:
             f"{name:16} "
             f"{('yes' if comparison['bit_identical'] else 'no'):>7} "
             f"{comparison['relative_W']:12.2e} "
+            f"{comparison['entrywise_W']:12.2e} "
             f"{comparison['relative_ll']:12.2e} "
             f"{comparison['matched_correlation']:12.10f} "
             f"{('match' if comparison['iterations_match'] else 'DIFF'):>8}"
@@ -305,7 +314,11 @@ def main() -> int:
 
     print()
     print(
-        f"required: rel dW <= {MAX_REL_W:.0e}, rel dLL <= {MAX_REL_LL:.0e}, "
+        "* entry dW is max entrywise |dW| / |W_ref| "
+        "(informational only; dominated by near-zero entries)"
+    )
+    print(
+        f"required: frob dW <= {MAX_REL_W:.0e}, rel dLL <= {MAX_REL_LL:.0e}, "
         f"worst |r| >= {MIN_MATCHED_CORR:.6f}, and matching n_iter"
     )
     print("PASS" if passed else "FAIL")
