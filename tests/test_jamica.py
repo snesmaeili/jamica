@@ -744,6 +744,9 @@ def test_numpy_auto_chunk_size_scaling_override_and_parity():
         "x64 = rng.laplace(size=(64, 5000))\n"
         "m64 = Amica(AmicaConfig(max_iter=1, do_newton=False, chunk_size='auto'), random_state=0)\n"
         "m64.fit(x64)\n"
+        "x128 = rng.laplace(size=(128, 5000))\n"
+        "m128 = Amica(AmicaConfig(max_iter=1, do_newton=False, chunk_size='auto'), random_state=0)\n"
+        "m128.fit(x128)\n"
         "m_exp = Amica(AmicaConfig(max_iter=1, do_newton=False, chunk_size=3000), random_state=0)\n"
         "m_exp.fit(x64)\n"
         "print(json.dumps({\n"
@@ -752,6 +755,7 @@ def test_numpy_auto_chunk_size_scaling_override_and_parity():
         "    'c12_full': m12_full.effective_chunk_size_,\n"
         "    'c32': m32.effective_chunk_size_,\n"
         "    'c64': m64.effective_chunk_size_,\n"
+        "    'c128': m128.effective_chunk_size_,\n"
         "    'exp': m_exp.effective_chunk_size_,\n"
         "}))\n"
     )
@@ -770,6 +774,7 @@ def test_numpy_auto_chunk_size_scaling_override_and_parity():
         "c12_full": None,
         "c32": 1024,
         "c64": 512,
+        "c128": 512,
         "exp": 3000,
     }
 
