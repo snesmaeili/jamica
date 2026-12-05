@@ -3,11 +3,10 @@
 The AMICA E-step materializes (n_comp, n_samples) tensors for y, g,
 responsibilities, u*fp etc. On real EEG this exceeds RAM on CPU nodes.
 
-Every quantity the M-step needs is a *sample sum* along the time axis
-(verified in the audit trace). Splitting the time axis into chunks,
-accumulating partial sums, and dividing by the total sample count once
-at the end is an algebraic identity — identical fixed point to full-batch
-within O(eps*T) float64 rounding.
+Every quantity the M-step needs is a *sample sum* along the time axis.
+Splitting the time axis into chunks, accumulating partial sums, and dividing
+by the total sample count once at the end is an algebraic identity — identical
+fixed point to full-batch within O(eps*T) float64 rounding.
 
 This module provides the chunk-level accumulator. The outer loop in
 solver.py sums the accumulators across chunks and hands the totals to

@@ -244,12 +244,12 @@ class AmicaConfig:
     use_min_dll: bool = True
     min_grad_norm: float = 1e-7
     use_grad_norm: bool = True
-    max_decs: int = 3  # Match Fortran amicadefs.param (was 5; see AMICA_AUDIT.md F1/F4)
+    max_decs: int = 3  # Match Fortran amicadefs.param
     max_incs: int = 10
 
     # Numerical stability
     invsigmax: float = 100.0
-    invsigmin: float = 1e-8  # Match Fortran amicadefs.param (was 0.0; see AMICA_AUDIT.md F2)
+    invsigmin: float = 1e-8  # Match Fortran amicadefs.param
 
     # Rescaling
     doscaling: bool = True
@@ -273,9 +273,8 @@ class AmicaConfig:
     #              both smaller and faster than full batch (see _CPU_TARGET_BLOCK
     #              in solver.py); everything else blocks only under memory
     #              pressure, sized against VRAM on GPU and system RAM on CPU.
-    #   None     — force full batch. The pre-0.2 default; keep it to reproduce
-    #              results generated before blocking existed, since regrouping the
-    #              sums changes the last few digits (~5e-10 relative per step).
+    #   None     — force full batch (unblocked summation; regrouping sums
+    #              across blocks changes the last few digits, ~5e-10 relative per step).
     #   int >= 1 — explicit block size in samples
     chunk_size: int | Literal["auto"] | None = "auto"
 

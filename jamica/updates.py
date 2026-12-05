@@ -374,53 +374,6 @@ def update_rho_gradient(
 
 
 @jax.jit
-def compute_natural_gradient(
-    g: jnp.ndarray,
-    y: jnp.ndarray,
-    W: jnp.ndarray,
-    lrate: float,
-) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """Compute natural gradient update for unmixing matrix W.
-
-    The natural gradient update is:
-    ΔW = lrate * (I - <g * y^T>) * W
-
-    where g is the score function vector and <.> denotes expectation.
-
-    Parameters
-    ----------
-    g : jnp.ndarray, shape (n_components, n_samples)
-        Score function values.
-    y : jnp.ndarray, shape (n_components, n_samples)
-        Source activations.
-    W : jnp.ndarray, shape (n_components, n_components)
-        Current unmixing matrix.
-    lrate : float
-        Learning rate.
-
-    Returns
-    -------
-    W_new : jnp.ndarray, shape (n_components, n_components)
-        Updated unmixing matrix.
-    dW : jnp.ndarray, shape (n_components, n_components)
-        Change in W (for monitoring convergence).
-    """
-    n_components, n_samples = y.shape
-
-    # Compute <g * y^T>
-    # Shape: (n_components, n_components)
-    gy = jnp.dot(g, y.T) / n_samples
-
-    # Natural gradient: (I - gy) @ W
-    identity = jnp.eye(n_components)
-    dW = lrate * jnp.dot(identity - gy, W)
-
-    W_new = W + dW
-
-    return W_new, dW
-
-
-@jax.jit
 def apply_full_newton_correction(
     dA: jnp.ndarray,
     sigma2: jnp.ndarray,
@@ -590,42 +543,6 @@ def update_all_pdf_params(
     rho_new = results[3].T
 
     return alpha_new, mu_new, beta_new, rho_new
-
-
-@jax.jit
-def update_model_weights(
-    model_logliks: jnp.ndarray,
-    gm_current: jnp.ndarray,
-) -> jnp.ndarray:
-    """Update model weights for multiple ICA models.
-
-    Note: This function is currently not called in the main single-model
-    solver loop. It is provided for future multi-model support.
-
-    Parameters
-    ----------
-    model_logliks : jnp.ndarray, shape (n_models, n_samples)
-        Log-likelihood per sample for each model.
-    gm_current : jnp.ndarray, shape (n_models,)
-        Current model weights.
-
-    Returns
-    -------
-    gm_new : jnp.ndarray, shape (n_models,)
-        Updated model weights.
-    """
-    # Compute model responsibilities
-    log_weighted = model_logliks + jnp.log(gm_current)[:, None]
-    log_total = jax.scipy.special.logsumexp(log_weighted, axis=0)
-    log_resp = log_weighted - log_total
-    resp = jnp.exp(log_resp)
-
-    # New weights = mean responsibilities
-    gm_new = jnp.mean(resp, axis=1)
-    gm_new = jnp.maximum(gm_new, 1e-10)
-    gm_new = gm_new / jnp.sum(gm_new)
-
-    return gm_new
 
 
 # -----------------------------------------------------------------------
