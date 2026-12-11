@@ -14,8 +14,8 @@
   sample in `float32` (for per-sample model posteriors), whereas
   `log |det(sphere)|` (and `log |det(W)|` for `num_models == 1`) is added once in
   `float64`. Sample-rejection log-likelihood passes and post-fit multi-model
-  posteriors run in `float64` on `float32`-rounded data with chunks sized by the
-  `float32` memory estimate. For single-model mixed fits with `do_reject=True`
+  posteriors run in `float64` on `float32`-rounded data; under `chunk_size="auto"`
+  their blocks are sized by the `float64` memory estimate. For single-model mixed fits with `do_reject=True`
   and no chunking, weighted data-sum accumulation is blocked internally to remove
   a transient `float64` copy of the whitened data (overall fit peak memory is
   unchanged, as E-step temporaries dominate the peak). Near convergence,
@@ -196,11 +196,14 @@
   `chunk_size` values continue to be forwarded unchanged.
 - `Amica.fit(..., init_params=...)` now accepts an optional `"A"` (whitened mixing
   matrix) together with `init_weights`. Resuming from a saved fit with both
-  restores the exact model state, so a 50 + 50 iteration resume reproduces a
-  single 100-iteration fit exactly. Without `"A"`, `A` is still rebuilt as
+  restores `W`, `A` and the mixture parameters exactly (the data mean `c` is not
+  restored). A resumed fit restarts the iteration counter and the learning-rate
+  schedule, so a 50 + 50 iteration resume reproduces a single 100-iteration fit
+  exactly only when these do not matter (`do_newton=False`, `do_mean=False`,
+  `lratefact=1.0` and `rholratefact=1.0`, as in the test). Without `"A"`, `A` is still rebuilt as
   `pinv(W)`, whose rounding error can grow over later iterations.
 - `apply_sphering` writes each block into the output array, which lowers peak memory when `n_samples <= 32,768`; results are bit-identical.
-- `fit_ica()` and `AmicaICA` fitted on Raw data used every sample unless `reject` or `flat` was set, so spans annotated as bad entered the decomposition, unlike `mne.preprocessing.ICA.fit()`. Both now take `reject_by_annotation=True` and leave those spans out of the fit and out of `fit_sample_mask_`; pass `reject_by_annotation=False` for the previous behaviour.
+- `fit_ica()` and `AmicaICA` fitted on Raw data used every sample unless `reject` or `flat` was set, so spans annotated as bad entered the decomposition, unlike `mne.preprocessing.ICA.fit()`. Both now take `reject_by_annotation=True` and leave those spans out of the fit and out of `fit_sample_mask_`; pass `reject_by_annotation=False` for the previous behaviour. The new parameter comes before `verbose`, so pass `verbose` by keyword.
 
 ### API Changes
 
@@ -251,8 +254,9 @@
 ### Documentation
 
 - The FAQ and the upgrade guide state that the Pallas/Triton E-step kernel needs an NVIDIA GPU of compute
-  capability 8.0 (Ampere) or newer. With the default `estep="auto"`, a GPU fit on an older card fails
-  inside XLA instead of falling back; pass `estep="fused"` on such GPUs.
+  capability 8.0 (Ampere) or newer. With the default `estep="auto"`, a fit that selects the kernel (1 to 8
+  mixture components and at least 256 samples per block, data on the GPU) fails
+  inside XLA on an older card instead of falling back; pass `estep="fused"` on such GPUs.
 - Added an upgrade guide for users of 0.3 (`docs/migration.md`): removed options
   and their replacements, changed defaults in the MNE-Python wrappers, and why
   results differ slightly from 0.3.0.

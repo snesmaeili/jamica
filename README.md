@@ -44,7 +44,7 @@ ______________________________________________________________________
 - Native integration with **MNE-Python**
 - Support for **multi-model AMICA**
 - Optional mixed precision (`dtype="mixed"`): `float32` E-step, `float64` accumulation and updates
-- A fused Pallas/Triton E-step kernel on NVIDIA GPUs, and memory-bounded blocked computation
+- A fused Pallas/Triton E-step kernel on NVIDIA GPUs of compute capability 8.0 (Ampere) or newer, and memory-bounded blocked computation
 - Modern scientific Python API
 - Extensive testing and continuous integration
 - Fully open source (BSD-3-Clause)

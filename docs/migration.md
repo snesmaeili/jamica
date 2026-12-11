@@ -24,7 +24,7 @@ stopping iteration on some data.
 | --- | --- |
 | Environment variable `AMICA_NO_JAX` | `JAMICA_NO_JAX=1` |
 | Environment variable `AMICA_XLA_SCHED` | `JAMICA_XLA_SCHED=1` |
-| `AmicaConfig(do_pca=...)` | `AmicaConfig(pcakeep=..., mineig=...)` |
+| `AmicaConfig(do_pca=...)`, which had no effect | Nothing; `pcakeep` and `mineig` control dimensionality reduction, as in 0.3 |
 | `AmicaConfig(do_approx_sphere=...)` and `do_approx=` in `compute_sphering_matrix` / `preprocess_data` | `sphere_type="pca"` or `sphere_type="zca"` |
 | Positional arguments after `cov` in `compute_sphering_matrix` and after `data` in `preprocess_data` | Keyword arguments (positional calls now raise `TypeError`) |
 | `jamica.benchmark` profiling tools | The [jamica-benchmark](https://github.com/snesmaeili/jamica-benchmark) repository |
@@ -36,7 +36,9 @@ stopping iteration on some data.
 - `fit_ica()` and `AmicaICA` fitted on Raw data now leave out spans annotated
   as bad, as `mne.preprocessing.ICA.fit()` does
   (`reject_by_annotation=True`). Pass `reject_by_annotation=False` for the
-  0.3 behaviour.
+  0.3 behaviour. `reject_by_annotation` comes before `verbose` in both
+  signatures: code that passed `verbose` as the last positional argument now
+  sets `reject_by_annotation` instead, so pass `verbose=` by keyword.
 - `decim` now keeps every `decim`-th sample (`data[..., ::decim]`), as
   `mne.preprocessing.ICA.fit()` does, instead of low-pass filtering with
   `scipy.signal.decimate`. `AmicaICA.fit_sample_mask_` marks only the samples
@@ -72,4 +74,6 @@ The `jamica.amica` function that MNE-Python calls for
   GPUs pass `estep="fused"` (see the [FAQ](faq.md)).
 - `chunk_size="auto"` (the default) chooses the E-step block size for the
   device that holds the data: cache-sized blocks on CPU, and blocks that fit in
-  a quarter of the free memory on a GPU, up to 4 GiB.
+  a quarter of the free memory on a GPU, up to 4 GiB. When JAX does not report
+  the GPU's memory, the GPU block size comes from a quarter of the available
+  system RAM instead; set an integer `chunk_size` if such blocks do not fit.
