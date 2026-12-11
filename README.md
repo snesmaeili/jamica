@@ -43,6 +43,8 @@ ______________________________________________________________________
 - Numerical agreement with the Fortran AMICA 1.7 reference on the tested configurations
 - Native integration with **MNE-Python**
 - Support for **multi-model AMICA**
+- Optional mixed precision (`dtype="mixed"`): `float32` E-step, `float64` accumulation and updates
+- A fused Pallas/Triton E-step kernel on NVIDIA GPUs, and memory-bounded blocked computation
 - Modern scientific Python API
 - Extensive testing and continuous integration
 - Fully open source (BSD-3-Clause)
@@ -82,6 +84,8 @@ pip install "jamica[icalabel]"   # ICLabel component classification
 pip install "jamica[viz]"        # plotting and density diagnostics
 pip install "jamica[all]"        # everything above
 ```
+
+Upgrading from 0.3? See the [upgrade guide](https://snesmaeili.github.io/jamica/migration.html).
 
 ## From source
 
@@ -202,9 +206,13 @@ ______________________________________________________________________
 
 # Citation
 
-If jamica contributes to your research, please cite the original AMICA publications.
+If jamica contributes to your research, please cite the original AMICA publications and the
+software itself.
 
-Citation metadata is available in
+jamica is archived on Zenodo. The concept DOI
+[10.5281/zenodo.21817485](https://doi.org/10.5281/zenodo.21817485) refers to all versions and
+resolves to the latest one. Each release also has its own version DOI, listed on the Zenodo
+record; cite that one to identify the exact version you used. Citation metadata is in
 [CITATION.cff](CITATION.cff).
 
 ______________________________________________________________________
