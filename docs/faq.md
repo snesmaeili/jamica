@@ -44,6 +44,14 @@ No.
 
 The NumPy backend runs on any machine. If JAX with GPU support is installed, jamica will automatically use the GPU.
 
+On an NVIDIA GPU, the default `AmicaConfig(estep="auto")` runs the E-step through a Pallas/Triton kernel whenever the fit allows it: 1 to 8 mixture components per source (`num_mix_comps`, default 3) and at least 256 samples per block. Other fits use the XLA E-step. XLA builds Triton kernels only for GPUs of compute capability 8.0 (Ampere) or newer, and jamica 0.4.0 does not check the compute capability before choosing the kernel. On older GPUs (for example a Quadro T2000, compute capability 7.5) a fit that selects the kernel, as a fit with the default settings does, therefore stops with a Triton or "No supported GPU devices found" error. Use the XLA E-step instead, which runs on any GPU JAX supports:
+
+```python
+from jamica import Amica, AmicaConfig
+
+model = Amica(AmicaConfig(estep="fused"), random_state=0)
+```
+
 ______________________________________________________________________
 
 ## Which `dtype` should I use on an NVIDIA GPU?

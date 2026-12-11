@@ -73,6 +73,7 @@ hidden: true
 examples
 explanation
 faq
+migration
 ```
 
 ```{toctree}
