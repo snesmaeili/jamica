@@ -68,6 +68,8 @@ The `jamica.amica` function that MNE-Python calls for
 - `AmicaConfig(estep="auto")` (the default) uses a fused Pallas/Triton kernel
   for eligible fits whose data are on an NVIDIA GPU, and the XLA E-step
   otherwise. `estep="fused"` and `estep="classic"` never use the kernel.
+  The kernel needs a GPU of compute capability 8.0 (Ampere) or newer; on older
+  GPUs pass `estep="fused"` (see the [FAQ](faq.md)).
 - `chunk_size="auto"` (the default) chooses the E-step block size for the
   device that holds the data: cache-sized blocks on CPU, and blocks that fit in
   a quarter of the free memory on a GPU, up to 4 GiB.

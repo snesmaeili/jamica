@@ -250,6 +250,9 @@
 
 ### Documentation
 
+- The FAQ and the upgrade guide state that the Pallas/Triton E-step kernel needs an NVIDIA GPU of compute
+  capability 8.0 (Ampere) or newer. With the default `estep="auto"`, a GPU fit on an older card fails
+  inside XLA instead of falling back; pass `estep="fused"` on such GPUs.
 - Added an upgrade guide for users of 0.3 (`docs/migration.md`): removed options
   and their replacements, changed defaults in the MNE-Python wrappers, and why
   results differ slightly from 0.3.0.
